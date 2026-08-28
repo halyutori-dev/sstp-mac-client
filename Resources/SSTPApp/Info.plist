@@ -16,7 +16,7 @@
 	<key>CFBundleExecutable</key>
 	<string>SSTPApp</string>
 	<key>CFBundleIdentifier</key>
-	<string>net.example.sstpclient</string>
+	<string>com.ratrun.sstpclient</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -35,6 +35,10 @@
 	<false/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>VPN 接続を張るために、この App はネットワーク拡張をインストールします。</string>
+	<key>SSTPTunnelBundleIdentifier</key>
+	<string>com.ratrun.sstpclient.tunnel</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

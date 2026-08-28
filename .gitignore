@@ -6,3 +6,6 @@ build/
 # scripts/no-secrets.sh --decoy が検出力の実測のために一時的に植てる sentinel ファイル。
 # EXIT trap で消えるが、途中で中断された場合に git add -A で拾わないよう明示的に無視する。
 .no-secrets-decoy-*.tmp
+
+# provisioning profile などローカル環境固有の資材（秘密ではないが source ではない）。
+tmp/

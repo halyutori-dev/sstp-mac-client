@@ -17,4 +17,14 @@ if CommandLine.arguments.contains("--verify-symbols") {
     exit(SymbolCatalogCheck.run() ? 0 : 1)
 }
 
+// `--activate-extension` は GUI を立てずにシステム拡張の有効化を要求し、**どの段で
+// 止まったか**を印字して終わる。人の承認ダイアログは必ず挟まるので「成功」までは
+// 到達しないが、そこが本題ではない:
+//   * `AWAITING_USER_APPROVAL` に到達 ⇒ entitlement と署名は OS に受理された
+//   * `MISSING_ENTITLEMENT` / `FORBIDDEN_BY_SYSTEM_POLICY` ⇒ 受理されていない
+// つまり **notarize が本当に必要かどうかを、人に notarize を頼む前に切り分けられる。**
+if CommandLine.arguments.contains("--activate-extension") {
+    SystemExtensionActivationProbe.run()   // 内部で exit する
+}
+
 SSTPClientApp.main()

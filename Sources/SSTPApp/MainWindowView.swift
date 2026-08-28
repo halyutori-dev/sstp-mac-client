@@ -17,19 +17,39 @@ struct MainWindowView: View {
 
     @ObservedObject var store: AppTunnelStore
     @ObservedObject var coordinator: SessionCoordinator
+    @ObservedObject var installer: SystemExtensionInstaller
 
     var body: some View {
         let presentation = store.presentation
-        VStack(alignment: .leading, spacing: 0) {
-            header(presentation)
-            Divider().padding(.vertical, 14)
-            endpointForm
-            Divider().padding(.vertical, 14)
-            ladderLog
-            buildLimitationNotice
+        // ★ ScrollView で包む。節を 1 つ足したときに、内容が枠を超えて
+        //   **ヘッダ（状態表示と主ボタン）が枠外へ押し出されて消えた**（実測）。
+        //   画面外に描かれたボタンは「無反応」と区別できない。ウインドウを
+        //   小さくしても主ボタンに到達できることを、レイアウトで保証する。
+        //   ヘッダは `.safeAreaInset` で**常に上に固定**し、スクロールしても消えない。
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                endpointForm
+                Divider().padding(.vertical, 14)
+                systemExtensionSection
+                Divider().padding(.vertical, 14)
+                ladderLog
+                buildLimitationNotice
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(20)
-        .frame(minWidth: 520, minHeight: 620)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                header(presentation)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 20)
+                    .padding(.bottom, 14)
+                Divider()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.regularMaterial)
+        }
+        .frame(minWidth: 520, minHeight: 480)
         .sheet(isPresented: $coordinator.disclosureIsPresented) {
             PlaintextDisclosureSheet(
                 serverName: coordinator.effectiveServerName() ?? coordinator.host,
@@ -146,6 +166,72 @@ struct MainWindowView: View {
                 .frame(width: 84, alignment: .trailing)
             content()
             Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: - システム拡張（これが有効になるまで経路は張れない）
+
+    private var systemExtensionSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("システム拡張").font(.headline)
+            Text("この Mac の通信をトンネルに通すには NetworkExtension のシステム拡張が"
+                 + "必要です。有効化には macOS の承認が要ります。")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Button("システム拡張をインストール") { installer.activate() }
+                    // 過渡状態だけを無効にする。失敗後は必ず再試行できる。
+                    .disabled(installer.phase == .submitted)
+                Button("無効化") { installer.deactivate() }
+                Spacer()
+                statusChip
+            }
+
+            // ★ /Applications 判定は OS のエラーを待たずに先に出す。
+            //   ここが原因の失敗はメッセージだけ見ても分かりにくい。
+            if !installer.isInInstallableLocation {
+                Label("この App は /Applications にありません。システム拡張は "
+                      + "/Applications 配下の App からしか有効化できません。",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !installer.log.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(installer.log.enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(height: 76)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusChip: some View {
+        switch installer.phase {
+        case .idle:
+            Text("未インストール").font(.caption).foregroundStyle(.secondary)
+        case .submitted:
+            Text("要求中…").font(.caption).foregroundStyle(.secondary)
+        case .awaitingUserApproval:
+            // ★「送信した」を「有効になった」と表示しない。人の承認が必要。
+            Label("System Settings で承認してください", systemImage: "hand.raised.fill")
+                .font(.caption).foregroundStyle(.orange)
+        case .activated:
+            Label("有効", systemImage: "checkmark.seal.fill")
+                .font(.caption).foregroundStyle(.green)
+        case .failed(let code, _):
+            Label(code, systemImage: "xmark.octagon.fill")
+                .font(.caption).foregroundStyle(.red)
         }
     }
 

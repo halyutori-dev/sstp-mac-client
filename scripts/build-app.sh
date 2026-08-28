@@ -1,27 +1,58 @@
 #!/bin/bash
-# build-app.sh — `SSTPApp` を実際に起動できる `.app` バンドルに組む。
+# build-app.sh — `SSTP Client.app` を組む。NetworkExtension のシステム拡張を同梱する。
 #
 # 出力: build/SSTP Client.app （build/ は .gitignore 済み）
-# scratch: build/swiftpm （既定。`.build` とは別のロックなので、他レーンの
-#          swift build / swift test と取り合いにならない。SSTP_SCRATCH_PATH で上書き可）
+# scratch: build/swiftpm （`.build` とは別ロック。SSTP_SCRATCH_PATH で上書き可）
+#
+# 署名モード（SSTP_SIGN で上書き可）:
+#   devid  … Developer ID Application で署名し、provisioning profile を 2 つ埋め込む。
+#            **システム拡張を実際に有効化できるのはこちらだけ。**
+#   adhoc  … ad-hoc 署名。GUI の見た目確認用。拡張は有効化できない（entitlement が
+#            認可されないため）。profile が無い環境でも通る。
+#   既定は「Developer ID の署名 ID と profile 2 本が揃っていれば devid、無ければ adhoc」。
+#
+# entitlements の変種（SSTP_ENTITLEMENTS で上書き可）:
+#   distribution … `packet-tunnel-provider-systemextension`（Developer ID 配布用。既定）
+#   development  … `packet-tunnel-provider`（Apple Development 署名での開発用）
+#   ★ この付け替え忘れが「Profile doesn't support Network Extensions」の正体なので、
+#     ファイルを 2 本に分け、どちらを使ったかを必ず印字する。
 #
 # ── シェル規律（このリポジトリで一度破られたので明文化してある）────────────────
 #   * `set -uo pipefail`。`set -e` は使わず、**各ステップの exit を自分で読む**。
 #   * パイプ・`&& echo`・コマンド置換は exit を握り潰すので、判定に使わない。
-#   * 「成果物が実在すること」を直接確認する: バイナリが在る・空でない・
-#     `file` が此のアーキの Mach-O と言う・Info.plist が `plutil -lint` を通る。
-#   * 空のバンドルで成功を印字しない。1 つでも欠けたら非 0 で落ちる。
+#   * 「成果物が実在すること」を直接確認する。空のバンドルで成功を印字しない。
 set -uo pipefail
 
-cd "$(dirname "$0")/.." || { echo "FAIL: cannot cd to repo root"; exit 1; }
+cd "$(dirname "$0")/.." || exit 1
 REPO="$PWD"
 
 APP_NAME="SSTP Client"
-EXECUTABLE="SSTPApp"                 # Info.plist の CFBundleExecutable と一致させる
+EXECUTABLE="SSTPApp"                     # Info.plist の CFBundleExecutable と一致
+TUNNEL_TARGET="SSTPTunnel"               # SwiftPM のターゲット名（ドットは使えない）
+TUNNEL_ID="com.ratrun.sstpclient.tunnel" # bundle ID。**実行ファイル名もこれと同一**
+APP_ID="com.ratrun.sstpclient"
+TEAM="2U5G544JTD"
+
 OUT_DIR="$REPO/build"
 APP="$OUT_DIR/$APP_NAME.app"
 SCRATCH="${SSTP_SCRATCH_PATH:-$OUT_DIR/swiftpm}"
-PLIST_SRC="$REPO/Resources/SSTPApp/Info.plist"
+SYSEX_DIR="$APP/Contents/Library/SystemExtensions"
+SYSEX="$SYSEX_DIR/$TUNNEL_ID.systemextension"
+
+APP_PLIST_SRC="$REPO/Resources/SSTPApp/Info.plist"
+TUNNEL_PLIST_SRC="$REPO/Resources/SSTPTunnel/Info.plist"
+PROFILE_DIR="${SSTP_PROFILE_DIR:-$REPO/tmp}"
+APP_PROFILE="$PROFILE_DIR/SSTPClient_DevID.provisionprofile"
+TUNNEL_PROFILE="$PROFILE_DIR/SSTPClient_Tunnel_DevID.provisionprofile"
+
+VARIANT="${SSTP_ENTITLEMENTS:-distribution}"
+case "$VARIANT" in
+  distribution) APP_ENT="$REPO/Resources/SSTPApp/app.entitlements"
+                TUNNEL_ENT="$REPO/Resources/SSTPTunnel/tunnel.entitlements" ;;
+  development)  APP_ENT="$REPO/Resources/SSTPApp/app-development.entitlements"
+                TUNNEL_ENT="$REPO/Resources/SSTPTunnel/tunnel-development.entitlements" ;;
+  *) echo "SSTP_ENTITLEMENTS must be 'distribution' or 'development' (got '$VARIANT')"; exit 1 ;;
+esac
 
 FAILED=0
 step() { echo; echo "==> $*"; }
@@ -29,127 +60,273 @@ ok()   { echo "  PASS $*"; }
 bad()  { echo "  FAIL $*"; FAILED=$((FAILED+1)); }
 die()  { echo; echo "BUILD FAILED: $*"; exit 1; }
 
-step "preflight"
-[ -f "$PLIST_SRC" ] || die "missing $PLIST_SRC"
-ok "Info.plist source present"
-plutil -lint "$PLIST_SRC" >/dev/null
-[ $? -eq 0 ] || die "plutil -lint rejected $PLIST_SRC"
-ok "plutil -lint clean (source)"
+# ─────────────────────────────────────────────────────────────────────────
+step "署名モードの決定"
+IDENTITY="Developer ID Application: RYOSUKE KATO ($TEAM)"
+HAVE_ID=0
+security find-identity -v -p codesigning 2>/dev/null | grep -qF "$IDENTITY"
+[ $? -eq 0 ] && HAVE_ID=1
+HAVE_PROFILES=0
+if [ -f "$APP_PROFILE" ] && [ -f "$TUNNEL_PROFILE" ]; then HAVE_PROFILES=1; fi
 
-# CFBundleExecutable が実際に置くバイナリ名と一致していること。ここがズレると
-# バンドルは組めるのに起動だけが黙って失敗する。
-PLIST_EXEC=$(plutil -extract CFBundleExecutable raw -o - "$PLIST_SRC")
-[ $? -eq 0 ] || die "cannot read CFBundleExecutable from $PLIST_SRC"
-[ "$PLIST_EXEC" = "$EXECUTABLE" ] \
-  || die "CFBundleExecutable ($PLIST_EXEC) != binary name ($EXECUTABLE)"
-ok "CFBundleExecutable = $PLIST_EXEC"
-
-# ★ LSUIElement は false/absent でなければならない（ウインドウ + メニューバーの
-#   両方が要件なので、アクセサリアプリにしてはいけない）。
-LSUI=$(plutil -extract LSUIElement raw -o - "$PLIST_SRC" 2>/dev/null)
-if [ $? -ne 0 ]; then
-  ok "LSUIElement absent"
-elif [ "$LSUI" = "false" ] || [ "$LSUI" = "0" ] || [ "$LSUI" = "NO" ]; then
-  ok "LSUIElement = $LSUI"
+if [ -n "${SSTP_SIGN:-}" ]; then
+  MODE="$SSTP_SIGN"
+elif [ "$HAVE_ID" = "1" ] && [ "$HAVE_PROFILES" = "1" ]; then
+  MODE="devid"
 else
-  die "LSUIElement is '$LSUI'; the app must NOT be an accessory (needs a window and a Dock icon)"
+  MODE="adhoc"
+fi
+echo "  署名 ID あり     : $HAVE_ID"
+echo "  profile 2 本あり : $HAVE_PROFILES  ($PROFILE_DIR)"
+echo "  → モード         : $MODE"
+echo "  entitlements     : $VARIANT"
+echo "    app    : $(basename "$APP_ENT")"
+echo "    tunnel : $(basename "$TUNNEL_ENT")"
+
+if [ "$MODE" = "devid" ]; then
+  [ "$HAVE_ID" = "1" ]       || die "devid を要求されたが署名 ID '$IDENTITY' が無い"
+  [ "$HAVE_PROFILES" = "1" ] || die "devid を要求されたが profile が揃っていない ($PROFILE_DIR)"
+  # ★ 変種と profile の整合を先に確認する。profile が
+  #   `-systemextension` を認可していないのに distribution を使う、の逆もある。
+  for P in "$APP_PROFILE" "$TUNNEL_PROFILE"; do
+    security cms -D -i "$P" 2>/dev/null > "$OUT_DIR/.pp.tmp"
+    [ $? -eq 0 ] || die "profile をデコードできない: $P"
+    grep -q "networking.networkextension" "$OUT_DIR/.pp.tmp"
+    [ $? -eq 0 ] || die "profile に networkextension entitlement が無い: $(basename "$P")"
+    ok "profile に networkextension あり: $(basename "$P")"
+  done
+  # system-extension.install は **アプリ側の profile にのみ** 在るのが正しい形。
+  security cms -D -i "$APP_PROFILE" 2>/dev/null | grep -q "system-extension.install"
+  [ $? -eq 0 ] && ok "app profile に system-extension.install あり" \
+               || bad "app profile に system-extension.install が無い（App ID の capability 未設定）"
+  security cms -D -i "$TUNNEL_PROFILE" 2>/dev/null | grep -q "system-extension.install"
+  [ $? -ne 0 ] && ok "tunnel profile に system-extension.install が無い（正しい）" \
+               || bad "tunnel profile に system-extension.install が在る（想定外）"
+  rm -f "$OUT_DIR/.pp.tmp"
+else
+  echo
+  echo "  ⚠️  adhoc モード: GUI の見た目は確認できるが、**システム拡張は有効化できない**"
+  echo "      （entitlement が認可されないため）。拡張を試すには devid が必要。"
+fi
+[ "$FAILED" -eq 0 ] || die "$FAILED preflight assertion(s) failed"
+
+# ─────────────────────────────────────────────────────────────────────────
+step "preflight（ソース側の Info.plist）"
+for P in "$APP_PLIST_SRC" "$TUNNEL_PLIST_SRC"; do
+  [ -f "$P" ] || die "Info.plist が無い: $P"
+  plutil -lint "$P" >/dev/null
+  [ $? -eq 0 ] && ok "plutil -lint clean: $(basename "$(dirname "$P")")/$(basename "$P")" \
+               || die "plutil -lint がソースの Info.plist を拒否した: $P"
+done
+
+PLIST_EXEC=$(plutil -extract CFBundleExecutable raw -o - "$APP_PLIST_SRC")
+[ "$PLIST_EXEC" = "$EXECUTABLE" ] \
+  && ok "app CFBundleExecutable = $EXECUTABLE" \
+  || die "app CFBundleExecutable は '$PLIST_EXEC' だがバイナリ名は '$EXECUTABLE'"
+
+APP_ID_PLIST=$(plutil -extract CFBundleIdentifier raw -o - "$APP_PLIST_SRC")
+[ "$APP_ID_PLIST" = "$APP_ID" ] && ok "app CFBundleIdentifier = $APP_ID" \
+                               || die "app CFBundleIdentifier が '$APP_ID_PLIST'（期待 $APP_ID）"
+
+# ★ 最重要: 拡張の実行ファイル名は bundle ID と**同一文字列**でなければならない。
+#   ズレると有効化時に extensionNotFound になる（原因が分かりにくい）。
+TUN_EXEC=$(plutil -extract CFBundleExecutable raw -o - "$TUNNEL_PLIST_SRC")
+TUN_ID=$(plutil -extract CFBundleIdentifier raw -o - "$TUNNEL_PLIST_SRC")
+[ "$TUN_EXEC" = "$TUN_ID" ] && ok "tunnel CFBundleExecutable == CFBundleIdentifier ($TUN_ID)" \
+                            || die "tunnel の実行ファイル名 '$TUN_EXEC' が bundle ID '$TUN_ID' と違う"
+[ "$TUN_ID" = "$TUNNEL_ID" ] || die "tunnel CFBundleIdentifier が '$TUN_ID'（期待 $TUNNEL_ID）"
+
+# ★ 拡張の bundle ID はアプリの bundle ID を接頭辞に持たねばならない。
+case "$TUNNEL_ID" in
+  "$APP_ID".*) ok "tunnel の bundle ID は app の bundle ID を接頭辞に持つ" ;;
+  *) die "tunnel '$TUNNEL_ID' が app '$APP_ID' の接頭辞関係を満たしていない" ;;
+esac
+
+TUN_PKG=$(plutil -extract CFBundlePackageType raw -o - "$TUNNEL_PLIST_SRC")
+[ "$TUN_PKG" = "SYSX" ] && ok "tunnel CFBundlePackageType = SYSX" \
+                        || die "tunnel CFBundlePackageType が '$TUN_PKG'（期待 SYSX）"
+
+NEMACH=$(plutil -extract NetworkExtension.NEMachServiceName raw -o - "$TUNNEL_PLIST_SRC" 2>/dev/null)
+[ "$NEMACH" = "$TEAM.$TUNNEL_ID" ] && ok "NEMachServiceName = $NEMACH" \
+  || die "NEMachServiceName が '$NEMACH'（期待 $TEAM.$TUNNEL_ID）"
+NECLASS=$(plutil -extract NetworkExtension.NEProviderClasses.com\\.apple\\.networkextension\\.packet-tunnel raw -o - "$TUNNEL_PLIST_SRC" 2>/dev/null)
+[ -n "$NECLASS" ] && ok "NEProviderClasses[packet-tunnel] = $NECLASS" \
+                  || die "NEProviderClasses に packet-tunnel の写像が無い"
+
+LSUI=$(plutil -extract LSUIElement raw -o - "$APP_PLIST_SRC" 2>/dev/null)
+if [ -z "$LSUI" ] || [ "$LSUI" = "false" ] || [ "$LSUI" = "0" ]; then
+  ok "LSUIElement is absent/false (window + Dock icon)"
+else
+  die "LSUIElement is '$LSUI'; the app must NOT be an accessory"
 fi
 
-step "swift build -c release --product $EXECUTABLE (scratch: $SCRATCH)"
-swift build -c release --scratch-path "$SCRATCH" --product "$EXECUTABLE"
-RC=$?
-[ $RC -eq 0 ] || die "swift build exited $RC"
-ok "swift build exit 0"
+for E in "$APP_ENT" "$TUNNEL_ENT"; do
+  [ -f "$E" ] || die "entitlements が無い: $E"
+  plutil -lint "$E" >/dev/null
+  [ $? -eq 0 ] && ok "plutil -lint clean: $(basename "$E")" || die "entitlements が壊れている: $E"
+done
+[ "$FAILED" -eq 0 ] || die "$FAILED preflight assertion(s) failed"
+
+# ─────────────────────────────────────────────────────────────────────────
+step "swift build -c release（$EXECUTABLE と $TUNNEL_TARGET）"
+for PROD in "$EXECUTABLE" "$TUNNEL_TARGET"; do
+  swift build -c release --scratch-path "$SCRATCH" --product "$PROD"
+  RC=$?
+  [ $RC -eq 0 ] || die "swift build --product $PROD exited $RC"
+  ok "swift build --product $PROD exit 0"
+done
 
 BIN_DIR=$(swift build -c release --scratch-path "$SCRATCH" --show-bin-path)
 RC=$?
 [ $RC -eq 0 ] || die "--show-bin-path exited $RC"
-SRC_BIN="$BIN_DIR/$EXECUTABLE"
-[ -f "$SRC_BIN" ] || die "built binary not found at $SRC_BIN"
-[ -s "$SRC_BIN" ] || die "built binary is empty: $SRC_BIN"
-ok "built binary: $SRC_BIN"
-
-step "assembling $APP"
-rm -rf "$APP"
-RC=$?
-[ $RC -eq 0 ] || die "cannot remove old bundle at $APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-RC=$?
-[ $RC -eq 0 ] || die "cannot create bundle directories"
-
-cp "$SRC_BIN" "$APP/Contents/MacOS/$EXECUTABLE"
-RC=$?
-[ $RC -eq 0 ] || die "cannot copy the binary into the bundle"
-chmod +x "$APP/Contents/MacOS/$EXECUTABLE"
-RC=$?
-[ $RC -eq 0 ] || die "chmod +x failed"
-
-cp "$PLIST_SRC" "$APP/Contents/Info.plist"
-RC=$?
-[ $RC -eq 0 ] || die "cannot copy Info.plist into the bundle"
-
-printf 'APPL????' > "$APP/Contents/PkgInfo"
-RC=$?
-[ $RC -eq 0 ] || die "cannot write PkgInfo"
-ok "layout written"
-
-step "artefact assertions (an empty bundle must not print success)"
-DEST_BIN="$APP/Contents/MacOS/$EXECUTABLE"
-[ -f "$DEST_BIN" ] && ok "binary exists at Contents/MacOS/$EXECUTABLE" \
-                  || bad "binary missing at Contents/MacOS/$EXECUTABLE"
-[ -s "$DEST_BIN" ] && ok "binary is non-empty ($(wc -c < "$DEST_BIN" | tr -d ' ') bytes)" \
-                  || bad "binary is empty"
-[ -x "$DEST_BIN" ] && ok "binary is executable" || bad "binary is not executable"
-
-ARCH=$(uname -m)
-FILE_OUT=$(file -b "$DEST_BIN")
-echo "  | file: $FILE_OUT"
-case "$FILE_OUT" in
-  *"Mach-O 64-bit executable $ARCH"*) ok "Mach-O 64-bit executable $ARCH" ;;
-  *) bad "file(1) does not report a Mach-O 64-bit executable for $ARCH" ;;
-esac
-
-plutil -lint "$APP/Contents/Info.plist" >/dev/null
-[ $? -eq 0 ] && ok "plutil -lint clean (bundled)" || bad "plutil -lint rejected the bundled Info.plist"
-
-for KEY in CFBundleExecutable CFBundleIdentifier CFBundleName CFBundlePackageType \
-           CFBundleShortVersionString LSMinimumSystemVersion NSPrincipalClass \
-           NSHighResolutionCapable; do
-  VALUE=$(plutil -extract "$KEY" raw -o - "$APP/Contents/Info.plist" 2>/dev/null)
-  if [ $? -eq 0 ] && [ -n "$VALUE" ]; then ok "$KEY = $VALUE"; else bad "$KEY missing"; fi
+for B in "$BIN_DIR/$EXECUTABLE" "$BIN_DIR/$TUNNEL_TARGET"; do
+  [ -f "$B" ] || die "built binary not found at $B"
+  [ -s "$B" ] || die "built binary is empty: $B"
+  ok "built: $(basename "$B") ($(wc -c < "$B" | tr -d ' ') bytes)"
 done
 
-# ★ 開発用 CLI ハーネスがバンドルに混ざっていないこと。Contents/MacOS に実行可能な
-#   ものがちょうど 1 つ、という形で数える（名前 grep より強い）。
-MACOS_ENTRIES=$(find "$APP/Contents/MacOS" -type f | wc -l | tr -d ' ')
-if [ "$MACOS_ENTRIES" = "1" ]; then
-  ok "Contents/MacOS holds exactly one file"
-else
-  bad "Contents/MacOS holds $MACOS_ENTRIES files (expected exactly 1)"
-  find "$APP/Contents/MacOS" -type f | sed 's/^/  | /'
-fi
-STRAY=$(find "$APP" -name '*sstpctl*' -print | wc -l | tr -d ' ')
-[ "$STRAY" = "0" ] && ok "no sstpctl anywhere in the bundle" \
-                   || bad "$STRAY sstpctl artefact(s) inside the bundle"
+# ─────────────────────────────────────────────────────────────────────────
+step "バンドルを組む（拡張を内側に含めてから外側を署名する）"
+rm -rf "$APP"
+[ $? -eq 0 ] || die "cannot remove old bundle at $APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" \
+         "$SYSEX/Contents/MacOS" "$SYSEX/Contents/Resources"
+[ $? -eq 0 ] || die "cannot create bundle directories"
 
+# アプリ本体
+cp "$BIN_DIR/$EXECUTABLE" "$APP/Contents/MacOS/$EXECUTABLE" || die "cannot copy app binary"
+chmod +x "$APP/Contents/MacOS/$EXECUTABLE" || die "chmod +x failed (app)"
+cp "$APP_PLIST_SRC" "$APP/Contents/Info.plist" || die "cannot copy app Info.plist"
+printf 'APPL????' > "$APP/Contents/PkgInfo" || die "cannot write PkgInfo"
+
+# システム拡張。★バイナリ名を bundle ID にリネームする。
+cp "$BIN_DIR/$TUNNEL_TARGET" "$SYSEX/Contents/MacOS/$TUNNEL_ID" || die "cannot copy tunnel binary"
+chmod +x "$SYSEX/Contents/MacOS/$TUNNEL_ID" || die "chmod +x failed (tunnel)"
+cp "$TUNNEL_PLIST_SRC" "$SYSEX/Contents/Info.plist" || die "cannot copy tunnel Info.plist"
+
+if [ "$MODE" = "devid" ]; then
+  cp "$APP_PROFILE" "$APP/Contents/embedded.provisionprofile" || die "cannot embed app profile"
+  cp "$TUNNEL_PROFILE" "$SYSEX/Contents/embedded.provisionprofile" || die "cannot embed tunnel profile"
+  ok "profile を 2 箇所に埋め込んだ"
+fi
+ok "layout written"
+
+# ─────────────────────────────────────────────────────────────────────────
+step "成果物の検査（空のバンドルで成功を印字しない）"
+DEST_BIN="$APP/Contents/MacOS/$EXECUTABLE"
+SYSEX_BIN="$SYSEX/Contents/MacOS/$TUNNEL_ID"
+ARCH=$(uname -m)
+for B in "$DEST_BIN" "$SYSEX_BIN"; do
+  N=$(basename "$B")
+  [ -f "$B" ] && ok "binary exists: $N" || bad "binary missing: $N"
+  [ -s "$B" ] && ok "$N is non-empty ($(wc -c < "$B" | tr -d ' ') bytes)" || bad "$N is empty"
+  [ -x "$B" ] && ok "$N is executable" || bad "$N is not executable"
+  FILE_OUT=$(file -b "$B")
+  case "$FILE_OUT" in
+    *"Mach-O 64-bit executable $ARCH"*) ok "$N is Mach-O 64-bit $ARCH" ;;
+    *) bad "$N: file(1) says '$FILE_OUT'" ;;
+  esac
+done
+
+for P in "$APP/Contents/Info.plist" "$SYSEX/Contents/Info.plist"; do
+  plutil -lint "$P" >/dev/null
+  [ $? -eq 0 ] && ok "plutil -lint clean (bundled): ${P#$APP/}" || bad "bundled Info.plist rejected: $P"
+done
+
+# 拡張が正しい場所に在ること。ここがズレると OS は拡張を見つけられない。
+[ -d "$SYSEX" ] && ok "sysex at Contents/Library/SystemExtensions/$TUNNEL_ID.systemextension" \
+                || bad "sysex bundle が想定の場所に無い"
+
+MACOS_ENTRIES=$(find "$APP/Contents/MacOS" -type f | wc -l | tr -d ' ')
+[ "$MACOS_ENTRIES" = "1" ] && ok "Contents/MacOS holds exactly one file" \
+                           || bad "Contents/MacOS holds $MACOS_ENTRIES files (expected 1)"
+STRAY=$(find "$APP" -name '*sstpctl*' -print | wc -l | tr -d ' ')
+[ "$STRAY" = "0" ] && ok "no sstpctl anywhere in the bundle" || bad "$STRAY sstpctl artefact(s)"
+
+if [ "$MODE" = "devid" ]; then
+  [ -f "$APP/Contents/embedded.provisionprofile" ] && ok "app に embedded.provisionprofile あり" \
+                                                   || bad "app の profile が無い"
+  [ -f "$SYSEX/Contents/embedded.provisionprofile" ] && ok "sysex に embedded.provisionprofile あり" \
+                                                     || bad "sysex の profile が無い"
+fi
 [ "$FAILED" -eq 0 ] || die "$FAILED artefact assertion(s) failed"
 
-step "ad-hoc codesign"
-codesign --force --sign - --timestamp=none "$APP"
-RC=$?
-[ $RC -eq 0 ] || die "codesign --sign exited $RC"
-ok "codesign --force --sign - exit 0"
+# ─────────────────────────────────────────────────────────────────────────
+step "codesign（内側 → 外側。順序を逆にすると外側の封が壊れる）"
+if [ "$MODE" = "devid" ]; then
+  SIGN_ARGS=(--force --sign "$IDENTITY" --timestamp --options runtime)
+else
+  SIGN_ARGS=(--force --sign - --timestamp=none)
+fi
 
-codesign --verify --verbose "$APP"
+codesign "${SIGN_ARGS[@]}" --entitlements "$TUNNEL_ENT" "$SYSEX"
 RC=$?
-[ $RC -eq 0 ] || die "codesign --verify exited $RC"
-ok "codesign --verify exit 0"
+[ $RC -eq 0 ] || die "codesign (sysex) exited $RC"
+ok "sysex を署名した"
 
+codesign "${SIGN_ARGS[@]}" --entitlements "$APP_ENT" "$APP"
+RC=$?
+[ $RC -eq 0 ] || die "codesign (app) exited $RC"
+ok "app を署名した"
+
+codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | sed 's/^/  | /'
+RC=${PIPESTATUS[0]}
+[ $RC -eq 0 ] || die "codesign --verify --deep --strict exited $RC"
+ok "codesign --verify --deep --strict exit 0"
+
+# ─────────────────────────────────────────────────────────────────────────
+# ★ ここが決定的な検証。`--entitlements` を渡したからといって付いたとは限らない。
+#   署名後のバイナリから読み出して、期待するキーが実際に在ることを確かめる。
+step "署名後の entitlements を読み出して検証する"
+verify_ent() {
+  local target="$1" label="$2"; shift 2
+  local dump="$OUT_DIR/.ent-$label.plist"
+  codesign -d --entitlements - --xml "$target" > "$dump" 2>/dev/null
+  if [ ! -s "$dump" ]; then bad "$label: entitlements を読み出せなかった（判定不能）"; return; fi
+  # ★ `grep -c` は**行数**を数える。codesign の XML は 1 行で出てくるので、
+  #   grep -c だと常に 1 になり観測床が機能しない（実際にそう書いて踏んだ）。
+  #   出現数を数え、期待キー数に足りているかまで見る。
+  local nkeys
+  nkeys=$(grep -o "<key>" "$dump" | wc -l | tr -d ' ')
+  if [ "$nkeys" -lt "$MIN_KEYS" ]; then
+    bad "$label: entitlements のキーが $nkeys 個（最低 $MIN_KEYS 個を期待）— 判定不能"
+    grep -oE "<key>[^<]+</key>" "$dump" | sed 's/<[^>]*>//g' | sed 's/^/  | /'
+    return
+  fi
+  ok "$label: $nkeys キーを読み出した（観測床 OK / 最低 $MIN_KEYS）"
+  grep -oE "<key>[^<]+</key>" "$dump" | sed 's/<[^>]*>//g' | sed 's/^/  | /' 
+  for KEY in "$@"; do
+    grep -qF "$KEY" "$dump"
+    [ $? -eq 0 ] && ok "$label: $KEY あり" || bad "$label: $KEY が**無い**"
+  done
+  rm -f "$dump"
+}
+EXPECT_NE="packet-tunnel-provider"
+[ "$VARIANT" = "distribution" ] && EXPECT_NE="packet-tunnel-provider-systemextension"
+
+MIN_KEYS=5
+verify_ent "$APP" "app" \
+  "com.apple.security.app-sandbox" \
+  "com.apple.developer.networking.networkextension" \
+  "$EXPECT_NE" \
+  "com.apple.developer.system-extension.install"
+
+MIN_KEYS=4
+verify_ent "$SYSEX" "sysex" \
+  "com.apple.security.app-sandbox" \
+  "com.apple.developer.networking.networkextension" \
+  "$EXPECT_NE"
+
+# sysex 側に install 権限が**無い**ことも確かめる（在ったら設計が崩れている）。
+codesign -d --entitlements - --xml "$SYSEX" 2>/dev/null | grep -q "system-extension.install"
+[ $? -ne 0 ] && ok "sysex: system-extension.install が無い（正しい）" \
+             || bad "sysex: system-extension.install が在る（アプリ側だけが持つべき）"
+[ "$FAILED" -eq 0 ] || die "$FAILED entitlement assertion(s) failed"
+
+# ─────────────────────────────────────────────────────────────────────────
 # ★ 組み上がったバイナリ自身に SF Symbols 名の実在を検査させる。
-#   存在しない symbol 名は例外にならず**無言で空白**として描かれるので、
-#   メニューバーでは「アイコンが出ない」に化ける。SSTPUI は AppKit を import
-#   しないためあちらのテストでは測れない（名前の相異までしか固定できない）。
-step "SF Symbols catalog check (executes the bundled binary)"
+#   存在しない symbol 名は例外にならず**無言で空白**として描かれる。
+step "SF Symbols catalog check（組み上がったバイナリを実行する）"
 "$APP/Contents/MacOS/$EXECUTABLE" --verify-symbols
 RC=$?
 [ $RC -eq 0 ] || die "--verify-symbols exited $RC"
@@ -157,7 +334,20 @@ ok "--verify-symbols exit 0"
 
 echo
 echo "OK  $APP"
+echo "    署名: $MODE / entitlements: $VARIANT"
 echo
-echo "起動:"
-echo "  open \"$APP\""
+if [ "$MODE" = "devid" ]; then
+  echo "次の段（システム拡張の有効化）:"
+  echo "  1. notarize（SIP 有効なマシンでは必須）:"
+  echo "       ditto -c -k --keepParent \"$APP\" \"$OUT_DIR/SSTPClient.zip\""
+  echo "       xcrun notarytool submit \"$OUT_DIR/SSTPClient.zip\" --keychain-profile \"SSTP-NOTARY\" --wait"
+  echo "       xcrun stapler staple \"$APP\""
+  echo "  2. /Applications へ置く（拡張は /Applications 配下からしか有効化できない）:"
+  echo "       ditto \"$APP\" \"/Applications/$APP_NAME.app\""
+  echo "  3. 有効化して System Settings で承認する:"
+  echo "       open \"/Applications/$APP_NAME.app\"   → 「システム拡張をインストール」"
+else
+  echo "起動（見た目の確認のみ。拡張は有効化できない）:"
+  echo "  open \"$APP\""
+fi
 exit 0

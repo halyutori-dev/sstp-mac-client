@@ -23,6 +23,7 @@ struct SSTPClientApp: App {
 
     @StateObject private var store: AppTunnelStore
     @StateObject private var coordinator: SessionCoordinator
+    @StateObject private var installer = SystemExtensionInstaller()
 
     init() {
         let store = AppTunnelStore()
@@ -32,7 +33,7 @@ struct SSTPClientApp: App {
 
     var body: some Scene {
         WindowGroup(id: Self.mainWindowID) {
-            MainWindowView(store: store, coordinator: coordinator)
+            MainWindowView(store: store, coordinator: coordinator, installer: installer)
         }
         .defaultSize(width: 560, height: 700)
         .windowResizability(.contentMinSize)

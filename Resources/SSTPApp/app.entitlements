@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  app.entitlements — コンテナアプリ（com.ratrun.sstpclient）用。**Developer ID 配布向け**。
+
+  ★ 値は provisioning profile が認可するものと一致していなければならない。
+    profile は 8 種の NE provider すべてを認可しているが、ここでは**実際に使う 1 つだけ**を
+    名乗る（最小権限。profile が許すことと、こちらが要求することは別）。
+
+  ★ `-systemextension` サフィックス付きは **Developer ID 配布用**。
+    Apple Development 署名で開発するときはサフィックス無し（`packet-tunnel-provider`）を
+    使う。この付け替え忘れが「Profile doesn't support Network Extensions」の正体なので、
+    ファイルを 2 本に分けている（もう 1 本は app-development.entitlements）。
+
+  ★ App Sandbox はコンテナアプリと provider の両方で必須（一次資料）。
+    sandbox を入れると login Keychain の既存項目の読み出しに macOS の承認が要る場合がある。
+    その経路が塞がってもアプリが使えるよう、UI 側に SecureField 経路を残してある。
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>packet-tunnel-provider-systemextension</string>
+	</array>
+	<key>com.apple.developer.system-extension.install</key>
+	<true/>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>2U5G544JTD.com.ratrun.sstpclient</string>
+	</array>
+</dict>
+</plist>

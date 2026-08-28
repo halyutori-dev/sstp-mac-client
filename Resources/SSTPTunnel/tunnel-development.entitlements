@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  tunnel.entitlements — システム拡張（com.ratrun.sstpclient.tunnel）用。Developer ID 配布向け。
+
+  ★ `com.apple.developer.system-extension.install` は **入れない**。あれは
+    「拡張をインストールしてよいか」の権限で、インストールするのはコンテナアプリ側。
+    拡張はインストールされる側なので持つ意味がなく、profile も認可していない
+    （実測: tunnel の profile に当該キーは存在しない）。
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>packet-tunnel-provider</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>2U5G544JTD.com.ratrun.sstpclient</string>
+	</array>
+</dict>
+</plist>
