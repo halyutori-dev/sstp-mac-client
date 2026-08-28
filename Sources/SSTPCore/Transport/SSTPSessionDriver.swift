@@ -66,7 +66,11 @@ public struct SSTPSessionOptions: Sendable {
     /// default must be the seam value (there is a test).
     public var connectDeadline: Duration
     /// How long to hold an established session before disconnecting cleanly.
-    public var holdDuration: Duration
+    /// 確立後にこの時間だけ保持してから clean disconnect する。
+    /// **`nil` = 無期限**（呼び出し側が止めるまで保持する）。GUI はこれを使う。
+    /// 以前は非 optional だったため、GUI 側が「365 日」という実質到達しない値を渡す
+    /// 回避を強いられていた（U2 レーンの申し送り）。回避を消すのが正しい。
+    public var holdDuration: Duration?
     public var pollInterval: Duration
     /// Stop at `CALL_CONNECT_ACK` and disconnect cleanly, without opening PPP.
     ///
@@ -80,7 +84,7 @@ public struct SSTPSessionOptions: Sendable {
     public init(host: String,
                 requestedAuth: RequestedAuthMethod,
                 connectDeadline: Duration = SSTPTiming.connectAttemptDeadline,
-                holdDuration: Duration = .seconds(30),
+                holdDuration: Duration? = .seconds(30),
                 pollInterval: Duration = .milliseconds(20),
                 stopAfterACK: Bool = false) {
         self.host = host
@@ -188,7 +192,8 @@ public final class SSTPSessionDriver {
             }
             if let failure = deadlineFailure(now: now) { throw failure }
             if let established = establishedAt,
-               established.duration(to: now) >= options.holdDuration {
+               let hold = options.holdDuration,
+               established.duration(to: now) >= hold {
                 summary.heldFor = established.duration(to: now)
                 summary.livenessVerdict = Self.describe(machine.livenessVerdict(now: now))
                 try await applySSTP(machine.requestDisconnect(now: now))

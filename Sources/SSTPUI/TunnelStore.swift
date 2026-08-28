@@ -1,0 +1,111 @@
+// TunnelStore.swift — W4-1 / U1。UI が状態を読む**唯一の場所**。
+//
+// 責務は「最新の TunnelSnapshot を持つ」と「そこから状態と表示を導出する」だけ。
+// ネットワーク・タイマ・資格情報は一切持たない（持たせた瞬間に UI の検証が実 I/O に
+// 依存し、純関数として swift test で確かめられなくなる。SSTPUI が AppKit/SwiftUI を
+// import しないのと同じ理由の分離）。
+//
+// ★D9 の要点 — ここが本ファイルの存在理由:
+//   `state` / `presentation` は **保存しない**。読むたびに f(snapshot, now()) を評価する。
+//   保存（キャッシュ）すると「新しい snapshot は届かないが時間だけ経った」場合に判定が
+//   凍り、応答が途絶えたセッションを「応答あり」と描き続ける。これは UI が嘘をつく形の
+//   一つで、W4-1 の拒否権に直接反する。
+//   時計は注入する（既定は実時計）。テストは `now` を進めるだけで
+//   alive → noResponse → failed(.reconnectGaveUp) を歩けなければならない。
+
+import Foundation
+import Combine
+import SSTPCore
+
+@MainActor
+public final class TunnelStore: ObservableObject {
+
+    /// 注入された時計。テストは進めたいだけ進められる箱を渡す。
+    /// **`Date` ではなく `ContinuousClock.Instant`**（時計合わせやスリープで巻き戻らない）。
+    private let clock: () -> ContinuousClock.Instant
+
+    /// セッション側から届いた最新のスナップショット。**唯一の保存状態**。
+    public private(set) var snapshot: TunnelSnapshot
+
+    public init(snapshot: TunnelSnapshot = TunnelSnapshot(),
+                clock: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+        self.snapshot = snapshot
+        self.clock = clock
+    }
+
+    // MARK: - 導出（読むたびに評価する。絶対にキャッシュしない）
+
+    /// 現在の状態。**計算プロパティであることが契約**。
+    public var state: TunnelUIState {
+        TunnelUIReducer.state(from: snapshot, now: clock())
+    }
+
+    /// 現在の表示語彙。状態と同じく読み取り時評価。
+    public var presentation: TunnelPresentation {
+        TunnelCopy.present(state)
+    }
+
+    // MARK: - 更新（すべて apply を通す）
+
+    /// セッション側からのスナップショット反映。変更通知はここ 1 箇所だけが出す。
+    public func apply(_ newSnapshot: TunnelSnapshot) {
+        objectWillChange.send()
+        snapshot = newSnapshot
+    }
+
+    /// 接続開始。前回のセッションの残骸（アドレス・DNS・死活・エラー）を**必ず捨てる**。
+    /// 残すと、失敗直後の再接続中に古いアドレスが表示され続ける。
+    public func beginConnecting(stage: ConnectingStage = .tls) {
+        apply(TunnelSnapshot(phase: .connecting(stage)))
+    }
+
+    /// 段だけを進める。IPCP で得たアドレス等は保つ（仕上げ中に消さない）。
+    /// `beginConnecting` との違いは「捨てるか保つか」。取り違えると表示が飛ぶ。
+    public func advance(to stage: ConnectingStage) {
+        var s = snapshot
+        s.phase = .connecting(stage)
+        apply(s)
+    }
+
+    /// セッション確立。**`routed` に既定値を置かない** — 呼び出し側に毎回宣言させる。
+    /// 既定 false を置くと「渡し忘れ」が型で落ちず、経路の有無という最も重要な事実が
+    /// 黙って決まってしまう（NE が入った日に真を渡すのは呼び出し側の責任）。
+    public func established(address: String, dns: [String], routed: Bool) {
+        apply(TunnelSnapshot(phase: .established,
+                             address: address,
+                             dns: dns,
+                             establishedAtWall: Date(),
+                             liveness: LivenessSample(establishedAt: clock()),
+                             lastError: nil,
+                             routed: routed))
+    }
+
+    /// 死活サンプルの差し替え。判定はしない（判定は reducer が now と一緒に行う）。
+    public func updateLiveness(_ sample: LivenessSample) {
+        var s = snapshot
+        s.liveness = sample
+        apply(s)
+    }
+
+    /// 切断中。アドレス等は残す（切断中の画面が空欄になるのを避ける）。
+    public func beginDisconnecting() {
+        var s = snapshot
+        s.phase = .disconnecting
+        apply(s)
+    }
+
+    /// 切断完了 → 未接続。セッションの痕跡はすべて捨てる。
+    public func finished() {
+        apply(TunnelSnapshot(phase: .idle))
+    }
+
+    /// 失敗。理由を必ず載せる（載せないと reducer が `.unexpected` に落ちる）。
+    /// `routed` は偽に戻す — 失敗したのに真が残ると「経路がある」という嘘が残る。
+    public func failed(_ error: TunnelUIError) {
+        var s = snapshot
+        s.phase = .failed
+        s.lastError = error
+        s.routed = false
+        apply(s)
+    }
+}

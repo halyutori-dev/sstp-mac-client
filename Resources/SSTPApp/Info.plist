@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Info.plist — `scripts/build-app.sh` が `SSTP Client.app/Contents/Info.plist` へコピーする。
+  Package.swift は凍結面なのでリソース宣言はしていない（SwiftPM のバンドルではなく、
+  スクリプトが手で .app を組む）。リポジトリで読めるようにここに置いてある。
+
+  ★ LSUIElement は **明示的に false**。ユーザーの要求は「ウインドウがあり、かつ
+    メニューバーにも居られる」ことなので、これはアクセサリではなく普通のアプリ。
+    true にすると Dock から消えて ⌘Tab にも出なくなる。
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ja</string>
+	<key>CFBundleExecutable</key>
+	<string>SSTPApp</string>
+	<key>CFBundleIdentifier</key>
+	<string>net.example.sstpclient</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>SSTP Client</string>
+	<key>CFBundleDisplayName</key>
+	<string>SSTP Client</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<false/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+</dict>
+</plist>

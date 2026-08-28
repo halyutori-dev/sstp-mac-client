@@ -42,13 +42,19 @@ public enum SSTPTiming {
     /// ESTABLISHED 後、ピアの往復を学習する窓。ここで観測できなければ fail-open（D10）。
     public static let peerLearnWindow: Duration = .seconds(20)
     /// startTunnel の 60 秒上限（C3/A1）に対する 1 試行あたりのデッドライン（D5）。
-    public static let connectAttemptDeadline: Duration = .seconds(12)
+    ///
+    /// ★12 秒から 20 秒へ引き上げた（2026-08-29 のライブ実測）。VPN Azure リレー経由では
+    /// **TLS の確立だけで約 8 秒**かかっており、12 秒だと PPP のラダー全体に 4 秒弱しか
+    /// 残らない。実際には完走したが余裕がゼロで、遅いだけの健全なサーバを「失敗」と
+    /// 誤判定する。`connectMaxAttempts`(2) × 20 秒 = 40 秒 < `connectTotalBudget`(45 秒)
+    /// に収まることを `TimingBudgetTests` が pin する。
+    public static let connectAttemptDeadline: Duration = .seconds(20)
     /// startTunnel 内での試行回数と総予算（D5）。
     public static let connectMaxAttempts = 2
     public static let connectTotalBudget: Duration = .seconds(45)
     /// LCP の restart timer と Max-Configure。**RFC 1661 §4.6 の既定（3 秒 × 10）は
-    /// 30 秒で `connectAttemptDeadline`(12 秒) を超えるため、そのままでは負けになる。**
-    /// ここは RFC の既定ではなく「予算に収まる値」を選ぶ: 2 秒 × 5 = 10 秒 < 12 秒。
+    /// 30 秒で `connectAttemptDeadline`(20 秒) を超えるため、そのままでは負けになる。**
+    /// ここは RFC の既定ではなく「予算に収まる値」を選ぶ: 2 秒 × 5 = 10 秒 < 20 秒。
     public static let lcpRestartInterval: Duration = .seconds(2)
     public static let lcpMaxConfigure = 5
     public static let lcpMaxTerminate = 2
