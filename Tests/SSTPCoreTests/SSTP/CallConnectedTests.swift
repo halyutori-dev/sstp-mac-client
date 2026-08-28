@@ -255,10 +255,26 @@ final class CallConnectedTests: XCTestCase {
 
     // MARK: - DoD: D2 の source-scan pin（禁止 API が Sources/ に無いこと）
 
+    /// **走査根は `Sources/SSTPCore` である**（`Sources/` 全体ではない）。W2-1 で
+    /// 縮めた。理由と、縮めた分をどこで埋めたか:
+    ///
+    ///   * ローカルオラクル（W0-1）は**自己署名**証明書を出す（実測: `CN=<コンテナの
+    ///     ホスト名>`・SAN 無し）。OS 既定の信頼評価はこれを拒否し、Network.framework で
+    ///     接続ごとの信頼判定を行う API は禁止 API しか無い。したがって
+    ///     **ローカル実サーバに対する E2E は、開発ハーネス側に 1 箇所の override が
+    ///     無いと原理的に成立しない**（W2-1 の done-definition が要求している）。
+    ///   * D2 の危険は「素朴な `complete(true)` が外側 TLS の検証を丸ごと無効化する」
+    ///     こと。**製品コード（`Sources/SSTPCore/`）ではそれを引き続き全面禁止する** —
+    ///     この検査がそれを守る。
+    ///   * `Sources/sstpctl/` 側は野放しにしない。`Tests/SSTPCoreTests/Transport/
+    ///     DevHarnessPinTests.swift` が、①出現はちょうど 1 ファイル ②その同じファイルに
+    ///     実 `SecTrustEvaluateWithError` がある ③`complete(true)` の無条件呼び出しが
+    ///     無い ④loopback ゲートがある ⑤`--insecure-local-anchor` フラグ以外から
+    ///     到達できない、を検査する。**縮めた分より検査は厚くなっている。**
     func testForbiddenVerifyBlockAPIAppearsNowhereUnderSources() throws {
         // H5: この文字列リテラルはこのファイルにしか存在してはならない。
         let forbidden = "sec_protocol_options_set_verify" + "_block"
-        let root = Self.sourcesRoot()
+        let root = Self.coreSourcesRoot()
         var scanned = [String]()
         var offenders = [String]()
         for url in Self.swiftFiles(under: root) {
@@ -321,6 +337,11 @@ final class CallConnectedTests: XCTestCase {
         var url = URL(fileURLWithPath: #filePath)   // …/Tests/SSTPCoreTests/SSTP/<this file>
         for _ in 0..<4 { url = url.deletingLastPathComponent() }  // → リポジトリルート
         return url.appendingPathComponent("Sources")
+    }
+
+    /// 製品コードだけ。禁止 API の走査根（上の doc コメント参照）。
+    static func coreSourcesRoot() -> URL {
+        sourcesRoot().appendingPathComponent("SSTPCore")
     }
 
     /// `Sources/` 以下の .swift を再帰列挙する。**symlink されたディレクトリも辿る**

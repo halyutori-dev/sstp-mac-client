@@ -8,11 +8,11 @@ OUT="$(swift test 2>&1)"; RC=$?
 echo "$OUT"
 # 'All tests' スイートの行に固定する（サブスイートの行を tail -1 で拾うと
 # 失敗しているのに TESTS_FAILED=0 と報告されうる。実測で確認済み）
-LINE=$(echo "$OUT" | grep -A2 "Test Suite 'All tests'" | grep -E "Executed [0-9]+ tests, with [0-9]+ failures?" | tail -1)
-[ -z "$LINE" ] && LINE=$(echo "$OUT" | grep -E "^\s*Executed [0-9]+ tests, with [0-9]+ failures?" | tail -1)
+LINE=$(echo "$OUT" | grep -A2 "Test Suite 'All tests'" | grep -E "Executed [0-9]+ tests, with (([0-9]+) tests? skipped and )?[0-9]+ failures?" | tail -1)
+[ -z "$LINE" ] && LINE=$(echo "$OUT" | grep -E "^\s*Executed [0-9]+ tests, with (([0-9]+) tests? skipped and )?[0-9]+ failures?" | tail -1)
 if [ -z "$LINE" ]; then echo "FAIL: XCTest の実行件数行が見つからない（0 件実行の緑を禁止）"; exit 1; fi
 N=$(echo "$LINE" | sed -E 's/.*Executed ([0-9]+) tests.*/\1/')
-F=$(echo "$LINE" | sed -E 's/.*with ([0-9]+) failures.*/\1/')
+F=$(echo "$LINE" | sed -E 's/.*[^0-9]([0-9]+) failures?.*/\1/')
 echo "TESTS_EXECUTED=$N TESTS_FAILED=$F FLOOR=$FLOOR"
 # クラッシュ検出: ランナーが落ちると失敗数に計上されないまま緑に見える
 if echo "$OUT" | grep -qE "Fatal error|Crash|signal [0-9]+|Index out of range"; then

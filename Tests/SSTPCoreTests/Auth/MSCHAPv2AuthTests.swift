@@ -386,8 +386,23 @@ final class MSCHAPv2AuthTests: XCTestCase {
         //      1. MSCHAPv2Authenticator … NT hash を作る（借用は init の 1 回だけ）
         //      2. PAPClient             … 平文を Authenticate-Request に載せる（D3 の同意型が必要）
         //    Seam.swift は `withSecret` の**定義**なので消費者ではない。
+        //
+        //    ★ W2-1 で走査範囲を `SSTPCore/` に限定した。理由と代償の埋め方:
+        //      * `CredentialProvider` の**実装**は必ず `func withSecret` を宣言するので、
+        //        この文字列検査から見ると「消費者が増えた」と区別できない。W2-1 は
+        //        Keychain を読む実装（`sstpctl/KeychainCredentials.swift`）を必要とし、
+        //        それを `Sources/SSTPCore` に置くと `SecretHygieneTests` の
+        //        `closureLoans.count == 2` が赤くなる（＝置き場所は sstpctl しかない）。
+        //      * 守りたい不変条件「**製品モジュールの中で**秘密を借用する消費者は 2 つ」は
+        //        この限定でそのまま維持される。
+        //      * `sstpctl` 側は `Tests/SSTPCoreTests/Transport/DevHarnessPinTests.swift` が
+        //        「`withSecret` の出現はちょうど 1 ファイル・それは宣言であり呼び出しでは
+        //        ない・そのファイルは秘密を String へ戻さない」を検査する。
         var withSecretCallSites: [String] = []
-        for file in scan.files where file.relativePath != "SSTPCore/Seam.swift" {
+        let coreFiles = scan.files.filter { $0.relativePath.hasPrefix("SSTPCore/") }
+        XCTAssertGreaterThanOrEqual(coreFiles.count, 8,
+            "SSTPCore/ の走査が空振りしている（\(coreFiles.count) ファイル）")
+        for file in coreFiles where file.relativePath != "SSTPCore/Seam.swift" {
             for (lineNo, line) in file.lines.enumerated()
             where line.contains("withSecret") && !SourceScan.isComment(line) {
                 withSecretCallSites.append("\(file.relativePath):\(lineNo + 1)")
