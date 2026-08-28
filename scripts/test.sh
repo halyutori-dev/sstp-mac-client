@@ -14,7 +14,11 @@ if [ -z "$LINE" ]; then echo "FAIL: XCTest の実行件数行が見つからな�
 N=$(echo "$LINE" | sed -E 's/.*Executed ([0-9]+) tests.*/\1/')
 F=$(echo "$LINE" | sed -E 's/.*with ([0-9]+) failures.*/\1/')
 echo "TESTS_EXECUTED=$N TESTS_FAILED=$F FLOOR=$FLOOR"
+# クラッシュ検出: ランナーが落ちると失敗数に計上されないまま緑に見える
+if echo "$OUT" | grep -qE "Fatal error|Crash|signal [0-9]+|Index out of range"; then
+  echo "FAIL: テストランナーがクラッシュした（失敗数には計上されない）"; exit 1
+fi
+[ $RC -ne 0 ] && { echo "FAIL: swift test が非 0 終了 (rc=$RC)"; exit 1; }
 [ "$F" -ne 0 ] && { echo "FAIL: 失敗が $F 件"; exit 1; }
 [ "$N" -lt "$FLOOR" ] && { echo "FAIL: 実行件数 $N が下限 $FLOOR 未満"; exit 1; }
-[ $RC -ne 0 ] && { echo "FAIL: swift test が非 0 終了"; exit 1; }
 echo "OK"; exit 0

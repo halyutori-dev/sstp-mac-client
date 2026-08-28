@@ -33,8 +33,10 @@ public enum SSTPTiming {
     public static let ownTimeout: Duration = .seconds(15)
     /// ピア側のタイムアウト。記録用（Proto_SSTP.h の SSTP_TIMEOUT）。
     public static let peerTimeout: Duration = .seconds(20)
-    /// LCP Echo の間隔。ownTimeout の内側で証拠を出せる値であること。
-    public static let lcpEchoInterval: Duration = .seconds(9)
+    /// LCP Echo の間隔。**検出時間 = interval × (missThreshold + 1)** なので、
+    /// 9 秒だと 27 秒かかり ownTimeout(15 秒) を超えてしまう（W1-5c が実測で指摘）。
+    /// 5 秒なら 5×3 = 15 秒 = ownTimeout に一致し、SSTP 層の echo と同じ tick に乗る。
+    public static let lcpEchoInterval: Duration = .seconds(5)
     /// LCP Echo の連続欠落でこの数に達したら死と判定する。
     public static let lcpEchoMissThreshold = 2
     /// ESTABLISHED 後、ピアの往復を学習する窓。ここで観測できなければ fail-open（D10）。
