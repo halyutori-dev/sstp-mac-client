@@ -44,6 +44,12 @@ public enum SSTPTiming {
     /// startTunnel 内での試行回数と総予算（D5）。
     public static let connectMaxAttempts = 2
     public static let connectTotalBudget: Duration = .seconds(45)
+    /// LCP の restart timer と Max-Configure。**RFC 1661 §4.6 の既定（3 秒 × 10）は
+    /// 30 秒で `connectAttemptDeadline`(12 秒) を超えるため、そのままでは負けになる。**
+    /// ここは RFC の既定ではなく「予算に収まる値」を選ぶ: 2 秒 × 5 = 10 秒 < 12 秒。
+    public static let lcpRestartInterval: Duration = .seconds(2)
+    public static let lcpMaxConfigure = 5
+    public static let lcpMaxTerminate = 2
 }
 
 // MARK: - D9: 死活のサンプルと判定（reducer は f(sample, now) の純関数）

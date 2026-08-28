@@ -18,14 +18,27 @@ public enum MSCHAPv2 {
     /// NtPasswordHash: MD4 over the password encoded as UTF-16LE, with NO
     /// terminating NUL. ("Only the password is hashed without including
     /// any terminating 0" -- RFC 2759 §8.3.)
-    public static func ntPasswordHash(password: String) -> [UInt8] {
-        MD4.hash(utf16LEBytes(password))
+    ///
+    /// **W1-7a: this is the ONE AND ONLY function in `Sources/` that touches a
+    /// secret directly.** Everything downstream works from the 16-byte
+    /// `NTHash`, which is a non-secret intermediate. A Swift `String` is
+    /// heap-allocated and cannot be reliably zeroed, so no password ever
+    /// crosses this boundary as a `String`; `SecretBytes.withUTF16LEBytes`
+    /// wipes its temporary buffer on the way out.
+    ///
+    /// The cardinality of this boundary (exactly one) is enforced
+    /// mechanically by `SecretHygieneTests`' checked-in API-surface golden,
+    /// not by a source grep (a grep is defeated by renaming the label).
+    public static func ntPasswordHash(_ secret: borrowing SecretBytes) -> NTHash {
+        NTHash(secret.withUTF16LEBytes { utf16le in
+            MD4.hash(Array(utf16le.bindMemory(to: UInt8.self)))
+        })
     }
 
     /// HashNtPasswordHash: MD4 over the 16-byte PasswordHash.
-    public static func hashNtPasswordHash(_ passwordHash: [UInt8]) -> [UInt8] {
-        precondition(passwordHash.count == 16)
-        return MD4.hash(passwordHash)
+    /// Returns PasswordHashHash, the input to RFC 3079 key derivation.
+    public static func hashNtPasswordHash(_ ntHash: NTHash) -> [UInt8] {
+        MD4.hash(ntHash.bytes)
     }
 
     // MARK: - §8.2 ChallengeHash
@@ -48,9 +61,9 @@ public enum MSCHAPv2 {
     /// ChallengeResponse: PasswordHash zero-padded to 21 bytes, split into
     /// three 7-byte chunks, each DES-ECB-encrypting the 8-byte Challenge
     /// under the (parity-expanded) 7-byte chunk as key.
-    public static func challengeResponse(challenge: [UInt8], passwordHash: [UInt8]) -> [UInt8] {
-        precondition(challenge.count == 8 && passwordHash.count == 16)
-        var zPasswordHash = passwordHash
+    public static func challengeResponse(challenge: [UInt8], ntHash: NTHash) -> [UInt8] {
+        precondition(challenge.count == 8)
+        var zPasswordHash = ntHash.bytes
         zPasswordHash.append(contentsOf: [UInt8](repeating: 0, count: 5)) // 16 -> 21
         var response = [UInt8]()
         for chunkStart in stride(from: 0, to: 21, by: 7) {
@@ -65,12 +78,11 @@ public enum MSCHAPv2 {
 
     public static func generateNTResponse(
         authenticatorChallenge: [UInt8], peerChallenge: [UInt8],
-        userName: [UInt8], password: String
+        userName: [UInt8], ntHash: NTHash
     ) -> [UInt8] {
         let challenge = challengeHash(
             peerChallenge: peerChallenge, authenticatorChallenge: authenticatorChallenge, userName: userName)
-        let passwordHash = ntPasswordHash(password: password)
-        return challengeResponse(challenge: challenge, passwordHash: passwordHash)
+        return challengeResponse(challenge: challenge, ntHash: ntHash)
     }
 
     // MARK: - §8.7 GenerateAuthenticatorResponse
@@ -92,12 +104,11 @@ public enum MSCHAPv2 {
     /// GenerateAuthenticatorResponse: returns the 42-octet ASCII string
     /// "S=" followed by 40 uppercase hex digits, per RFC 2759 §8.7.
     public static func generateAuthenticatorResponse(
-        password: String, ntResponse: [UInt8], peerChallenge: [UInt8],
+        ntHash: NTHash, ntResponse: [UInt8], peerChallenge: [UInt8],
         authenticatorChallenge: [UInt8], userName: [UInt8]
     ) -> String {
         precondition(ntResponse.count == 24)
-        let passwordHash = ntPasswordHash(password: password)
-        let passwordHashHash = hashNtPasswordHash(passwordHash)
+        let passwordHashHash = hashNtPasswordHash(ntHash)
 
         var d1 = Data()
         d1.append(contentsOf: passwordHashHash)
@@ -118,16 +129,10 @@ public enum MSCHAPv2 {
         return "S=" + hex
     }
 
-    // MARK: - Helpers
-
-    /// UTF-16LE encoding of `password`, no BOM, no terminating NUL.
-    static func utf16LEBytes(_ password: String) -> [UInt8] {
-        var bytes = [UInt8]()
-        bytes.reserveCapacity(password.utf16.count * 2)
-        for unit in password.utf16 {
-            bytes.append(UInt8(unit & 0xff))
-            bytes.append(UInt8((unit >> 8) & 0xff))
-        }
-        return bytes
-    }
+    // W1-7a: the old `utf16LEBytes(_ password: String)` helper is deliberately
+    // GONE. It was a second way for a plaintext `String` password to reach the
+    // crypto, bypassing `SecretBytes`. The UTF-16LE encoding now lives only in
+    // `SecretBytes.withUTF16LEBytes` (Seam.swift), which zeroes its scratch
+    // buffer; `SecretHygieneTests` pins that encoding THROUGH `ntPasswordHash`
+    // rather than against a copy of the conversion.
 }

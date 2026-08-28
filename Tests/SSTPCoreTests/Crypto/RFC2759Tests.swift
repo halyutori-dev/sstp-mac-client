@@ -20,7 +20,16 @@ final class RFC2759Tests: XCTestCase {
 
     // RFC 2759 §9.2 "Hash Example": UserName "User", Password "clientPass".
     let userName: [UInt8] = [0x55, 0x73, 0x65, 0x72] // "User"
-    let password = "clientPass"
+
+    // W1-7a: the RFC's own example password, restated as the input shape the
+    // production API now takes. It is deliberately fed through the REAL secret
+    // boundary (`MSCHAPv2.ntPasswordHash(_ secret: borrowing SecretBytes)`) so
+    // these vectors keep exercising the production path rather than a
+    // hand-transcribed NT hash. The expected values below are unchanged.
+    static let rfcExamplePassword = "clientPass"
+    var ntHashOfExamplePassword: NTHash {
+        MSCHAPv2.ntPasswordHash(SecretBytes(utf8Of: Self.rfcExamplePassword))
+    }
 
     let authenticatorChallenge: [UInt8] = [
         0x5B, 0x5D, 0x7C, 0x7D, 0x7B, 0x3F, 0x2F, 0x3E, 0x3C, 0x2C, 0x60, 0x21, 0x32, 0x26, 0x26, 0x28,
@@ -42,11 +51,11 @@ final class RFC2759Tests: XCTestCase {
     let expectedAuthenticatorResponse = "S=407A5589115FD0D6209F510FE9C04566932CDA56"
 
     func testNtPasswordHash() {
-        XCTAssertEqual(MSCHAPv2.ntPasswordHash(password: password), expectedPasswordHash)
+        XCTAssertEqual(ntHashOfExamplePassword.bytes, expectedPasswordHash)
     }
 
     func testHashNtPasswordHash() {
-        XCTAssertEqual(MSCHAPv2.hashNtPasswordHash(expectedPasswordHash), expectedPasswordHashHash)
+        XCTAssertEqual(MSCHAPv2.hashNtPasswordHash(NTHash(expectedPasswordHash)), expectedPasswordHashHash)
     }
 
     func testChallengeHash() {
@@ -59,21 +68,24 @@ final class RFC2759Tests: XCTestCase {
         // Isolates §8.5 ChallengeResponse (and therefore DES) from the
         // SHA1-based ChallengeHash step, using the RFC's own Challenge
         // and PasswordHash directly.
-        let response = MSCHAPv2.challengeResponse(challenge: expectedChallenge, passwordHash: expectedPasswordHash)
+        let response = MSCHAPv2.challengeResponse(
+            challenge: expectedChallenge, ntHash: NTHash(expectedPasswordHash))
         XCTAssertEqual(response, expectedNTResponse)
     }
 
     func testGenerateNTResponse_endToEnd() {
         // Full §8.1 pipeline: ChallengeHash -> NtPasswordHash -> ChallengeResponse.
+        // The NT hash comes from the RFC's own password via the production
+        // secret boundary, so this stays an end-to-end check.
         let response = MSCHAPv2.generateNTResponse(
             authenticatorChallenge: authenticatorChallenge, peerChallenge: peerChallenge,
-            userName: userName, password: password)
+            userName: userName, ntHash: ntHashOfExamplePassword)
         XCTAssertEqual(response, expectedNTResponse)
     }
 
     func testGenerateAuthenticatorResponse() {
         let resp = MSCHAPv2.generateAuthenticatorResponse(
-            password: password, ntResponse: expectedNTResponse, peerChallenge: peerChallenge,
+            ntHash: ntHashOfExamplePassword, ntResponse: expectedNTResponse, peerChallenge: peerChallenge,
             authenticatorChallenge: authenticatorChallenge, userName: userName)
         XCTAssertEqual(resp, expectedAuthenticatorResponse)
     }

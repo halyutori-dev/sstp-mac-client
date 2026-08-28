@@ -31,7 +31,10 @@ final class CReferenceParityTests: XCTestCase {
             0x0d, 0x0a, 0xe8, 0x31, 0xac, 0x3a, 0xe3, 0xd2,
             0x4f, 0x82, 0x6e, 0x93, 0x67, 0x9e, 0x36, 0xbc,
         ]
-        let keys = MPPE.getMppeKeys(password: "DukeNuke3D", ntResponse: ntResponse, isServer: false)
+        // W1-7a: the C reference's own embedded self-test password, run through the
+        // production secret boundary to get the NT hash the API now takes.
+        let ntHash = MSCHAPv2.ntPasswordHash(SecretBytes(utf8Of: "DukeNuke3D"))
+        let keys = MPPE.getMppeKeys(ntHash: ntHash, ntResponse: ntResponse, isServer: false)
 
         // Actual bytes printed by the compiled C reference (harness.c run):
         //   mppe_send_key = 000BC1DEA2CB8516BC77F552B9EC5A03
@@ -55,7 +58,10 @@ final class CReferenceParityTests: XCTestCase {
             0x82, 0x30, 0x9E, 0xCD, 0x8D, 0x70, 0x8B, 0x5E, 0xA0, 0x8F, 0xAA, 0x39,
             0x81, 0xCD, 0x83, 0x54, 0x42, 0x33, 0x11, 0x4A, 0x3D, 0x85, 0xD6, 0xDF,
         ]
-        let keys = MPPE.getMppeKeys(password: "clientPass", ntResponse: ntResponse, isServer: false)
+        // W1-7a: RFC 2759 §9.2's own password, run through the production secret
+        // boundary to get the NT hash the API now takes.
+        let ntHash = MSCHAPv2.ntPasswordHash(SecretBytes(utf8Of: "clientPass"))
+        let keys = MPPE.getMppeKeys(ntHash: ntHash, ntResponse: ntResponse, isServer: false)
 
         // Actual bytes printed by the compiled C reference (harness.c run):
         //   mppe_send_key = D5F0E9521E3EA9589645E86051C82226

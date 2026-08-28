@@ -6,7 +6,10 @@ FLOOR="${TEST_FLOOR:-22}"
 cd "$(dirname "$0")/.."
 OUT="$(swift test 2>&1)"; RC=$?
 echo "$OUT"
-LINE=$(echo "$OUT" | grep -E "^\s*Executed [0-9]+ tests, with [0-9]+ failures" | tail -1)
+# 'All tests' スイートの行に固定する（サブスイートの行を tail -1 で拾うと
+# 失敗しているのに TESTS_FAILED=0 と報告されうる。実測で確認済み）
+LINE=$(echo "$OUT" | grep -A2 "Test Suite 'All tests'" | grep -E "Executed [0-9]+ tests, with [0-9]+ failures?" | tail -1)
+[ -z "$LINE" ] && LINE=$(echo "$OUT" | grep -E "^\s*Executed [0-9]+ tests, with [0-9]+ failures?" | tail -1)
 if [ -z "$LINE" ]; then echo "FAIL: XCTest の実行件数行が見つからない（0 件実行の緑を禁止）"; exit 1; fi
 N=$(echo "$LINE" | sed -E 's/.*Executed ([0-9]+) tests.*/\1/')
 F=$(echo "$LINE" | sed -E 's/.*with ([0-9]+) failures.*/\1/')

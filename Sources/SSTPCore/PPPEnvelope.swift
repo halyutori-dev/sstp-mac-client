@@ -7,6 +7,14 @@
 
 import Foundation
 
+/// CHAP のアルゴリズム識別子（PPP のワイヤ定数）。
+/// LCP の Authentication-Protocol オプションと CHAP の認証器の両方が参照するため、
+/// **ここが唯一の出典**。レーンごとに定義すると必ずドリフトする。
+public enum PPPCHAPAlgorithm {
+    /// RFC 2759 の MS-CHAP-V2。
+    public static let msCHAPv2: UInt8 = 0x81
+}
+
 /// PPP プロトコル番号。
 public enum PPPProtocol: UInt16, Sendable, CaseIterable {
     case lcp    = 0xC021

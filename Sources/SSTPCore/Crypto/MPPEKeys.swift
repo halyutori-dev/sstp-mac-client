@@ -107,11 +107,15 @@ public enum MPPE {
     /// For the client role (isServer=false, the only role this spike/the
     /// planned macOS app ever needs), the two implementations agree
     /// `sstp-chap.c` (GPL-2.0-or-later) is used ONLY as a read-only output oracle.
+    ///
+    /// W1-7a: takes the 16-byte `NTHash`, never a `String` password. The
+    /// password→NTHash step is the single secret boundary
+    /// (`MSCHAPv2.ntPasswordHash`); everything from here down is
+    /// non-secret intermediate material.
     public static func getMppeKeys(
-        password: String, ntResponse: [UInt8], isServer: Bool
+        ntHash: NTHash, ntResponse: [UInt8], isServer: Bool
     ) -> (sendKey: [UInt8], recvKey: [UInt8]) {
-        let passwordHash = MSCHAPv2.ntPasswordHash(password: password)
-        let passwordHashHash = MSCHAPv2.hashNtPasswordHash(passwordHash)
+        let passwordHashHash = MSCHAPv2.hashNtPasswordHash(ntHash)
         let masterKey = getMasterKey(passwordHashHash: passwordHashHash, ntResponse: ntResponse)
         let sendKey = getAsymmetricStartKey(masterKey: masterKey, sessionKeyLength: 16, isSend: true, isServer: isServer)
         let recvKey = getAsymmetricStartKey(masterKey: masterKey, sessionKeyLength: 16, isSend: false, isServer: isServer)
