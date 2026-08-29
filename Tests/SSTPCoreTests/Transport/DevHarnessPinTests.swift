@@ -211,6 +211,38 @@ final class DevHarnessPinTests: XCTestCase {
     ///   ハーネスにちょうど 1 つ」を pin していた。PAP を型から削除したので、
     ///   いまは **どこにも存在しない**ことを pin する。
     ///   平文の経路は「選ばない」のではなく存在しない。
+    /// ★ **PAP がどこにも「既定」として現れないこと**を走査で固定する。
+    ///
+    ///   PAP は型から削除済みなので `.pap` は書けないが、構成は plist なので
+    ///   文字列で `?? "pap"` のような既定を書くことは**まだ可能**。それが残ると
+    ///   「構成が壊れたら平文へ落ちる」ように読めてしまう（実際には落ちないが、
+    ///   読み手が誤解する既定値は消す）。
+    ///
+    ///   検出力は decoy で確認する（`?? "pap"` を 1 行入れると赤くなる）。
+    func testNoPlaintextAuthDefaultAnywhereInSources() throws {
+        let scan = try SourceScan(root: SecretHygieneTests.repoRoot
+            .appendingPathComponent("Sources"))
+        XCTAssertGreaterThanOrEqual(scan.files.count, 8, "走査したファイルが少なすぎる")
+
+        // 「既定として pap を採る」形。コメント行は除く（説明で言及するのは正当）。
+        let patterns = ["?? \"pap\"", "= \"pap\"", ": \"pap\"", "?? .pap", "= .pap"]
+        var offenders: [String] = []
+        for file in scan.files {
+            for (i, line) in file.lines.enumerated() where !SourceScan.isComment(line) {
+                for pattern in patterns where line.contains(pattern) {
+                    offenders.append("\(file.relativePath):\(i + 1) \(pattern)")
+                }
+            }
+        }
+        XCTAssertEqual(offenders, [],
+                       "PAP を既定にしている箇所がある:\n\(offenders.joined(separator: "\n"))")
+
+        // ★ 検査が空振りしていないことの自己確認: 合成行が実際に一致すること。
+        let synthetic = "let authRaw = (conf[\"auth\"] as? String) ?? \"pap\""
+        XCTAssertTrue(patterns.contains { synthetic.contains($0) },
+                      "検査パターンが合成入力に一致しない（空振り）")
+    }
+
     func testNoConsentMintPathExistsAnywhere() throws {
         let scan = try SourceScan(root: SecretHygieneTests.repoRoot
             .appendingPathComponent("Sources"))

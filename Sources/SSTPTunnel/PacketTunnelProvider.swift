@@ -60,7 +60,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let sni = (conf["sni"] as? String) ?? host
         let port = (conf["port"] as? NSNumber)?.intValue ?? 443
         let username = proto.username ?? (conf["username"] as? String) ?? ""
-        let authRaw = (conf["auth"] as? String) ?? "pap"
+        // ★ 既定は "mschapv2"。**"pap" を既定にしない**（構成が壊れていたときに
+        //   静かに平文へ落ちる経路を作らない。実際には PAP は型から消してあるので
+        //   ここが "pap" でも PAP にはならないが、既定値そのものが誤解を招く）。
+        let authRaw = (conf["auth"] as? String) ?? "mschapv2"
         // ★ 受理する方式は MS-CHAPv2 だけ。構成に別の値が入っていても
         //   PAP へ落ちる経路は存在しない（型から消してある）。
         let auth: RequestedAuthMethod = .msChapV2

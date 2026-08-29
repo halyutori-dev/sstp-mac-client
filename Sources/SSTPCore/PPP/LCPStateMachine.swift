@@ -98,8 +98,43 @@ extension LCP {
 ///   「未対応の提案」として Nak され、MS-CHAPv2 が対案される。つまり PAP を
 ///   受理する経路がコードとして存在しない。
 ///   EAP を実装したらここに `case eap` を足す（そのときも PAP は足さない）。
-public enum LCPAuthMethod: Sendable, Equatable {
+public enum LCPAuthMethod: Sendable, Equatable, CaseIterable {
     case msChapV2
+}
+
+extension LCPAuthMethod {
+    /// ★ **強い順**に並べた、こちらが受理できる認証方式。
+    ///
+    /// 使い方は 2 つ:
+    ///   * 提案がこの並びに含まれていれば受理する
+    ///   * 含まれていなければ **先頭（＝最も強い方式）を対案**して Nak する
+    ///
+    /// 「弱い方式へ降格する」経路が存在しないことが、この並びの存在理由。
+    /// 相手が最強を蹴っても、こちらは 2 番目を*受理する*だけで、自分から
+    /// 弱い方式を提案し直すことはしない。
+    ///
+    /// ★ **PAP は含まれない**（そもそも `LCPAuthMethod` に無い）。
+    ///   Windows 組み込みの SSTP も PAP を選ばない。
+    ///
+    /// ★ EAP について（2026-08-29 実測）: SoftEther 5.x のソースは EAP を第一提案するが、
+    ///   実サーバ `vpn624027891.vpnazure.net` は **EAP を対案しても EAP を提案しない**:
+    ///       lcp rx configureRequest [auth=PAP]
+    ///       lcp tx configureNak     [auth=EAP]
+    ///       lcp rx configureRequest [auth=CHAP/MS-CHAPv2]   ← EAP ではない
+    ///   つまりこのサーバで使える最強は MS-CHAPv2。EAP を実装しても交渉が成立しない。
+    ///   なお EAP-MSCHAPv2 は**内側が同じ MSCHAPv2 なので暗号論的には同等**で、
+    ///   強度が上がるのは EAP-TLS のように内側が別方式のときだけ。
+    ///   実装するときはここの先頭に `.eap` を足す（`.pap` は足さない）。
+    public static let byDescendingStrength: [LCPAuthMethod] = [.msChapV2]
+
+    /// 提案が受理できないときに対案する方式（＝最も強い方式）。
+    static var strongestAcceptable: LCPAuthMethod {
+        // 並びが空になったら「認証しない」になってしまう。空は設定ミスなので落とす。
+        guard let first = byDescendingStrength.first else {
+            preconditionFailure("byDescendingStrength が空: 受理できる認証方式が無い")
+        }
+        return first
+    }
 }
 
 public struct LCPNegotiated: Sendable, Equatable {
@@ -395,13 +430,16 @@ public struct LCP: Sendable {
                 break
 
             case .authenticationProtocol(let proto, let data):
-                // ★ 受理するのは MS-CHAPv2 だけ。PAP も EAP も「未対応」として
-                //   Nak し、MS-CHAPv2 を対案する（RFC 1661 §5.3）。
-                //   PAP を受理する分岐は**存在しない** — 平文の経路を型から消したため。
-                if proto == LCPAuthProtocol.chap, data == [LCPCHAPAlgorithm.msCHAPv2] {
-                    proposedAuth = .msChapV2
+                // ★ 受理できるのは `LCPAuthMethod.byDescendingStrength` に載っている
+                //   方式だけ。載っていなければ **最も強い方式を対案**して Nak する
+                //   （RFC 1661 §5.3）。自分から弱い方式を提案し直す経路は無い。
+                let offered: LCPAuthMethod? =
+                    (proto == LCPAuthProtocol.chap && data == [LCPCHAPAlgorithm.msCHAPv2])
+                    ? .msChapV2 : nil
+                if let offered, LCPAuthMethod.byDescendingStrength.contains(offered) {
+                    proposedAuth = offered
                 } else {
-                    naks.append(Self.authOption(for: .msChapV2))
+                    naks.append(Self.authOption(for: LCPAuthMethod.strongestAcceptable))
                 }
 
             case .magicNumber(let v):

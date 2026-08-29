@@ -160,6 +160,58 @@ final class LCPAuthOnlyMSCHAPv2Tests: XCTestCase {
                        "要求できる方式は MS-CHAPv2 のみ（PAP を足したらここが落ちる）")
     }
 
+    // MARK: - ★ 強い順の並び（「強い認証から試す」を構造で保証する）
+
+    /// 並びが空でなく、平文を含まず、対案が常に**先頭（最強）**であること。
+    func testStrengthLadderIsNonEmptyAndHasNoPlaintextMethod() {
+        let ladder = LCPAuthMethod.byDescendingStrength
+        // 観測床: 空だと「認証しない」になる。空を緑にしない。
+        XCTAssertFalse(ladder.isEmpty, "受理できる認証方式が 0 個ではいけない")
+        // 全ケースが並びに含まれていること（型に足したのに並びへ入れ忘れると、
+        // その方式は提案されても受理されず、原因が分かりにくい）。
+        XCTAssertEqual(Set(ladder), Set(LCPAuthMethod.allCases),
+                       "LCPAuthMethod のケースと強度の並びが一致していない")
+        // 対案は常に先頭（最強）。
+        XCTAssertEqual(LCPAuthMethod.strongestAcceptable, ladder[0])
+    }
+
+    /// ★ 受理できない提案に対して対案されるのは**常に最強**であること。
+    ///   ここが 2 番目以降を返すようになると、静かに弱い方式へ落ちる。
+    func testNakAlwaysCounterProposesTheStrongestMethod() throws {
+        let strongest = LCP.authOption(for: LCPAuthMethod.strongestAcceptable)
+        for offered in [papOption, eapOption,
+                        .authenticationProtocol(protocol: LCPAuthProtocol.chap, data: [0x05])] {
+            let (code, options, _) = try respond(to: offered)
+            XCTAssertEqual(code, .configureNak)
+            XCTAssertTrue(options.contains(strongest),
+                          "対案が最強の方式でない（弱い方式へ落ちる経路になる）")
+        }
+    }
+
+    /// ★ 相手が最強を蹴っても、こちらから弱い方式を提案し直さないこと。
+    ///   「降格しない」を並びの長さに依らず固定する。
+    func testWeNeverProposeAWeakerMethodAfterOurStrongestIsRejected() throws {
+        var lcp = makeLCP()
+        _ = lcp.start()
+        let strongest = LCP.authOption(for: LCPAuthMethod.strongestAcceptable)
+        // 1) PAP を提案される → 最強を対案
+        _ = lcp.receive(frame: peerConfigure(.configureRequest, id: 0x70,
+                                             [papOption, .magicNumber(peerMagic)]))
+        // 2) 相手がこちらの対案を Reject（＝最強を蹴る）
+        _ = lcp.receive(frame: peerConfigure(.configureReject, id: 0x70, [strongest]))
+        // 3) さらに PAP を提案し直される → **それでも最強を対案する**
+        let actions = lcp.receive(frame: peerConfigure(.configureRequest, id: 0x71,
+                                                       [papOption, .magicNumber(peerMagic)]))
+        var sawStrongest = false
+        for f in sent(actions) {
+            let (code, options) = try decodeConfigure(f)
+            if code == .configureNak, options.contains(strongest) { sawStrongest = true }
+            XCTAssertNotEqual(code, .configureAck, "PAP を Ack してはいけない")
+        }
+        XCTAssertTrue(sawStrongest, "蹴られた後に弱い方式へ落ちてはいけない")
+        XCTAssertNil(lcp.negotiated.authMethod)
+    }
+
     /// PAP は「配信する」プロトコルの allowlist にも入っていない
     /// （実装していないものを受け取らない）。
     func testPAPIsNotDeliverable() {
