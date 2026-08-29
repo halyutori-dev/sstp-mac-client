@@ -1,3 +1,7 @@
+# 未解決の問題
+
+仕様として残している制限は `limitations.md`（IPv6 など）。こちらは**直すべきもの**。
+
 
 ## `emptyCertificateChain` — 間欠、W2-1/live で観測（2026-08-29）
 

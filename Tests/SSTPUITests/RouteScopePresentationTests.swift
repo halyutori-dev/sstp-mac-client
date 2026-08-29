@@ -216,3 +216,40 @@ final class RouteScopePresentationTests: XCTestCase {
                        .subnet(cidr: "10.255.0.0/16"))
     }
 }
+
+// MARK: - 7. IPv6 が対象外である事実（2026-08-30、利用者が「制限として残す」と決めた）
+
+extension RouteScopePresentationTests {
+
+    /// ★ `all` を選んでも IPv6 は通らない。**書かないと過大主張になる。**
+    ///
+    /// 「すべて」は経路の設定としては正しい語（IPv4 の既定経路をトンネルへ差している）。
+    /// しかし利用者が読んで期待するのは「この Mac の通信が全部守られる」であり、
+    /// IPv6 の宛先がある環境ではその通信は物理インターフェースから出ていく。
+    /// この 1 文が、見出しの「すべて」を正直な範囲に絞っている。
+    func testTheAllScopeExplanationStatesThatIPv6IsNotCarried() {
+        let text = TunnelCopy.scopeExplanation(.all)
+        XCTAssertTrue(text.contains("IPv6"), "IPv6 が対象外である事実が無い: \(text)")
+        XCTAssertTrue(text.contains("通りません") || text.contains("通らない"),
+                      "IPv6 が通らないことが書かれていない: \(text)")
+        XCTAssertFalse(TunnelCopy.ipv6Caveat.isEmpty)
+    }
+
+    /// 「すべて」と書くなら IPv4 に限定した語であることが読めること。
+    /// 裸の「すべての通信」は嘘になる。
+    func testTheAllScopeExplanationScopesItsClaimToIPv4() {
+        let text = TunnelCopy.scopeExplanation(.all)
+        XCTAssertTrue(text.contains("IPv4"),
+                      "何が「すべて」なのかが IPv4 に限定されていない: \(text)")
+    }
+
+    /// 実装が本当に IPv6 を拒否していること（文言と実装が食い違わないように）。
+    /// 文言だけ直して実装が変わる／実装だけ変わって文言が残る、の両方を止める。
+    func testTheImplementationActuallyRefusesIPv6SoTheCaveatIsTrue() {
+        XCTAssertTrue(LCP.refusedProtocols.contains(PPPProtocol.ipv6cp),
+                      "IPV6CP を拒否していないのに、説明は IPv6 が通らないと言っている")
+        XCTAssertTrue(LCP.refusedProtocols.contains(PPPProtocol.ipv6))
+        XCTAssertFalse(LCP.deliverableProtocols.contains(PPPProtocol.ipv6),
+                       "IPv6 を配送対象にしているのに、説明は通らないと言っている")
+    }
+}

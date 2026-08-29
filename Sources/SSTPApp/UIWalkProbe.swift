@@ -17,17 +17,23 @@ enum UIWalkProbe {
 
     private static func say(_ s: String) { print(s); fflush(stdout) }
 
-    static func run() -> Never {
+    /// - Parameter useSavedProfiles: `true` なら**保存済みの接続先と選択**を使う。
+    ///
+    /// ★ 既定は false。プローブは利用者の実データに触らない（検証のたびに保存を
+    ///   読み書きすると、本番状態を汚す検証になる）。
+    ///   ただし「保存した接続先を選んで接続できるか」は**保存側を通らないと確かめられない**
+    ///   ので、明示的に頼まれたときだけ実データを使う（`--ui-walk-selected`）。
+    static func run(useSavedProfiles: Bool = false) -> Never {
         setvbuf(stdout, nil, _IONBF, 0)
         Task { @MainActor in
             let store = TunnelStore()
-            // ★ プローブは**利用者の実データに触らない**。既定の
-            //   `UserDefaultsProfileStorage` を使うと、検証のたびに保存された接続先を
-            //   読み書きしてしまう（本番状態を汚す検証は検証ではない）。
-            //   在庫 1 件（実測済みの endpoint）を持つメモリ上の保存を注入する。
-            let profiles = ProfileStoreObject(storage: InMemoryProfileStorage())
+            let profiles = useSavedProfiles
+                ? ProfileStoreObject()
+                : ProfileStoreObject(storage: InMemoryProfileStorage())
             let coordinator = SessionCoordinator(store: store, profiles: profiles)
-            say("接続先: \(profiles.selected?.destinationLabel ?? "（無し）")")
+            say("保存済みを使う: \(useSavedProfiles)")
+            say("接続先: \(profiles.selected?.name ?? "（無し）") "
+                + "— \(profiles.selected?.destinationLabel ?? "-")")
 
             say("初期状態: \(store.presentation.title)")
 

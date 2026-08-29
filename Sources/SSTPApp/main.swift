@@ -29,6 +29,10 @@ if CommandLine.arguments.contains("--activate-extension") {
 
 // `--ui-walk` は **UI のボタンを押したのと同じ経路**（SessionCoordinator）を歩き、
 // 画面に出る文言の遷移を印字する。失敗が「未接続」に化けていないかを実測するため。
+if CommandLine.arguments.contains("--ui-walk-selected") {
+    // 保存済みの接続先と選択をそのまま使って歩く（「選んで接続できる」の実測）。
+    UIWalkProbe.run(useSavedProfiles: true)   // 内部で exit する
+}
 if CommandLine.arguments.contains("--ui-walk") {
     UIWalkProbe.run()   // 内部で exit する
 }
@@ -48,6 +52,9 @@ for (flag, action) in [("--ui-connect", "connect"), ("--ui-disconnect", "disconn
 // 読み直せなければ保存できていない。初回起動の種 1 件が失敗を隠すのを防ぐ。
 if CommandLine.arguments.contains("--profile-add") {
     ProfilePersistenceProbe.run(add: true)   // 内部で exit する
+}
+if CommandLine.arguments.contains("--profile-select") {
+    ProfilePersistenceProbe.run(add: false)  // 内部で exit する
 }
 if CommandLine.arguments.contains("--profile-remove") {
     ProfilePersistenceProbe.run(add: false)  // 内部で exit する

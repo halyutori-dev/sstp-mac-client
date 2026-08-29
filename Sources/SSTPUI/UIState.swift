@@ -360,6 +360,16 @@ public enum TunnelCopy {
         "セッション確立（\(scope.label)）"
     }
 
+    /// この実装がトンネルに通さないもの。**`all` を選んでも通らない。**
+    ///
+    /// ★ なぜ見出しではなく説明に出すか: 「すべて」は経路の設定として正しい語
+    ///   （IPv4 の既定経路をトンネルへ差している）。しかし利用者が「すべて」を
+    ///   読んで期待するのは「この Mac の通信が全部守られる」なので、
+    ///   **IPv6 が対象外である事実を書かないと過大主張になる**。
+    ///   IPv6 の宛先がある環境では、その通信は物理インターフェースから出ていく。
+    ///   （PPP の IPV6CP を拒否しているため。`LCP.refusedProtocols`）
+    public static let ipv6Caveat = "IPv6 はトンネルを通りません（この実装は IPv4 のみ）。"
+
     /// 何が実際に通るのかの説明。範囲ごとに違う事実を書く
     /// （「経路の設定を見てください」だけでは対処に繋がらない）。
     ///
@@ -369,7 +379,8 @@ public enum TunnelCopy {
     public static func scopeExplanation(_ scope: RouteScope) -> String {
         switch scope {
         case .all:
-            return "この Mac の通信はすべてトンネルを通ります（DNS も含む）。"
+            return "この Mac の IPv4 通信はすべてトンネルを通ります（DNS も含む）。"
+                 + ipv6Caveat
         case .subnet(let cidr):
             return "\(cidr) 宛の通信だけがトンネルを通ります。"
                  + "その他の通信は今までどおりです（経路を「すべて」にすると全部通ります）。"

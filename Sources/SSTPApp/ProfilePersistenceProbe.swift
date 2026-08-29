@@ -61,14 +61,34 @@ enum ProfilePersistenceProbe {
                 let name = arg("--profile-add") ?? "PROBE"
                 do {
                     let profile = try ConnectionProfile.make(
-                        name: name, host: "probe.example.com", port: 8443,
-                        sni: "", username: "probeuser")
+                        name: name,
+                        host: arg("--host") ?? "probe.example.com",
+                        port: Int(arg("--port") ?? "8443") ?? 8443,
+                        sni: arg("--sni") ?? "",
+                        username: arg("--user") ?? "probeuser")
                     try store.save(profile)
                     say("ADDED \(name)")
                 } catch {
                     say("FAILED \(error)")
                     exit(1)
                 }
+            }
+
+            if let name = arg("--profile-select") {
+                if let target = store.profileSet.profiles.first(where: { $0.name == name }) {
+                    store.select(id: target.id)
+                    say(store.profileSet.selectedID == target.id
+                        ? "SELECTED \(name)" : "SELECT FAILED \(name)")
+                } else {
+                    say("NOT FOUND \(name)")
+                    exit(1)
+                }
+            }
+
+            // 保存に失敗していたら**ここで落とす**。probe が緑を返すと意味が無い。
+            if let error = store.lastError {
+                say("FAILED 保存の検証が通らなかった: \(error)")
+                exit(1)
             }
 
             say("count=\(store.profileSet.profiles.count)")
