@@ -27,7 +27,9 @@
 // * The peer offers EAP first, then MS-CHAPv2 after we Configure-Nak
 //   (Proto_PPP.c:321-328 then :946-968). Our LCP already Naks unknown auth
 //   protocols towards CHAP/MS-CHAPv2, so MS-CHAPv2 arrives on the second round
-//   with no help from here. PAP needs one extra nudge; see `papSteeringReply`.
+//   with no help from here. The requested method now reaches LCP as
+//   `LCPConfig.preferredAuth`, which Naks a mismatched offer and counter-proposes
+//   (RFC 1661 §5.3) — the old `papSteeringReply` nudge is gone.
 //
 // * Polling, not awaiting. The session serves three clocks that must keep
 //   turning while the peer is silent (LCP restart, LCP Echo, SSTP echo), and D10
@@ -143,8 +145,6 @@ public final class SSTPSessionDriver {
     private var reportedEchoCount = 0
     private var pendingFailure: SSTPSessionFailure?
     private var summary = SSTPSessionSummary()
-    /// Set once the peer has been steered to PAP, so the nudge happens once.
-    private var papSteeringSent = false
     /// `stopAfterACK` reached its stopping point.
     private var ackOnlyComplete = false
 
@@ -358,10 +358,16 @@ public final class SSTPSessionDriver {
         } catch {
             throw SSTPSessionFailure(stage: .lcp, reason: "magic_number:\(short(error))")
         }
+        // ★ 呼び出し側が要求した認証方式を LCP に渡す。
+        //   これが無かった間、実装は提案された PAP を無条件に Ack していて、
+        //   `--auth mschapv2` を指定しても PAP で繋がっていた（実測）。
+        //   希望と違う提案は LCP が Nak して対案を出す。
+        let preferred: LCPAuthMethod = options.requestedAuth == .msChapV2 ? .msChapV2 : .pap
         var machineLCP = LCP(config: LCPConfig(magicNumber: magic,
                                                restartInterval: SSTPTiming.lcpRestartInterval,
                                                maxConfigure: SSTPTiming.lcpMaxConfigure,
-                                               maxTerminate: SSTPTiming.lcpMaxTerminate))
+                                               maxTerminate: SSTPTiming.lcpMaxTerminate,
+                                               preferredAuth: preferred))
         let actions = machineLCP.start()
         lcp = machineLCP
         try await applyLCP(actions, now: now)
@@ -370,22 +376,60 @@ public final class SSTPSessionDriver {
     private func pumpPPP(now: ContinuousClock.Instant) async throws {
         while !pendingPPP.isEmpty {
             let frame = pendingPPP.removeFirst()
-            if let nak = papSteeringReply(for: frame) {
-                // Deliberately NOT fed to LCP: from LCP's point of view this
-                // Configure-Request simply never arrived, which is a state it
-                // already handles (it keeps retransmitting its own request).
-                note("ppp steering: Configure-Nak(auth=PAP) instead of accepting MS-CHAPv2")
-                papSteeringSent = true
-                try await sendPPP(nak, now: now)
-                continue
-            }
             guard var current = lcp else {
                 note("ppp frame before LCP started, dropped (\(frame.count) octets)")
                 continue
             }
+            // ★ 診断: 受信した LCP Configure-* の中身を残す。
+            //   「サーバがどの認証方式を提案してきたか」「こちらが何を Nak/Reject したか」は
+            //   この経路の質問の 9 割を占めるのに、これまで観測できなかった。
+            //   PPP の認証交渉は**サーバの提案 → クライアントの応答**で段階的に降格するので、
+            //   応答が Ack でないと相手が方式を落とす。何を送ったかが見えないと切り分け不能。
+            note("lcp rx \(Self.describeLCP(frame))")
             let actions = current.receive(frame: frame)
             lcp = current
+            for action in actions {
+                if case .send(let out) = action {
+                    note("lcp tx \(Self.describeLCP(out))")
+                }
+            }
             try await applyLCP(actions, now: now)
+        }
+    }
+
+    /// LCP フレームを 1 行に潰す。**payload の生バイトは出さない**（秘密が載る経路では
+    /// ないが、同じ規律で書く）。オプションは型と値だけ。
+    static func describeLCP(_ frame: [UInt8]) -> String {
+        guard let parts = try? PPPFramer.sstp.decodeTolerantly(frame), parts.proto == .lcp,
+              let packet = try? LCPPacket.decode(parts.payload) else {
+            return "unparsed(\(frame.count) octets)"
+        }
+        switch packet {
+        case .configure(let code, let identifier, let options):
+            let opts = options.map { option -> String in
+                switch option {
+                case .mru(let v): return "mru=\(v)"
+                case .magicNumber(let v): return String(format: "magic=0x%08x", v)
+                case .asyncControlCharacterMap(let v): return String(format: "accm=0x%08x", v)
+                case .protocolFieldCompression: return "pfc"
+                case .addressAndControlFieldCompression: return "acfc"
+                case .authenticationProtocol(let proto, let data):
+                    let name: String
+                    switch proto {
+                    case LCPAuthProtocol.pap: name = "PAP"
+                    case LCPAuthProtocol.eap: name = "EAP"
+                    case LCPAuthProtocol.chap:
+                        name = data == [LCPCHAPAlgorithm.msCHAPv2] ? "CHAP/MS-CHAPv2"
+                                                                   : "CHAP/alg=\(data.map { String($0, radix: 16) }.joined())"
+                    default: name = String(format: "0x%04x", proto)
+                    }
+                    return "auth=\(name)"
+                case .unrecognized(let tlv): return "type\(tlv.type)/len\(tlv.value.count)"
+                }
+            }.joined(separator: " ")
+            return "\(code) id=\(identifier) [\(opts)]"
+        default:
+            return "\(packet)"
         }
     }
 
@@ -703,46 +747,6 @@ public final class SSTPSessionDriver {
         default:
             return nil
         }
-    }
-
-    // MARK: PAP steering
-    //
-    // The peer decides the auth protocol. Its ladder (Proto_PPP.c:946-1020) is:
-    // it offers EAP, then MS-CHAPv2 after a Nak, and only offers PAP if the
-    // client Naks or Rejects the MS-CHAPv2 option — `p->EnableMSCHAPv2` is
-    // hard-assigned `true` at Proto_PPP.c:598 with no configuration path, so
-    // server-side configuration cannot produce a PAP offer either.
-    //
-    // `LCP` hard-wires "accept CHAP/MS-CHAPv2" with no preference knob, so `--auth
-    // pap` is unreachable through it. Rather than modify a frozen lane, the
-    // harness answers that ONE Configure-Request itself with a Configure-Nak
-    // naming PAP (a legal RFC 1661 §5.3 response), and withholds the request from
-    // LCP so LCP's state stays self-consistent — from its side the packet was
-    // simply lost, which is a case it already handles by retransmitting.
-    //
-    // Withholding that one packet costs nothing measurable, because SoftEther's
-    // LCP Configure-Requests carry ONLY the auth option in the first place (see
-    // the note on `.opened` above): there is no MRU or Magic-Number in it for LCP
-    // to miss.
-    //
-    // This belongs in LCPConfig as a `preferredAuthMethod`; it lives here only so
-    // that a frozen file is not edited by this lane. See the W2-1 report.
-    private func papSteeringReply(for frame: [UInt8]) -> [UInt8]? {
-        guard options.requestedAuth == .pap, !papSteeringSent, negotiated == nil else { return nil }
-        guard let parts = try? PPPFramer.sstp.decodeTolerantly(frame), parts.proto == .lcp,
-              let packet = try? LCPPacket.decode(parts.payload),
-              case .configure(.configureRequest, let identifier, let offered) = packet else {
-            return nil
-        }
-        let offersMSCHAPv2 = offered.contains { option in
-            guard case .authenticationProtocol(let proto, let data) = option else { return false }
-            return proto == LCPAuthProtocol.chap && data == [LCPCHAPAlgorithm.msCHAPv2]
-        }
-        guard offersMSCHAPv2 else { return nil }
-        let nak = LCPPacket.configure(
-            code: .configureNak, identifier: identifier,
-            options: [.authenticationProtocol(protocol: LCPAuthProtocol.pap, data: [])])
-        return try? nak.frame()
     }
 
     // MARK: Diagnostics

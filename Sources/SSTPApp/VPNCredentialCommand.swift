@@ -32,7 +32,8 @@ enum VPNCredentialCommand {
         guard let user = value("--user"), !user.isEmpty else {
             say("FAILED --user が必要"); exit(64)
         }
-        let authRaw = value("--auth") ?? "pap"
+        // ★ 既定は MS-CHAPv2。PAP は明示的に選び、かつ同意フレーズを渡した場合だけ。
+        let authRaw = value("--auth") ?? "mschapv2"
         guard authRaw == "pap" || authRaw == "mschapv2" else {
             say("FAILED --auth は pap か mschapv2"); exit(64)
         }

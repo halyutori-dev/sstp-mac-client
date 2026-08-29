@@ -24,8 +24,24 @@
 
 ## 実測で確定したサーバ側の性質
 
-1. **このサーバは PAP しか提供しない。** MS-CHAPv2 を要求すると LCP は認証方式に PAP を
-   返し、`peer_requires_pap_but_mschapv2_was_requested` で失敗する（2/2 再現）。
+1. ~~このサーバは PAP しか提供しない~~ — **この記述は誤りだった（2026-08-29 訂正）。**
+**訂正（実測で確定）: このサーバは MS-CHAPv2 に対応している。**
+以前「PAP しか提供しない」と記録していたが誤りだった。PPP では認証方式は
+**サーバが提案**し、クライアントは Configure-Nak で**対案を出せる**（RFC 1661 §5.3）。
+こちらが提案された PAP を無条件に Ack していたので PAP になっていただけ。
+
+実測の LCP 交換:
+
+    lcp rx configureRequest id=0 [auth=PAP]              サーバが PAP を提案
+    lcp tx configureNak  id=0 [auth=CHAP/MS-CHAPv2]      Nak して対案
+    lcp rx configureRequest id=1 [auth=CHAP/MS-CHAPv2]   サーバが MS-CHAPv2 を提案
+    lcp tx configureAck  id=1 [auth=CHAP/MS-CHAPv2]
+    LCP opened mru=1400 auth=mschapv2
+    AUTH ok method=mschapv2
+    IPCP opened addr=10.255.0.16 dns=[10.255.170.254]
+
+⇒ **既定は MS-CHAPv2。** PAP は明示的に選び、かつ同意した場合だけ使う。
+
    PLAN §5 が古い現場報告を根拠に PAP フォールバックを残させた判断が実測で正当化された。
 2. **リレーは TLS を終端する**（証明書は `*.vpnazure.net` の Let's Encrypt）。
    したがって PAP の平文パスワードは**リレー運営者に渡る**。

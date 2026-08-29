@@ -120,11 +120,15 @@ struct MainWindowView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 220)
             }
-            Text("実測: この接続先は PAP しか提供しません（MS-CHAPv2 を要求すると"
-                 + "サーバ側の要求と噛み合わず失敗します）。PAP はパスワードを平文で"
-                 + "送るため、接続の前に同意を求めます。")
+            Text(coordinator.auth == .pap
+                 ? "⚠️ PAP はパスワードを平文で送ります。リレーが TLS を終端するため、"
+                   + "運営者に平文が渡ります。接続の前に同意を求めます。"
+                   + "このサーバは MS-CHAPv2 に対応しているので、通常はそちらを使ってください。"
+                 : "MS-CHAPv2 で認証します。パスワードは平文で流れません。"
+                   + "サーバは最初に PAP を提案しますが、こちらが Configure-Nak で"
+                   + "MS-CHAPv2 を要求します（RFC 1661 §5.3）。")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(coordinator.auth == .pap ? .orange : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             // ★ 経路の広さ。`all` は全通信をトンネルへ通し DNS も奪う。

@@ -61,9 +61,15 @@ final class SessionCoordinator: ObservableObject {
     /// 空なら host をそのまま SNI に使う。IP リテラルを host にした場合は必須。
     @Published var sni: String = DefaultEndpoint.host
     @Published var username: String = DefaultEndpoint.user
-    /// 既定は PAP。**実測: この live サーバは PAP しか提供しない**
-    /// （MS-CHAPv2 を要求すると `peer_requires_pap_but_mschapv2_was_requested`）。
-    @Published var auth: RequestedAuthMethod = .pap
+    /// ★ 既定は **MS-CHAPv2**。
+    ///
+    /// 訂正（2026-08-29）: 以前ここには「この live サーバは PAP しか提供しない」と
+    /// 書いてあったが**誤りだった**。PPP では認証方式はサーバが提案し、クライアントは
+    /// Configure-Nak で対案を出せる（RFC 1661 §5.3）。実装が提案された PAP を無条件に
+    /// Ack していたので PAP になっていただけで、Nak して対案すると
+    /// `AUTH ok method=mschapv2` まで通る（実測）。
+    /// PAP は平文なので、明示的に選び同意した場合だけ使う。
+    @Published var auth: RequestedAuthMethod = .msChapV2
     @Published var passwordSource: PasswordSourceChoice = .keychain
     /// 経路の広さ。`all` は全通信をトンネルへ（DNS も奪う）。既定は VPN 内部レンジのみ。
     @Published var routesMode: String = "vpn-subnet"

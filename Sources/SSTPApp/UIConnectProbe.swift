@@ -49,7 +49,7 @@ enum UIConnectProbe {
                     port: Int(arg("--port") ?? "443") ?? 443,
                     sni: arg("--sni") ?? "",
                     username: arg("--user") ?? "test",
-                    auth: (arg("--auth") ?? "pap") == "mschapv2" ? .msChapV2 : .pap,
+                    auth: (arg("--auth") ?? "mschapv2") == "mschapv2" ? .msChapV2 : .pap,
                     routes: arg("--routes") ?? "vpn-subnet")
                 say("connect host=\(endpoint.host) user=\(endpoint.username) "
                     + "auth=\(endpoint.auth.rawValue) routes=\(endpoint.routes)")

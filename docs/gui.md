@@ -61,7 +61,26 @@ security add-generic-password -a test -s sstp-live -w
 
 ### PAP（平文）の同意
 
-**実測: 既定の接続先は PAP しか提供しない。** PAP はパスワードを暗号化せずに PPP に
+~~既定の接続先は PAP しか提供しない~~ **← 誤り。訂正は下記。**
+
+**訂正（実測で確定）: このサーバは MS-CHAPv2 に対応している。**
+以前「PAP しか提供しない」と記録していたが誤りだった。PPP では認証方式は
+**サーバが提案**し、クライアントは Configure-Nak で**対案を出せる**（RFC 1661 §5.3）。
+こちらが提案された PAP を無条件に Ack していたので PAP になっていただけ。
+
+実測の LCP 交換:
+
+    lcp rx configureRequest id=0 [auth=PAP]              サーバが PAP を提案
+    lcp tx configureNak  id=0 [auth=CHAP/MS-CHAPv2]      Nak して対案
+    lcp rx configureRequest id=1 [auth=CHAP/MS-CHAPv2]   サーバが MS-CHAPv2 を提案
+    lcp tx configureAck  id=1 [auth=CHAP/MS-CHAPv2]
+    LCP opened mru=1400 auth=mschapv2
+    AUTH ok method=mschapv2
+    IPCP opened addr=10.255.0.16 dns=[10.255.170.254]
+
+⇒ **既定は MS-CHAPv2。** PAP は明示的に選び、かつ同意した場合だけ使う。
+
+ PAP はパスワードを暗号化せずに PPP に
 載せ、TLS はリレーが終端しているので、**リレーの運営者は平文のパスワードを読める。**
 
 そのため接続の前に開示シートを出す:

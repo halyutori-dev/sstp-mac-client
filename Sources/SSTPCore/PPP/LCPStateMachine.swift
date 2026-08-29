@@ -45,6 +45,16 @@ public struct LCPConfig: Sendable, Equatable {
     public var maxConfigure: Int
     /// RFC 1661 §4.6 default Max-Terminate.
     public var maxTerminate: Int
+    /// ★ こちらが**使いたい**認証方式。`nil` なら相手の提案を受け入れる。
+    ///
+    /// PPP では認証方式は**サーバ（authenticator）が提案**する。クライアントは
+    /// RFC 1661 §5.3 の Configure-Nak で**対案を出せる**。これを持たなかった間、
+    /// 実装は提案された PAP を無条件に Ack していて、その結果を
+    /// 「このサーバは PAP しか提供しない」と誤って記録していた（実測で判明）。
+    ///
+    /// 希望と違う方式を提案されたら Nak して対案を出し、**受理はしない**。
+    /// 平文である PAP に黙って落ちないことがこの値の存在理由。
+    public var preferredAuth: LCPAuthMethod?
 
     /// `magicNumber` has no default on purpose: it must come from an injectable
     /// random source (see `randomMagicNumber(using:)`), which is also what
@@ -55,13 +65,15 @@ public struct LCPConfig: Sendable, Equatable {
                 firstIdentifier: UInt8 = 1,
                 restartInterval: Duration = .seconds(3),
                 maxConfigure: Int = 10,
-                maxTerminate: Int = 2) {
+                maxTerminate: Int = 2,
+                preferredAuth: LCPAuthMethod? = nil) {
         self.magicNumber = magicNumber
         self.mru = mru
         self.firstIdentifier = firstIdentifier
         self.restartInterval = restartInterval
         self.maxConfigure = maxConfigure
         self.maxTerminate = maxTerminate
+        self.preferredAuth = preferredAuth
     }
 
     /// RFC 1661 §6.4: the Magic-Number should be "as random as possible", and 0
@@ -76,6 +88,19 @@ public struct LCPConfig: Sendable, Equatable {
         let b = try random.randomBytes(4)
         let v = UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3])
         return v == 0 ? 1 : v          // 2^-32 of draws; 0 is reserved
+    }
+}
+
+extension LCP {
+    /// 認証方式を LCP オプションに写す。**2 箇所で書式を作らない**ため 1 関数に集める。
+    static func authOption(for method: LCPAuthMethod) -> LCPOption {
+        switch method {
+        case .msChapV2:
+            return .authenticationProtocol(protocol: LCPAuthProtocol.chap,
+                                           data: [LCPCHAPAlgorithm.msCHAPv2])
+        case .pap:
+            return .authenticationProtocol(protocol: LCPAuthProtocol.pap, data: [])
+        }
     }
 }
 
@@ -373,14 +398,26 @@ public struct LCP: Sendable {
                 break
 
             case .authenticationProtocol(let proto, let data):
+                // 相手の提案をこちらが実装している方式に写す。未対応なら nil。
+                let offered: LCPAuthMethod?
                 if proto == LCPAuthProtocol.chap, data == [LCPCHAPAlgorithm.msCHAPv2] {
-                    proposedAuth = .msChapV2
+                    offered = .msChapV2
                 } else if proto == LCPAuthProtocol.pap, data.isEmpty {
-                    proposedAuth = .pap
+                    offered = .pap
                 } else {
-                    // Steer to CHAP / MS-CHAPv2 (covers EAP and any other CHAP algorithm).
-                    naks.append(.authenticationProtocol(protocol: LCPAuthProtocol.chap,
-                                                        data: [LCPCHAPAlgorithm.msCHAPv2]))
+                    offered = nil
+                }
+
+                // 誘導先。希望があればそれ、無ければ MS-CHAPv2（PAP より強い方）。
+                let steerTo = config.preferredAuth ?? .msChapV2
+
+                if let offered, config.preferredAuth == nil || config.preferredAuth == offered {
+                    proposedAuth = offered
+                } else {
+                    // ★ 希望と違う（または未対応の）提案は **Nak して対案を出す**。
+                    //   ここで受理してしまうと、`--auth mschapv2` を指定しても
+                    //   PAP で繋がる（実測で踏んだ）。何度提案されても受理しない。
+                    naks.append(Self.authOption(for: steerTo))
                 }
 
             case .magicNumber(let v):
