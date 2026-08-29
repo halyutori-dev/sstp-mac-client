@@ -134,3 +134,62 @@ VPN クライアントではない。
 状態と表示語彙は `Sources/SSTPUI`（凍結面）が持つ。**GUI 側でタイトル・詳細・
 アイコン・ボタン文言・警告色を導出しない。** ウインドウとメニューバーは同一の
 `TunnelStore` インスタンスの `presentation` を読むので、2 つの表示が食い違えない。
+
+---
+
+## 資格情報の置き場所（実測で 2 経路が潰れた結果）
+
+システム拡張は **root (euid=0) で動く**。これが資格情報の設計をほぼ決めてしまう。
+
+### 潰れた経路 1: `NEVPNProtocol.passwordReference`
+
+アプリが自分の Keychain アクセスグループに項目を作り、その**永続参照**を VPN 構成に
+載せる、という Apple 公認の形。参照は**正しく届く**（実測 `ref.len=135`）が、
+root には解決できない:
+
+```
+keychain read status=-25300 ref.len=135 euid=0 uid=0
+```
+
+`-25300` = `errSecItemNotFound`。root と利用者ではキーチェーン領域が違う。
+appex（App Store 経路）なら拡張は利用者として動くのでこちらが通る。
+
+### 潰れた経路 2: `sendProviderMessage` でアプリから渡す
+
+拡張が起動したあとアプリが XPC で渡す形。**`connecting` の段では通らない**（実測:
+500ms 間隔で 20 回試行、すべて nil 応答、拡張には未達）。資格情報が無いと `connected`
+に到達できないので鶏と卵になる。接続後の更新には使えるが、初回の受け渡しには使えない。
+
+### 採用: System キーチェーン
+
+root が読める暗号化された格納庫。plist に平文で置くより明確に良く、しかも
+**アプリが動いていなくても読める**ので on-demand と再接続でも成立する
+（`startTunnel(options:)` が nil であることは実測済みなので、これは要件）。
+
+導入は**利用者の 1 回の管理者操作**が必要（アプリはサンドボックス下の非 root なので
+System キーチェーンに書けない）:
+
+```
+sudo security add-generic-password -a test -s com.ratrun.sstpclient.vpn -w -U -A /Library/Keychains/System.keychain
+```
+
+* `-w` に値を書かない → 対話で聞かれる。**argv に出さない**（`ps` と履歴に残るため）
+* `-U` 既存なら更新
+* `-A` ACL を絞らない。**トレードオフ**: 本来は `-T <拡張の実行ファイル>` で絞りたいが、
+  拡張の実体パスは `/Library/SystemExtensions/<UUID>/…` で**バージョン更新ごとに変わる**
+  ので、`-T` だと更新のたびに壊れる。項目は root 専用の System キーチェーンにあるので
+  実質的な露出は root に限られる。
+
+削除:
+```
+sudo security delete-generic-password -s com.ratrun.sstpclient.vpn /Library/Keychains/System.keychain
+```
+
+### 拡張が試す順序
+
+1. **System キーチェーン**（service + account）— 本筋
+2. `passwordReference`（アプリのアクセスグループ）— appex ならここが通る
+3. アプリからの XPC 受領 — 接続後の更新用
+
+どれも取れなければ**認証へ進まずに失敗する**。「資格情報が無い」を「認証不要」に
+読み替えない（fail-closed）。

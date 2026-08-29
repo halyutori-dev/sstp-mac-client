@@ -27,6 +27,12 @@ if CommandLine.arguments.contains("--activate-extension") {
     SystemExtensionActivationProbe.run()   // 内部で exit する
 }
 
+// `--set-credential` はパスワードを **stdin から**受け取り、アプリのアクセスグループの
+// Keychain に入れ、その永続参照を VPN 構成に載せる。argv にもファイルにも出さない。
+if CommandLine.arguments.contains("--set-credential") {
+    VPNCredentialCommand.run()   // 内部で exit する
+}
+
 // `--start-tunnel` は VPN 構成を作ってトンネルを開始し、状態遷移と 30 秒の生存を
 // 観測して終わる。N9（macOS 26 で NE プロバイダが SIGKILL される報告）の切り分け用。
 if CommandLine.arguments.contains("--start-tunnel") {

@@ -29,6 +29,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let heartbeatQueue = DispatchQueue(label: "com.ratrun.sstpclient.tunnel.heartbeat")
     private var startedAt: ContinuousClock.Instant?
 
+    private let inbox = CredentialInbox()
     private var sessionTask: Task<Void, Never>?
     private var transport: NWTLSTransport?
     /// startTunnel の completionHandler をちょうど 1 回だけ呼ぶための門。
@@ -70,7 +71,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         // 資格情報が無いときは **ACK までで止める**。認証まで行けないのに
         // 「接続した」と見せないため、そのあと明示的に失敗させる。
-        let ackOnly = (proto.passwordReference == nil || username.isEmpty)
+        // username が無ければ認証まで行けない。パスワードの在処は runSession が
+        // 3 経路試すので、ここでは参照の有無で決めない（誤って診断モードに落ちるため）。
+        let ackOnly = username.isEmpty
         if ackOnly {
             Self.log.notice("credential 未設定 → ACK までで停止する（診断モード）")
         }
@@ -80,6 +83,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             await self.runSession(host: host, sni: sni, port: port,
                                   username: username, auth: auth,
                                   consented: consented,
+                                  conf: conf,
                                   passwordReference: proto.passwordReference,
                                   ackOnly: ackOnly,
                                   mark: mark,
@@ -92,6 +96,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func runSession(host: String, sni: String, port: Int,
                             username: String, auth: RequestedAuthMethod,
                             consented: Bool,
+                            conf: [String: Any],
                             passwordReference: Data?,
                             ackOnly: Bool,
                             mark: ContinuousClock.Instant,
@@ -119,8 +124,52 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             leaf.der.len=\(handshake.leafCertificateDER.count, privacy: .public)
             """)
 
-        let credentials: (any CredentialProvider)? = passwordReference.map {
-            PersistentRefCredentials(username: username, reference: $0)
+        // ── 資格情報の解決（2 段）──────────────────────────────────────
+        // 1) 自力でキーチェーンから読む。**appex なら通る経路**だが、sysex は root で
+        //    動くのでアプリが login キーチェーンに置いた項目は解決できない（実測）。
+        // 2) 読めなければアプリから XPC 経路で届くのを待つ。
+        var credentials: (any CredentialProvider)?
+        // 0) ★本筋: System キーチェーン。拡張は root なのでここが読める。
+        //    アプリが動いていなくても読めるので on-demand / 再接続でも成立する。
+        if !username.isEmpty {
+            let svc = (conf["keychainService"] as? String) ?? "com.ratrun.sstpclient.vpn"
+            let candidate = SystemKeychainCredentials(username: username, service: svc)
+            do {
+                let len = try candidate.withSecret { s in s.count }
+                Self.log.notice("System キーチェーンから読めた secret.len=\(len, privacy: .public)")
+                credentials = candidate
+            } catch {
+                Self.log.notice("System キーチェーンから読めなかった（\(String(describing: error), privacy: .public)）")
+            }
+        }
+        // 1) 予備: アプリのアクセスグループへの永続参照（appex ならこちらが通る）。
+        if credentials == nil, let ref = passwordReference {
+            let candidate = PersistentRefCredentials(username: username, reference: ref)
+            do {
+                // 読めるかどうかを 1 回確かめる。長さだけ見る（値は残さない）。
+                let len = try candidate.withSecret { s in s.count }
+                Self.log.notice("keychain から資格情報を読めた secret.len=\(len, privacy: .public)")
+                credentials = candidate
+            } catch {
+                Self.log.notice("keychain から読めなかった（\(String(describing: error), privacy: .public)）— アプリからの受け取りを待つ")
+            }
+        }
+        if credentials == nil, !ackOnly {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            Self.log.notice("資格情報をアプリから待つ（最大 20 秒）")
+            if let delivered = await inbox.wait(until: deadline) {
+                guard delivered.username == username || username.isEmpty else {
+                    Self.log.error("届いた username が構成と一致しない")
+                    return settle(completionHandler,
+                                  ProviderStartError.badConfiguration("username 不一致"))
+                }
+                Self.log.notice("アプリから資格情報を受け取った user.len=\(delivered.username.count, privacy: .public)")
+                credentials = delivered
+            } else {
+                Self.log.error("資格情報が届かなかった（アプリが動いていない可能性）")
+                return settle(completionHandler,
+                              ProviderStartError.session("資格情報を取得できなかった"))
+            }
         }
 
         let driver = SSTPSessionDriver(
@@ -264,7 +313,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                    completionHandler: ((Data?) -> Void)?) {
         let lived = startedAt.map { $0.duration(to: .now).components.seconds } ?? -1
         Self.log.notice("handleAppMessage bytes=\(messageData.count, privacy: .public)")
-        completionHandler?(Data("alive lived=\(lived)s".utf8))
+
+        // ★ 秘密を運ぶ経路なので、枠組みの検査を通ったものだけ受け取る。
+        //   ログには**長さしか出さない**。
+        var raw = [UInt8](messageData)
+        defer { for i in raw.indices { raw[i] = 0 } }
+        do {
+            let decoded = try ProviderMessage.decode(raw)
+            switch decoded.kind {
+            case .ping:
+                completionHandler?(Data("alive lived=\(lived)s".utf8))
+            case .credential:
+                inbox.deliver(InMemoryCredential(username: decoded.username,
+                                                 bytes: decoded.secret))
+                Self.log.notice("credential 受領 user.len=\(decoded.username.count, privacy: .public) secret.len=\(decoded.secret.count, privacy: .public)")
+                completionHandler?(Data("credential accepted".utf8))
+            }
+        } catch {
+            Self.log.error("handleAppMessage 解釈できず: \(String(describing: error), privacy: .public)")
+            completionHandler?(Data("rejected".utf8))
+        }
     }
 }
 
