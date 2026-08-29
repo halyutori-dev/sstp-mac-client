@@ -26,8 +26,8 @@ let package = Package(
                           swiftSettings: [.swiftLanguageMode(.v6)]),
         .executableTarget(name: "SSTPApp", dependencies: ["SSTPCore", "SSTPUI"],
                           swiftSettings: [.swiftLanguageMode(.v6)]),
-        // 依存を持たない。spike の目的は entitlement / provisioning / 生存 / 可観測性で、
-        // プロトコルは含めない（失敗の原因を曖昧にしないため）。
+        // SSTPCore に依存する。プロトコルのロジックは v6 の SSTPCore 側に置き、
+        // このターゲットは NE への薄いグルーに保つ（下の v5 の理由と同じ方針）。
         //
         // ★ **このターゲットだけ language mode v5**。NetworkExtension SDK は並行性注釈を
         //   持たず、`startTunnel(options:)` の override は v6 では
@@ -37,7 +37,7 @@ let package = Package(
         //   **SSTPCore / SSTPUI / SSTPApp は v6 のまま**で、不変条件は一切緩めていない。
         //   本物の provider を入れる際は、ロジックは v6 の SSTPCore 側に置き、
         //   このターゲットは呼び出すだけに保つ。
-        .executableTarget(name: "SSTPTunnel",
+        .executableTarget(name: "SSTPTunnel", dependencies: ["SSTPCore"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(name: "SSTPCoreTests", dependencies: ["SSTPCore"],
                     swiftSettings: [.swiftLanguageMode(.v6)]),

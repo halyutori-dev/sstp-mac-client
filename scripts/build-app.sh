@@ -393,6 +393,28 @@ RC=$?
 ok "--verify-symbols exit 0"
 
 echo
+# ★ 運用上の罠（実測で踏んだ）: システム拡張は**バージョンが同じだと OS が
+#   入れ替えない**。アプリを更新しても、`/Library/SystemExtensions/` に staged された
+#   古いコピーが動き続ける。変更を反映させるには CFBundleVersion を上げて
+#   活性化要求を出し直す必要がある。ここで組んだ版と OS 側の版を並べて示す。
+step "拡張のバージョン（組んだ版 vs OS に入っている版）"
+BUILT_VER=$(plutil -extract CFBundleShortVersionString raw -o - "$SYSEX/Contents/Info.plist" 2>/dev/null)
+BUILT_BUILD=$(plutil -extract CFBundleVersion raw -o - "$SYSEX/Contents/Info.plist" 2>/dev/null)
+echo "  組んだ版   : $BUILT_VER/$BUILT_BUILD"
+INSTALLED=$(systemextensionsctl list 2>/dev/null | grep -F "$TUNNEL_ID" | head -1)
+if [ -n "$INSTALLED" ]; then
+  INST_VER=$(printf '%s' "$INSTALLED" | sed -nE 's/.*\(([^)]*)\).*/\1/p')
+  echo "  OS 側の版  : $INST_VER"
+  if [ "$INST_VER" = "$BUILT_VER/$BUILT_BUILD" ]; then
+    echo "  ⚠️  同一バージョン。拡張のコードを変えたなら CFBundleVersion を上げないと"
+    echo "      OS は古いコピーを動かし続ける（--activate-extension も置き換えない）。"
+  else
+    echo "  → 版が異なる。--activate-extension で置き換えが走る。"
+  fi
+else
+  echo "  OS 側の版  : 未インストール"
+fi
+
 echo "OK  $APP"
 echo "    署名: $MODE / entitlements: $VARIANT"
 echo

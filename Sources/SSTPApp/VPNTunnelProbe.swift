@@ -77,6 +77,16 @@ enum VPNTunnelProbe {
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = tunnelID
         proto.serverAddress = "vpn624027891.vpnazure.net"
+        // ★ 拡張が読む構成。パスワードは**入れない**（plist に平文を置かない）。
+        //   資格情報は passwordReference（Keychain 永続参照）で渡す設計で、
+        //   それはアプリの UI 側が設定する。ここは診断なので未設定のまま = ACK 診断モード。
+        proto.providerConfiguration = [
+            "host": "vpn624027891.vpnazure.net",
+            "port": NSNumber(value: 443),
+            "sni": "vpn624027891.vpnazure.net",
+            "auth": "pap",
+            "papConsented": NSNumber(value: false),
+        ]
         manager.protocolConfiguration = proto
         manager.localizedDescription = "SSTP Client (spike)"
         manager.isEnabled = true
