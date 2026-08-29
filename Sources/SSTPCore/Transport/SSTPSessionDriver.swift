@@ -104,6 +104,10 @@ public struct SSTPSessionSummary: Sendable, Equatable {
     public var inboundSSTPEchoRequestsAnswered = 0
     public var heldFor: Duration = .zero
     public var livenessVerdict: String = "unknown"
+    /// トンネル内 IPv4 の実データ。**0 のまま「動いた」と言わないため**に数える。
+    public var ipv4In = 0
+    public var ipv4Out = 0
+    public var ipv4OutDropped = 0
 }
 
 // MARK: - Driver
@@ -117,6 +121,8 @@ public final class SSTPSessionDriver {
     private let random: any RandomSource
     private let options: SSTPSessionOptions
     private let emit: (SSTPSessionEvent) -> Void
+    private let emitIPv4: ([UInt8]) -> Void
+    private let outboundIPv4: IPv4PacketQueue?
     private let note: (String) -> Void
     private let attemptStartedAt: ContinuousClock.Instant
 
@@ -149,7 +155,12 @@ public final class SSTPSessionDriver {
                 options: SSTPSessionOptions,
                 attemptStartedAt: ContinuousClock.Instant,
                 random: any RandomSource = SecRandomSource(),
+                /// トンネルへ送る IPv4 の入口。プロバイダが `packetFlow` から積む。
+                /// nil なら送信側のデータプレーンは無効（ハーネスの既定）。
+                outboundIPv4: IPv4PacketQueue? = nil,
                 onEvent: @escaping (SSTPSessionEvent) -> Void,
+                /// トンネルから出てきた IPv4 の出口。プロバイダが `packetFlow` へ書く。
+                onIPv4: @escaping ([UInt8]) -> Void = { _ in },
                 onNote: @escaping (String) -> Void = { _ in }) {
         self.transport = transport
         self.certificateSource = certificateSource
@@ -159,6 +170,8 @@ public final class SSTPSessionDriver {
         self.attemptStartedAt = attemptStartedAt
         self.random = random
         self.emit = onEvent
+        self.emitIPv4 = onIPv4
+        self.outboundIPv4 = outboundIPv4
         self.note = onNote
         self.machine = SSTPControlStateMachine(host: options.host, startedAt: attemptStartedAt)
     }
@@ -176,6 +189,7 @@ public final class SSTPSessionDriver {
 
             try await pumpInbound(now: now)
             try await pumpPPP(now: now)
+            try await pumpOutboundIPv4(now: now)
             try await pumpClocks(now: now)
 
             if let failure = pendingFailure { throw failure }
@@ -295,6 +309,30 @@ public final class SSTPSessionDriver {
             try await transport.send(bytes)
         } catch {
             throw SSTPSessionFailure(stage: stage, reason: "send_failed:\(short(error))")
+        }
+    }
+
+    /// キューに積まれた IPv4 をトンネルへ流す。
+    ///
+    /// ★ **IPCP が開くまで送らない**。開く前に送っても相手は捨てるだけで、
+    ///   「送った」件数だけが増えて動いているように見える。
+    /// ★ 1 tick で流す上限を持つ。無制限に流すと 1 tick が長くなり、
+    ///   echo とタイムアウトの処理が遅れて死活判定が壊れる。
+    private func pumpOutboundIPv4(now: ContinuousClock.Instant) async throws {
+        guard let queue = outboundIPv4, establishedAt != nil else { return }
+        let batch = queue.drain(max: 32)
+        guard !batch.isEmpty else { return }
+        for packet in batch {
+            let frame: [UInt8]
+            do {
+                frame = try PPPEnvelope.encode(.ipv4, payload: packet)
+            } catch {
+                // 上限超過は捨てる。IP は best-effort。**黙らずに数える。**
+                summary.ipv4OutDropped += 1
+                continue
+            }
+            try await sendPPP(frame, now: now)
+            summary.ipv4Out += 1
         }
     }
 
@@ -564,8 +602,14 @@ public final class SSTPSessionDriver {
             ipcp = current
             try await applyIPCP(actions, now: now)
         case .ipv4:
-            // The tunnel data plane is W3-3's, not the harness's.
-            note("ipv4 packet in tunnel (\(payload.count) octets)")
+            // ★ データプレーン。捨てずに上へ渡す。件数も数える
+            //   （0 のまま「通った」と言わないため）。
+            guard !payload.isEmpty else {
+                note("ipv4 frame with empty payload, dropped")
+                return
+            }
+            summary.ipv4In += 1
+            emitIPv4(payload)
         case .lcp, .ipv6cp, .ccp, .ipv6:
             note("unexpected delivered protocol \(proto)")
         }

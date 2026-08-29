@@ -298,8 +298,24 @@ fi
 
 # ─────────────────────────────────────────────────────────────────────────
 step "codesign（内側 → 外側。順序を逆にすると外側の封が壊れる）"
+# ★ `SSTP_TIMESTAMP=off` はローカル検証専用の逃げ道。
+#   codesign の `--timestamp` は Apple のタイムスタンプ局への到達を要求する。
+#   `timestamp.apple.com:443` が届かない環境（実測で遭遇）では署名自体が失敗する。
+#   その場合でも「拡張は既にインストール済みで、アプリの entitlement だけ要る」
+#   という状況ではローカル検証を続けられる。
+#   **ただし secure timestamp の無いバンドルは notarize できず配布できない。**
+#   だから既定にせず、選んだときは大声で言う。
+TIMESTAMP_MODE="${SSTP_TIMESTAMP:-on}"
 if [ "$MODE" = "devid" ]; then
-  SIGN_ARGS=(--force --sign "$IDENTITY" --timestamp --options runtime)
+  if [ "$TIMESTAMP_MODE" = "off" ]; then
+    echo
+    echo "  ⚠️⚠️  SSTP_TIMESTAMP=off — secure timestamp を付けずに署名します。"
+    echo "        このバンドルは **notarize できず配布できません**。"
+    echo "        ローカル検証専用。配布する版は必ず timestamp 付きで作り直すこと。"
+    SIGN_ARGS=(--force --sign "$IDENTITY" --timestamp=none --options runtime)
+  else
+    SIGN_ARGS=(--force --sign "$IDENTITY" --timestamp --options runtime)
+  fi
 else
   SIGN_ARGS=(--force --sign - --timestamp=none)
 fi
@@ -323,12 +339,21 @@ ok "codesign --verify --deep --strict exit 0"
 #   タイムスタンプ局への通信に失敗しても **exit 0 のまま警告だけ**出すことがある
 #   （"A timestamp was expected but was not found." を実際に見た）。
 #   notarize は secure timestamp を要求するので、ここで直接確認する。
-if [ "$MODE" = "devid" ]; then
+if [ "$MODE" = "devid" ] && [ "$TIMESTAMP_MODE" != "off" ]; then
   for T in "$SYSEX" "$APP"; do
     N=$(basename "$T")
     TS=$(codesign -dvvv "$T" 2>&1 | grep -c "^Timestamp=")
     [ "$TS" -ge 1 ] && ok "$N に secure timestamp あり" \
                     || bad "$N に secure timestamp が無い（notarize が通らない）"
+  done
+  [ "$FAILED" -eq 0 ] || die "$FAILED timestamp assertion(s) failed"
+elif [ "$TIMESTAMP_MODE" = "off" ]; then
+  # off を選んだなら**本当に無いこと**を確認する（意図と成果物を一致させる）。
+  for T in "$SYSEX" "$APP"; do
+    N=$(basename "$T")
+    TS=$(codesign -dvvv "$T" 2>&1 | grep -c "^Timestamp=")
+    [ "$TS" -eq 0 ] && ok "$N: timestamp なし（SSTP_TIMESTAMP=off の意図どおり／配布不可）" \
+                    || bad "$N: off を指定したのに timestamp が付いている"
   done
   [ "$FAILED" -eq 0 ] || die "$FAILED timestamp assertion(s) failed"
 fi

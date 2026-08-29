@@ -28,8 +28,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var heartbeat: DispatchSourceTimer?
     private static let heartbeatQueue = DispatchQueue(label: "com.ratrun.sstpclient.tunnel.heartbeat")
     private var startedAt: ContinuousClock.Instant?
+    private var routesMode: String?
+    private var readLoopStarted = false
+    private var readBatches = 0
 
     private let inbox = CredentialInbox()
+    /// トンネルへ送る IPv4。`packetFlow` の読み取りコールバックが積み、
+    /// driver のループが drain する。上限付きなので詰まっても伸びない。
+    private let outboundIPv4 = IPv4PacketQueue(capacity: 512)
     private var sessionTask: Task<Void, Never>?
     private var transport: NWTLSTransport?
     /// startTunnel の completionHandler をちょうど 1 回だけ呼ぶための門。
@@ -57,6 +63,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let authRaw = (conf["auth"] as? String) ?? "pap"
         let consented = (conf["papConsented"] as? NSNumber)?.boolValue ?? false
         let auth: RequestedAuthMethod = (authRaw == "mschapv2") ? .msChapV2 : .pap
+        routesMode = (conf["routes"] as? String) ?? "vpn-subnet"
 
         Self.log.notice("""
             config host=\(host, privacy: .public) port=\(port, privacy: .public) \
@@ -184,8 +191,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                         holdDuration: nil,
                                         stopAfterACK: ackOnly),
             attemptStartedAt: mark,
+            outboundIPv4: outboundIPv4,
             onEvent: { [weak self] event in
                 self?.handle(event, completionHandler: completionHandler, mark: mark)
+            },
+            onIPv4: { [weak self] packet in
+                // トンネルから出てきた IPv4 を utun へ書く。
+                self?.packetFlow.writePackets([Data(packet)],
+                                              withProtocols: [NSNumber(value: AF_INET)])
             },
             onNote: { note in
                 Self.log.notice("note \(note, privacy: .public)")
@@ -194,7 +207,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         do {
             let summary = try await driver.run()
             Self.log.notice("""
-                session ended lcpEchoRoundTrips=\(summary.lcpEchoRoundTrips, privacy: .public) \
+                session ended ipv4In=\(summary.ipv4In, privacy: .public) \
+                ipv4Out=\(summary.ipv4Out, privacy: .public) \
+                ipv4OutDropped=\(summary.ipv4OutDropped, privacy: .public) \
+                lcpEchoRoundTrips=\(summary.lcpEchoRoundTrips, privacy: .public) \
                 heldFor=\(String(describing: summary.heldFor), privacy: .public) \
                 liveness=\(summary.livenessVerdict, privacy: .public)
                 """)
@@ -211,6 +227,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         } catch {
             let text = (error as? SSTPSessionFailure).map { SSTPLadder.failureLine($0) }
                 ?? String(describing: error)
+            // ★ 例外経路（利用者による切断 = CancellationError を含む）でも
+            //   データプレーンの件数を残す。正常終了だけで出していると、
+            //   実運用でいちばん多い「切断で終わった」場合に**証拠が消える**。
+            let q = outboundIPv4.stats
+            Self.log.notice("""
+                dataplane at exit queued=\(q.queued, privacy: .public) \
+                accepted=\(q.accepted, privacy: .public) \
+                dropOverflow=\(q.droppedOverflow, privacy: .public) \
+                dropOversize=\(q.droppedOversize, privacy: .public) \
+                readBatches=\(self.readBatches, privacy: .public)
+                """)
             Self.log.error("session 失敗: \(text, privacy: .public)")
             settle(completionHandler, ProviderStartError.session(text))
             cancelTunnelWithError(error)
@@ -227,19 +254,48 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // ★ サーバが払い出した実アドレスを utun に載せる。
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: address)
         let ipv4 = NEIPv4Settings(addresses: [address], subnetMasks: ["255.255.255.255"])
-        // ★ 経路は**まだ**張らない。ここに 0.0.0.0/0 を入れた瞬間に、この Mac の
-        //   全通信がトンネルへ吸われる。双方向データプレーンが動く前にそれをやると
-        //   ネットワークが死ぬ。次の段で入れる。
-        ipv4.includedRoutes = []
+
+        // ★ 経路の広さは構成で決める。**既定は VPN 内部レンジだけ**。
+        //
+        //   `all`（0.0.0.0/0）にした瞬間に、この Mac の全通信がトンネルへ吸われる。
+        //   データプレーンに不具合があればネットワークが丸ごと死ぬので、既定にしない。
+        //   `vpn-subnet` なら、通常の通信は en0 のまま・トンネル内の宛先だけが
+        //   トンネルを通るので、**データプレーンを壊さずに検証できる**。
+        //
+        //   /16 を採るのは、SoftEther の SecureNAT が払い出すアドレス
+        //   （例 10.255.0.16）と内部 DNS（例 10.255.170.254）が同じ /16 に載るため。
+        //   /24 だと DNS に届かず「データプレーンが動かない」と誤診する。
+        let mode = (routesMode ?? "vpn-subnet")
+        switch mode {
+        case "none":
+            ipv4.includedRoutes = []
+        case "all":
+            ipv4.includedRoutes = [NEIPv4Route.default()]
+        default:
+            let octets = address.split(separator: ".")
+            if octets.count == 4 {
+                let prefix = "\(octets[0]).\(octets[1]).0.0"
+                ipv4.includedRoutes = [NEIPv4Route(destinationAddress: prefix,
+                                                   subnetMask: "255.255.0.0")]
+            } else {
+                ipv4.includedRoutes = []
+            }
+        }
         ipv4.excludedRoutes = []
         settings.ipv4Settings = ipv4
         settings.mtu = NSNumber(value: 1400)
-        if !dns.isEmpty {
-            let resolver = NEDNSSettings(servers: dns)
-            // 経路を張っていないので DNS も奪わない（matchDomains 空 = 何にも一致しない）。
-            resolver.matchDomains = [""]
-            settings.dnsSettings = resolver
-        }
+        // ★ DNS は**この段では設定しない**。
+        //
+        //   実測で踏んだ誤り: `NEDNSSettings.matchDomains = [""]` を「何にも一致しない」
+        //   つもりで書いたが、**空文字はすべてのドメインに一致する**（= 全 DNS を
+        //   トンネルへ送る）が正しい意味だった。逆だった。
+        //   結果 `scutil --dns` のリゾルバ #1 がトンネル側 (10.255.170.254) になり、
+        //   データプレーンが無いので問い合わせは届かず、接続中は名前解決が劣化していた。
+        //
+        //   DNS を奪うのは**トンネルが実際にパケットを運べるようになってから**。
+        //   サーバが提示した DNS サーバは記録だけしておく（下のログ）。
+        //   「設定しない」ことを明示するために、あえて空の行を残さない。
+        _ = dns
 
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
@@ -248,12 +304,61 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.settle(completionHandler, error)
                 return
             }
+            let routeText = ipv4.includedRoutes?.map {
+                "\($0.destinationAddress)/\($0.destinationSubnetMask)"
+            }.joined(separator: ",") ?? "none"
             Self.log.notice("""
                 utun settings applied addr=\(address, privacy: .public) \
-                dns=\(dns.joined(separator: ","), privacy: .public) routes=none
+                offered_dns=\(dns.joined(separator: ","), privacy: .public) \
+                routes=\(routeText, privacy: .public) mode=\(self.routesMode ?? "?", privacy: .public) \
+                dns=not-applied
                 """)
+            // ★ 経路が入ってから読み取りを始める。先に始めても届く先が無い。
+            self.startPacketFlowReadLoop()
             self.startHeartbeat(from: mark)
             self.settle(completionHandler, nil)
+        }
+    }
+
+    /// utun から出てくるパケットを読み、トンネルへ送るキューに積む。
+    ///
+    /// ★ `readPackets` は**1 回ぶんしか読まない**。継続するには完了ハンドラの中で
+    ///   もう一度呼ぶ（再帰）。呼び忘れると 1 バッチで読み取りが止まり、症状は
+    ///   「最初だけ通って以降沈黙」になる。
+    /// ★ IPv6 は今は運べないので **AF_INET だけ**を積む。捨てた数も数える。
+    private func startPacketFlowReadLoop() {
+        guard !readLoopStarted else { return }
+        readLoopStarted = true
+        readNextBatch()
+    }
+
+    private func readNextBatch() {
+        packetFlow.readPackets { [weak self] packets, protocols in
+            guard let self else { return }
+            var accepted = 0
+            var skippedNonIPv4 = 0
+            var rejected = 0
+            for (i, data) in packets.enumerated() {
+                let family = i < protocols.count ? protocols[i].int32Value : AF_INET
+                guard family == AF_INET else { skippedNonIPv4 += 1; continue }
+                if self.outboundIPv4.enqueue([UInt8](data)) { accepted += 1 } else { rejected += 1 }
+            }
+            self.readBatches += 1
+            // 毎バッチ出すと騒がしいので、最初と 200 バッチごとに要約する。
+            if self.readBatches == 1 || self.readBatches % 200 == 0 {
+                let s = self.outboundIPv4.stats
+                Self.log.notice("""
+                    packetFlow batch=\(self.readBatches, privacy: .public) \
+                    accepted=\(accepted, privacy: .public) \
+                    nonIPv4=\(skippedNonIPv4, privacy: .public) \
+                    rejected=\(rejected, privacy: .public) \
+                    queued=\(s.queued, privacy: .public) \
+                    dropOverflow=\(s.droppedOverflow, privacy: .public) \
+                    dropOversize=\(s.droppedOversize, privacy: .public)
+                    """)
+            }
+            // ★ 継続。ここを忘れると読み取りが 1 回で止まる。
+            self.readNextBatch()
         }
     }
 

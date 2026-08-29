@@ -94,6 +94,9 @@ enum VPNCredentialCommand {
                     "papConsented": NSNumber(value: consented),
                     // 拡張が System キーチェーンを引くときのサービス名。
                     "keychainService": VPNCredentialStore.service,
+                    // 経路の広さ。既定は VPN 内部レンジだけ（"all" にすると全通信が
+                    // トンネルへ吸われる。データプレーンを検証する前にやらない）。
+                    "routes": value("--routes") ?? "vpn-subnet",
                 ]
                 manager.protocolConfiguration = proto
                 manager.localizedDescription = "SSTP Client"
