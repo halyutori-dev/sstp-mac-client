@@ -106,6 +106,20 @@ public final class TunnelStore: ObservableObject {
         apply(TunnelSnapshot(phase: .notConfigured))
     }
 
+    /// 自動再接続の待ち／試行中。
+    ///
+    /// ★ **前のセッションの痕跡は捨てる**（`failed()` と同じ理由）。
+    ///   死んだセッションのアドレスと経路範囲が残ると、再接続中の画面に
+    ///   「まだ 10.255.0.0/16 が通っている」という嘘が出る。
+    public func beginReconnecting(attempt: Int, of total: Int) {
+        apply(TunnelSnapshot(phase: .reconnecting(attempt: attempt, of: total)))
+    }
+
+    /// 自動再接続を止めた（短時間に多すぎた）。手で再開するまで動かない。
+    public func autoConnectPaused() {
+        apply(TunnelSnapshot(phase: .autoConnectPaused))
+    }
+
     /// 失敗。理由を必ず載せる（載せないと reducer が `.unexpected` に落ちる）。
     /// 経路の範囲は `none` に戻す — 失敗したのに範囲が残ると「経路がある」嘘が残る。
     public func failed(_ error: TunnelUIError) {

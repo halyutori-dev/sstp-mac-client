@@ -2,7 +2,7 @@
 //
 // ── これは何か ─────────────────────────────────────────────────────────────
 // `TunnelStore` は別レーン（U1）の所有物で、SSTPUI はこちらから見て凍結 territory。
-// GUI はその 8 つのミューテータと 3 つの読み出しにだけ依存している。その「面」を
+// GUI はその 10 のミューテータと 3 つの読み出しにだけ依存している。その「面」を
 // ここに 1 箇所だけ書き出し、下の retroactive conformance でコンパイル時に照合する。
 //
 // なぜ conformance を残すのか:
@@ -41,6 +41,10 @@ protocol TunnelStoreSurface: ObservableObject {
     func finished()
     /// 接続先が 1 件も保存されていない（`finished()` = 未接続とは**別**）。
     func noProfiles()
+    /// 自動再接続の待ち／試行中（`beginConnecting` = 利用者が押した接続とは**別**）。
+    func beginReconnecting(attempt: Int, of total: Int)
+    /// 自動再接続を止めた（短時間に多すぎた）。
+    func autoConnectPaused()
     func failed(_ error: TunnelUIError)
 }
 

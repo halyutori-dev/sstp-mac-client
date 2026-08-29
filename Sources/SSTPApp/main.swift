@@ -53,6 +53,9 @@ for (flag, action) in [("--ui-connect", "connect"), ("--ui-disconnect", "disconn
 if CommandLine.arguments.contains("--profile-add") {
     ProfilePersistenceProbe.run(add: true)   // 内部で exit する
 }
+if CommandLine.arguments.contains("--profile-set-auto") {
+    ProfilePersistenceProbe.run(add: false)  // 内部で exit する
+}
 if CommandLine.arguments.contains("--profile-select") {
     ProfilePersistenceProbe.run(add: false)  // 内部で exit する
 }
@@ -61,6 +64,12 @@ if CommandLine.arguments.contains("--profile-remove") {
 }
 if CommandLine.arguments.contains("--profile-list") {
     ProfilePersistenceProbe.run(add: false)  // 内部で exit する
+}
+
+// `--reconnect-drill <mode>` は自動再接続を実測する。
+// mode: recover / cancel / off / userstop（詳細は ReconnectDrillProbe.swift）。
+if CommandLine.arguments.contains("--reconnect-drill") {
+    ReconnectDrillProbe.run()   // 内部で exit する
 }
 
 // `--set-credential` はパスワードを **stdin から**受け取り、アプリのアクセスグループの

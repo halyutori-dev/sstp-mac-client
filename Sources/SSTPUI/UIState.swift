@@ -252,6 +252,12 @@ public struct TunnelSnapshot: Sendable, Equatable {
         case idle
         case connecting(ConnectingStage)
         case established
+        /// 予期しない切断のあと、自動で張り直している最中。
+        /// **`connecting` とは別**にする理由: 利用者が押した接続と、勝手に始まった
+        /// 再接続は、画面上で区別できなければならない（何回目かも出す）。
+        case reconnecting(attempt: Int, of: Int)
+        /// 自動再接続が短時間に多すぎたので止めた。手で再開するまで動かない。
+        case autoConnectPaused
         case disconnecting
         case failed
     }
@@ -297,6 +303,9 @@ public enum TunnelUIReducer {
         case .notConfigured:         return .notConfigured
         case .idle:                  return .off
         case .connecting(let stage): return .connecting(stage: stage)
+        case .reconnecting(let attempt, let total):
+            return .reconnecting(attempt: attempt, of: total)
+        case .autoConnectPaused:     return .autoConnectDisabledByLoopGuard
         case .disconnecting:         return .disconnecting
         case .failed:
             return .failed(s.lastError ?? .unexpected(detail: "理由が記録されていません"))

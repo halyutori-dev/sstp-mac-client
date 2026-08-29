@@ -34,6 +34,13 @@ final class TunnelController: ObservableObject {
         var auth: RequestedAuthMethod
         /// 経路の広さ。`all` は全通信をトンネルへ（DNS も奪う）。既定は VPN 内部レンジのみ。
         var routes: String
+        /// どのプロファイルで張ったか。**構成に載せて NE に保持させる。**
+        ///
+        /// ★ なぜ id だけを載せ、自動再接続のフラグ自体は載せないか:
+        ///   フラグを構成に写すと、利用者が編集しても構成側の古い値が残る（代理値）。
+        ///   id だけを載せておけば、判断のたびにプロファイルから**その時点の値**を
+        ///   読み直せる。拡張はこのキーを読まない（読む必要が無い）。
+        var profileID: UUID?
     }
 
     enum Failure: Error, CustomStringConvertible {
@@ -57,6 +64,9 @@ final class TunnelController: ObservableObject {
     @Published private(set) var assignedAddress: String?
     /// 拡張が**実際に適用した**経路モード。構成に書いた値ではなく、適用された値。
     @Published private(set) var appliedRoutes: String?
+    /// いま NE に保持されている構成が、どのプロファイルで張られたか。
+    /// **アプリを再起動してもトンネルが生きていれば読める**（自動再接続の判断に使う）。
+    @Published private(set) var configuredProfileID: UUID?
     @Published private(set) var lastErrorText: String?
     /// 拡張への問い合わせが**どう転んだか**。検証用（届かない理由を推測しないため）。
     @Published private(set) var lastProviderQueryDetail: String?
@@ -103,9 +113,12 @@ final class TunnelController: ObservableObject {
             }
             status = m.connection.status
             if let proto = m.protocolConfiguration as? NETunnelProviderProtocol,
-               let conf = proto.providerConfiguration,
-               let r = conf["routes"] as? String {
-                configuredRoutes = r
+               let conf = proto.providerConfiguration {
+                if let r = conf["routes"] as? String { configuredRoutes = r }
+                // ★ アプリを再起動してもここから読める。これが無いと、再起動後に
+                //   落ちたトンネルがどのプロファイルのものか分からず、
+                //   接続先ごとの設定を守れない。
+                configuredProfileID = (conf["profileID"] as? String).flatMap(UUID.init(uuidString:))
             }
             // ★ 接続済みの間だけ、拡張に「いま何が適用されているか」を問い合わせる。
             //   接続していない間は答えが無いので、前回の値を消す
@@ -207,6 +220,11 @@ final class TunnelController: ObservableObject {
             "keychainService": VPNCredentialStore.service,
             "routes": endpoint.routes,
         ]
+        if let id = endpoint.profileID {
+            var conf = proto.providerConfiguration ?? [:]
+            conf["profileID"] = id.uuidString
+            proto.providerConfiguration = conf
+        }
 
         manager.protocolConfiguration = proto
         manager.localizedDescription = "SSTP Client"
@@ -232,6 +250,7 @@ final class TunnelController: ObservableObject {
             throw Failure.start(error.localizedDescription)
         }
         configuredRoutes = endpoint.routes
+        configuredProfileID = endpoint.profileID
         await pollOnce()
     }
 

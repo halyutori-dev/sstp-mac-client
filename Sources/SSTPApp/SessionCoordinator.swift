@@ -81,6 +81,29 @@ final class SessionCoordinator: ObservableObject {
     private var establishedAt: ContinuousClock.Instant?
     private var echoCount = 0
 
+    // MARK: 自動再接続
+    //
+    // ★ 設計の要点（Fable のレビューを受けて確定）:
+    //   * **アプリ側**に置く。拡張に置くと、試行回数・諦め・ガードをアプリへ伝える
+    //     経路が無いので（4 通り実測で全滅）、画面が嘘をつくしかなくなる。
+    //   * `isOnDemandEnabled` は使わない。あれは自動**接続**（要求で起動）であって
+    //     自動**再**接続ではなく、利用者の切断と戦う。
+    //   * 再試行するのは **一度 connected に到達したセッション**が落ちたときだけ。
+    //     手動接続の失敗は再試行しない（初回の失敗は資格情報や宛先の誤りが多く、
+    //     繰り返すとアカウントをロックしうる。理由は分類できないので構造で縛る）。
+    //   * フラグは**キャッシュしない**。判断のたびにプロファイルから読み直す。
+    /// 決定の算術だけを持つ純粋な型（時計は渡す）。
+    private var reconnect = ReconnectPolicy()
+    /// 待ち→試行の 1 本だけ。**armed は必ず 1 つ**（下の epoch と対で保証する）。
+    private var reconnectTask: Task<Void, Never>?
+    /// 世代番号。cancel 済みのタスクが後から再開しても、epoch が古ければ何もしない。
+    private var reconnectEpoch = 0
+    /// いま再接続の対象になっているプロファイル。**選択とは独立**
+    /// （利用者が別の接続先を選んでも、落ちた方のはしごは落ちた方に紐づく）。
+    private var reconnectingProfileID: UUID?
+    /// 利用者が切断を要求したか。要求後に届く `disconnected` を「切断」と誤読しない。
+    private var userRequestedStop = false
+
     init(store: AppTunnelStore, profiles: ProfileStoreObject = ProfileStoreObject()) {
         self.store = store
         self.profiles = profiles
@@ -167,7 +190,30 @@ final class SessionCoordinator: ObservableObject {
             //   一覧が空になりうる）。契約の `actionTitle` は「セットアップ」なので、
             //   意味は「接続先を登録する画面を開く」。
             beginAddingProfile()
-        case .configBlocked, .armed, .reconnecting, .autoConnectDisabledByLoopGuard:
+        case .reconnecting:
+            // 契約の `actionTitle` は「中止」。自動再接続を止めて未接続へ戻す。
+            //
+            // ★ 実測した不具合: ここで無条件に `disconnect()` を呼ぶと画面が
+            //   **「切断中」で固まる**。再接続の待機中はトンネルが既に落ちているので、
+            //   NE の状態は最初から `disconnected` で、`syncFromTunnel` の
+            //   「変化したときだけ」ガードに阻まれて `finished()` に到達しない。
+            //   「切断中」は `actionEnabled == false` なので、利用者は何も押せなくなる
+            //   （解除条件を取りこぼす状態で disabled にしてはならない）。
+            cancelReconnect(userInitiated: true)
+            if tunnel.status == .disconnected || tunnel.status == .invalid {
+                // 落ちているものを切断しに行かない。そのまま未接続へ。
+                append("自動再接続を中止しました。")
+                store.finished()
+                applyIdleState()
+            } else {
+                disconnect()
+            }
+        case .autoConnectDisabledByLoopGuard:
+            // 契約の `actionTitle` は「自動接続を再開」。ガードの履歴を消して接続し直す。
+            reconnect.clearGuardHistoryAndResume()
+            append("自動再接続を再開します。")
+            requestConnect()
+        case .configBlocked, .armed:
             // NetworkExtension が無いこのビルドでは到達しない
             // （`TunnelUIState.reachableWithoutNetworkExtension` が false の集合）。
             break
@@ -200,6 +246,10 @@ final class SessionCoordinator: ObservableObject {
     }
 
     func disconnect() {
+        // ★ 利用者が押した切断のあとに届く `disconnected` を「予期しない切断」と
+        //   読み違えないための印。これが無いと、切断ボタンが再接続を起動する。
+        userRequestedStop = true
+        cancelReconnect(userInitiated: true)
         store.beginDisconnecting()
         append("切断します。")
         Task { [weak self] in
@@ -215,12 +265,23 @@ final class SessionCoordinator: ObservableObject {
             sniOverride: profile.sni.isEmpty ? nil : profile.sni)
     }
 
-    private func startSession(_ profile: ConnectionProfile) {
+    /// 接続を始める。
+    /// - Parameter isRetry: 自動再接続の試行か。**手動のときはエンジンをリセットする**
+    ///   （休眠を解き、試行回数を戻す）。再試行のときは回数を保つ。
+    private func startSession(_ profile: ConnectionProfile, isRetry: Bool = false) {
+        if !isRetry {
+            reconnect.resetForManualConnect()
+            cancelReconnect(userInitiated: false)
+        }
         // ★ パスワードはこのアプリでは扱えない。拡張は root で動くので System
         //   キーチェーンを読み、アプリはサンドボックス下の非 root なのでそこに書けない。
         //   導入は一度だけ `sudo ./build/sstpcred --install --user <name>`
         //   （プロファイル登録時のダイアログがこのコマンドを出す）。
-        ladder = []
+        // ★ 自動再接続の試行ではログを消さない。
+        //   消すと「切れました → 2 秒待って再接続します（1/5）」という**経緯が消え**、
+        //   利用者から見ると勝手に繋ぎ直されただけになる。理由を渡す経路が無い以上、
+        //   このログが唯一の窓なので、再試行の系列は 1 本に繋げて残す。
+        if !isRetry { ladder = [] }
         establishedAt = nil
         echoCount = 0
         store.beginConnecting(stage: .tls)
@@ -234,11 +295,11 @@ final class SessionCoordinator: ObservableObject {
             sni: profile.sni,
             username: profile.username,
             auth: profile.auth,
-            routes: routesMode)
+            routes: routesMode,
+            profileID: profile.id)
 
         reachedConnected = false
-        // ★ 前回のセッションの記録を消す。消さないと古いアドレス／古い失敗理由が
-        //   今回のものとして画面に出る。
+        userRequestedStop = false
         tunnel.clearProviderStatus()
         startStatusSync()
         Task { [weak self] in
@@ -278,9 +339,18 @@ final class SessionCoordinator: ObservableObject {
         }
         switch status {
         case .connecting, .reasserting:
-            store.advance(to: .finalizing)
+            // 再接続中は「接続中」ではなく「再接続中 n 回目」と描く
+            // （勝手に始まった再試行と、利用者が押した接続は区別できなければならない）。
+            if let attempt = reconnectAttemptInFlight {
+                store.beginReconnecting(attempt: attempt, of: ReconnectPolicy.maxAttempts)
+            } else {
+                store.advance(to: .finalizing)
+            }
         case .connected:
             reachedConnected = true
+            // 到達したので試行回数を戻す（エピソードの履歴は残す = flap を数えるため）。
+            reconnect.registerConnected()
+            finishReconnectAttempt(succeeded: true)
             if establishedAt == nil { establishedAt = .now }
             // ★ アドレスと実際に入った経路は**拡張のプロセス内にしかない**ので、
             //   `sendProviderMessage` で問い合わせた実測値を使う（`TunnelController`）。
@@ -293,6 +363,13 @@ final class SessionCoordinator: ObservableObject {
             store.beginDisconnecting()
         case .disconnected:
             guard lastSyncedStatus != nil, lastSyncedStatus != .disconnected else { break }
+            // 自動再接続の試行中に届いた `disconnected` は「その試行の失敗」であって
+            // 新しいエピソードではない（poll のエッジで区別する）。
+            if reconnectingProfileID != nil, !userRequestedStop {
+                finishReconnectAttempt(succeeded: false)
+                break
+            }
+            if reachedConnected, !userRequestedStop, considerAutoReconnect() { break }
             if reachedConnected {
                 // 接続していたものが切れた/切った → 未接続へ戻るのが正しい。
                 // ただし接続先が消えていたら「未設定」（`applyIdleState` が判断する）。
@@ -325,6 +402,139 @@ final class SessionCoordinator: ObservableObject {
         @unknown default:
             break
         }
+    }
+
+    // MARK: - 自動再接続のエンジン
+
+    /// いま何回目の試行が飛んでいるか（飛んでいなければ nil）。
+    private var reconnectAttemptInFlight: Int?
+
+    /// 待ち時間を人が読む形にする。`Duration` の既定の説明は "2.0 seconds" で、
+    /// 画面に出す語ではない。
+    private func humanReadable(_ duration: Duration) -> String {
+        "\(duration.components.seconds) 秒"
+    }
+
+    /// 予期しない切断を受けて、再接続するかを決める。
+    /// - Returns: エンジンが引き受けたら true（呼び出し側は通常の失敗処理をしない）。
+    private func considerAutoReconnect() -> Bool {
+        // ★ どのプロファイルで張っていたかは **NE の構成から**読む。
+        //   アプリを再起動していても読めるので、再起動後に落ちた場合も
+        //   接続先ごとの設定を守れる。
+        let id = tunnel.configuredProfileID ?? profiles.selected?.id
+        guard let id, let profile = profiles.profileSet.profiles.first(where: { $0.id == id })
+        else {
+            // どのプロファイルか特定できない → **再接続しない**（fail-closed）。
+            append("切断されましたが、どの接続先のものか特定できないため再接続しません。")
+            return false
+        }
+
+        // ★ フラグはここで**読み直す**（キャッシュしない）。利用者が編集したら即効く。
+        switch reconnect.registerDropAndDecide(autoReconnectEnabled: profile.autoReconnect,
+                                               now: .now) {
+        case .doNotReconnect:
+            return false
+        case .wait(let delay, let attempt, let total):
+            append("接続が切れました。\(humanReadable(delay)) 待って再接続します（\(attempt)/\(total)）。")
+            armReconnect(profile: profile, delay: delay, attempt: attempt, of: total)
+            return true
+        case .giveUp:
+            // ここには来ない（drop の判断で giveUp は返らない）が、契約上は扱う。
+            store.failed(.reconnectGaveUp)
+            return true
+        case .loopGuardTripped:
+            append("短時間に切断が繰り返されたため、自動再接続を止めました。")
+            store.autoConnectPaused()
+            return true
+        }
+    }
+
+    /// 待ってから 1 回試す。**タスクは常に 1 本**（epoch で古い実行を無効化する）。
+    private func armReconnect(profile: ConnectionProfile, delay: Duration,
+                              attempt: Int, of total: Int) {
+        // ★ 単一実行のガードは最初の await より**前に同期的に**張る。
+        reconnectTask?.cancel()
+        reconnectEpoch += 1
+        let epoch = reconnectEpoch
+        reconnectingProfileID = profile.id
+        reconnectAttemptInFlight = nil
+        store.beginReconnecting(attempt: attempt, of: total)
+
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled, epoch == self.reconnectEpoch else { return }
+            self.fireReconnect(profileID: profile.id, attempt: attempt, epoch: epoch)
+        }
+    }
+
+    private func fireReconnect(profileID: UUID, attempt: Int, epoch: Int) {
+        guard epoch == reconnectEpoch else { return }
+        // ★ 発火の瞬間にもう一度プロファイルを引き直す。
+        //   待っている間に消された／OFF にされた／ホストを直された可能性がある。
+        guard let profile = profiles.profileSet.profiles.first(where: { $0.id == profileID })
+        else {
+            append("接続先が無くなったため、自動再接続をやめます。")
+            cancelReconnect(userInitiated: false)
+            applyIdleState()
+            return
+        }
+        guard profile.autoReconnect else {
+            append("自動再接続が OFF に変更されたため、やめます。")
+            cancelReconnect(userInitiated: false)
+            applyIdleState()
+            return
+        }
+        reconnectAttemptInFlight = attempt
+        append("再接続を試みます（\(attempt)/\(ReconnectPolicy.maxAttempts)）: \(profile.name)")
+        startSession(profile, isRetry: true)
+    }
+
+    /// 試行が決着した。成功なら片付け、失敗なら次を判断する。
+    private func finishReconnectAttempt(succeeded: Bool) {
+        guard reconnectingProfileID != nil else { return }
+        if succeeded {
+            append("再接続できました。")
+            cancelReconnect(userInitiated: false)
+            return
+        }
+        let profileID = reconnectingProfileID
+        reconnectAttemptInFlight = nil
+        switch reconnect.registerAttemptFailureAndDecide(now: .now) {
+        case .wait(let delay, let attempt, let total):
+            guard let profileID,
+                  let profile = profiles.profileSet.profiles.first(where: { $0.id == profileID })
+            else {
+                cancelReconnect(userInitiated: false)
+                applyIdleState()
+                return
+            }
+            append("再接続に失敗しました。\(humanReadable(delay)) 待って再試行します（\(attempt)/\(total)）。")
+            armReconnect(profile: profile, delay: delay, attempt: attempt, of: total)
+        case .giveUp:
+            append("自動再接続を \(ReconnectPolicy.maxAttempts) 回試して諦めました。")
+            append("理由は拡張のログにあります:")
+            append("  log show --last 5m --predicate 'subsystem == \"com.ratrun.sstpclient.tunnel\"' --style compact")
+            cancelReconnect(userInitiated: false)
+            store.failed(.reconnectGaveUp)
+        case .loopGuardTripped:
+            append("短時間に切断が繰り返されたため、自動再接続を止めました。")
+            cancelReconnect(userInitiated: false)
+            store.autoConnectPaused()
+        case .doNotReconnect:
+            cancelReconnect(userInitiated: false)
+            applyIdleState()
+        }
+    }
+
+    /// はしごを畳む。**タスクと epoch と対象 id を必ず一緒に片付ける**
+    /// （片方だけ残すと、次の drop が古い文脈で走る）。
+    private func cancelReconnect(userInitiated: Bool) {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectEpoch += 1
+        reconnectingProfileID = nil
+        reconnectAttemptInFlight = nil
+        if userInitiated { reconnect.cancel() }
     }
 
     private func applyLadder(_ event: SSTPSessionEvent) {

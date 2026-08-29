@@ -54,6 +54,21 @@ enum ProfilePersistenceProbe {
             let store = ProfileStoreObject()
             if let error = store.lastError { say("WARN \(error)") }
 
+            if let spec = arg("--profile-set-auto") {
+                // 形式: "<名前>=on|off"
+                let parts = spec.split(separator: "=", maxSplits: 1).map(String.init)
+                guard parts.count == 2,
+                      let target = store.profileSet.profiles.first(where: { $0.name == parts[0] })
+                else { say("NOT FOUND \(spec)"); exit(1) }
+                var updated = target
+                updated.autoReconnect = (parts[1] == "on")
+                do {
+                    try store.save(updated)
+                    say("AUTO \(parts[0])=\(updated.autoReconnect)")
+                } catch {
+                    say("FAILED \(error)"); exit(1)
+                }
+            }
             if let name = arg("--profile-remove") {
                 say(remove(named: name, in: store) ? "REMOVED \(name)" : "NOT FOUND \(name)")
             }
@@ -94,7 +109,8 @@ enum ProfilePersistenceProbe {
             say("count=\(store.profileSet.profiles.count)")
             for p in store.profileSet.profiles {
                 let mark = store.profileSet.selectedID == p.id ? "*" : " "
-                say(" \(mark) \(p.name) | \(p.destinationLabel) | user=\(p.username)")
+                say(" \(mark) \(p.name) | \(p.destinationLabel) | user=\(p.username)"
+                    + " | reconnect=\(p.autoReconnect ? "on" : "off")")
             }
             // 保存先を印字する（どこに書いたか分からない検証は検証ではない）。
             let storage = GroupContainerFileStorage()

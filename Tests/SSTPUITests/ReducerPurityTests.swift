@@ -156,7 +156,7 @@ final class ReducerPurityTests: XCTestCase {
     ///   `since` を使わないから。だから決定性は**表示ではなく state の等価性**で、
     ///   かつ 1 例ではなく代表集合上の性質として測らなければならない。
     ///   （リードが `since` を削除して修正済み。このテストは再発を止めるためのもの。）
-    func testTheReducerIsDeterministicForEveryRepresentativeSnapshot() {
+    func testTheReducerIsDeterministicForEveryRepresentativeSnapshot() throws {
         let snapshots = Self.representativeSnapshots(t0: t0)
 
         // 観測の床 1: 代表集合が縮んでいないこと。
@@ -164,8 +164,17 @@ final class ReducerPurityTests: XCTestCase {
                                     "代表 snapshot が \(snapshots.count) 件しかない — "
                                     + "性質テストが空疎になる")
         // 観測の床 2: 全 Phase を覆っていること（phase ごとに分岐が違う）。
-        XCTAssertEqual(Set(snapshots.map { Self.phaseLabel($0.snapshot.phase) }).count, 6,
-                       "6 つの Phase を覆っていない")
+        // ★ 下限は**ソースの case 数から導く**。数字をここに書くと、phase を足したのに
+        //   下限を上げ忘れて「覆っていないことに気づけない」状態になる（実際になった:
+        //   phase が 7 つあるのに下限が 6 のままで、`notConfigured` の代表が無かった）。
+        let declaredPhases = try ContractSource.declaredCaseNames(
+            ofEnum: "Phase",
+            in: try ContractSource.text(of: "Sources/SSTPUI/UIState.swift"))
+        XCTAssertGreaterThanOrEqual(declaredPhases.count, 9,
+                                    "Phase の宣言を読めていない（pin が空振りする）")
+        XCTAssertEqual(Set(snapshots.map { Self.phaseLabel($0.snapshot.phase) }).count,
+                       declaredPhases.count,
+                       "代表 snapshot が覆っていない Phase がある。宣言=\(declaredPhases)")
         // 観測の床 3: 旧欠陥をちょうど踏む形（established × establishedAtWall == nil）が
         // 代表集合に**実在する**こと。ここが抜けると、直したはずの経路を誰も踏まない。
         XCTAssertTrue(snapshots.contains {
@@ -357,10 +366,12 @@ final class ReducerPurityTests: XCTestCase {
         case .loading:        return "loading"
         case .notConfigured:  return "notConfigured"
         case .idle:           return "idle"
-        case .connecting:   return "connecting"
-        case .established:  return "established"
-        case .disconnecting: return "disconnecting"
-        case .failed:       return "failed"
+        case .connecting:     return "connecting"
+        case .established:    return "established"
+        case .reconnecting:   return "reconnecting"
+        case .autoConnectPaused: return "autoConnectPaused"
+        case .disconnecting:  return "disconnecting"
+        case .failed:         return "failed"
         }
     }
 
@@ -406,6 +417,17 @@ final class ReducerPurityTests: XCTestCase {
             // 理由なしの failed は reducer が fallback を作る経路（ここも決定的でなければならない）
             .init(label: "failed/noReason",
                   snapshot: TunnelSnapshot(phase: .failed, liveness: fresh, lastError: nil)),
+            // ★ 以下 3 つは代表集合に**無かった**（`notConfigured` は 2026-08-29 に、
+            //   `reconnecting` / `autoConnectPaused` は 2026-08-30 に足した phase）。
+            //   下限が 6 のままだったので、覆っていないことに気づけなかった。
+            //   いまは下限をソースの case 数から導くので、足し忘れが落ちる。
+            .init(label: "notConfigured",
+                  snapshot: TunnelSnapshot(phase: .notConfigured, liveness: fresh)),
+            .init(label: "reconnecting",
+                  snapshot: TunnelSnapshot(phase: .reconnecting(attempt: 2, of: 5),
+                                           liveness: fresh)),
+            .init(label: "autoConnectPaused",
+                  snapshot: TunnelSnapshot(phase: .autoConnectPaused, liveness: fresh)),
         ]
         for stage in ConnectingStage.allCases {
             out.append(.init(label: "connecting(\(stage.rawValue))",

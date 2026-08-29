@@ -259,6 +259,12 @@ do {
 } catch {
     fail(.tls, "\(error)")
 }
+// ★ 証明書チェーンを読み直したかを出す。対処が「効いた」ことは、
+//   失敗が 0 件になったことではなく**読み直しが実際に起きたこと**で分かる。
+if transport.chainRereadCount > 0 {
+    warn("chain reread=\(transport.chainRereadCount) "
+         + "(peer chain was not published at .ready; recovered)")
+}
 warn("TLS up sni=\(handshake.serverName) "
      + "leaf.der.len=\(handshake.leafCertificateDER.count)")
 

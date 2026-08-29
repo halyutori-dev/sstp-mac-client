@@ -9,6 +9,7 @@
 // exist to prevent. Polling at ~20 ms against 2 s / 5 s cadences is free.
 
 import Foundation
+import Network
 
 public enum TLSTransportError: Error, Equatable, Sendable {
     /// SNI resolution refused to guess. RFC 6066 §3 forbids an IP literal in
@@ -103,3 +104,11 @@ public struct CapturedLeafCertificateSource: PeerCertificateSource, Sendable {
     public init(der: [UInt8]) { self.der = der }
     public func leafCertificateDER() throws -> [UInt8] { der }
 }
+
+/// TLS ピアの leaf 証明書 DER を接続から取り出す関数。
+///
+/// ★ 注入可能にしてある理由: 実測した OS 側の競合（`peer_certificate_chain` が
+///   `.ready` の後に publish されることがある）への対処として `NWTLSTransport` が
+///   **有界の読み直し**を行う。その挙動は TLS 無しでは検証できないので、
+///   「2 回失敗して 3 回目に出る」「何度読んでも出ない」を数える偽物で固定する。
+typealias LeafDERReader = @Sendable (NWConnection) throws -> [UInt8]
