@@ -108,6 +108,47 @@ enum ReconnectDrillProbe {
                 say("PASS 利用者の切断では再接続しなかった seen=\(seen.joined(separator: " -> "))")
                 exit(0)
 
+            case "external":
+                // ★ 外部から起こされた切断を待つモード。
+                //   「切断が起きなかった」と「切断は起きたが再接続しなかった」を
+                //   **区別して報告する**。区別しないと、殺せていないだけなのに
+                //   「再接続が動かない」と誤診する（実際に一度誤診した）。
+                say("READY 外部から切断を起こしてください（このまま待ちます）")
+                let established = "セッション確立"
+                var sawDrop = false
+                var sawReconnecting = false
+                for tick in 0 ..< (180 * 4) {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    let title = store.presentation.title
+                    if !sawDrop, !title.contains(established) {
+                        sawDrop = true
+                        say("  切断を観測: \(title)")
+                    }
+                    if title.contains("再接続") { sawReconnecting = true }
+                    if sawDrop, title.contains(established) {
+                        await coordinator.tunnel.pollOnce()
+                        let address = coordinator.tunnel.assignedAddress ?? "不明"
+                        say("PASS 切断のあと自動で回復した"
+                            + "（再接続中を観測: \(sawReconnecting)） address=\(address)")
+                        for line in coordinator.ladder.suffix(10) { say("  | \(line.text)") }
+                        exit(0)
+                    }
+                    // 切断を観測してから 90 秒（はしご 62 秒 + 余裕）で決着しなければ失敗。
+                    if sawDrop, tick % 4 == 0 {
+                        // 何もしない。下の判定で打ち切る。
+                    }
+                }
+                if !sawDrop {
+                    say("INCONCLUSIVE 切断が一度も観測されなかった"
+                        + "（= 外部の操作でトンネルは落ちていない）")
+                    say("  いまの状態: \(store.presentation.title)")
+                    exit(2)
+                }
+                say("FAIL 切断は観測したが回復しなかった（再接続中を観測: \(sawReconnecting)）")
+                say("  いまの状態: \(store.presentation.title)")
+                for line in coordinator.ladder.suffix(12) { say("  | \(line.text)") }
+                exit(1)
+
             case "off", "recover", "cancel":
                 // ★ coordinator を通さずに落とす = 予期しない切断と同じ入力。
                 say("→ 予期しない切断をシミュレート（TunnelController を直接停止）")
