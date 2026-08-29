@@ -282,9 +282,14 @@ public enum TunnelCopy {
     public static let unroutedMarker = "未ルーティング"
 
     /// routed == false のときの説明。トンネルが「ある」ことと「使われている」ことの差を書く。
+    ///
+    /// ★ 2026-08-29 に文言を訂正した。以前は「経路を張るには NetworkExtension が
+    ///   必要です」と書いていたが、**NetworkExtension は既に入って動いている**。
+    ///   routed == false の実際の理由は**経路の設定**（既定は VPN 内部レンジのみ）。
+    ///   原因を別のものに帰する文言は、利用者を間違った対処へ誘導する。
     public static let unroutedExplanation =
-        "SSTP セッションは確立していますが、この Mac の通信はまだトンネルを通っていません"
-        + "（経路を張るには NetworkExtension が必要です）。"
+        "SSTP セッションは確立しています。ただし現在の経路設定では、"
+        + "この Mac の通常の通信はトンネルを通りません（経路を「すべて」にすると通ります）。"
 
     public static func present(_ state: TunnelUIState) -> TunnelPresentation {
         switch state {

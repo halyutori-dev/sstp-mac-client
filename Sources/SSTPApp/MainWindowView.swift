@@ -33,7 +33,6 @@ struct MainWindowView: View {
                 systemExtensionSection
                 Divider().padding(.vertical, 14)
                 ladderLog
-                buildLimitationNotice
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -199,8 +198,9 @@ struct MainWindowView: View {
     private var systemExtensionSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("システム拡張").font(.headline)
-            Text("この Mac の通信をトンネルに通すには NetworkExtension のシステム拡張が"
-                 + "必要です。有効化には macOS の承認が要ります。")
+            // ★ 状態に応じた文言にする。入っているのに「必要です」と出すと
+            //   未導入に見えて、利用者が不要な作業をしようとする。
+            Text(extensionExplanation)
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -237,6 +237,27 @@ struct MainWindowView: View {
                 .padding(8)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
             }
+        }
+    }
+
+    /// 拡張の説明。**入っているなら「必要です」と言わない。**
+    private var extensionExplanation: String {
+        switch installer.phase {
+        case .alreadyInstalled(let version, let enabled):
+            return enabled
+                ? "NetworkExtension のシステム拡張 \(version) が有効です。"
+                  + "この Mac の通信をトンネルに通す実体はこれです。"
+                : "システム拡張 \(version) は入っていますが無効です。"
+                  + "System Settings > 一般 > ログイン項目と機能拡張 で有効にしてください。"
+        case .activated:
+            return "システム拡張が有効になりました。"
+        case .awaitingUserApproval:
+            return "System Settings > 一般 > ログイン項目と機能拡張 で承認してください。"
+        case .failed:
+            return "システム拡張の有効化に失敗しました。下のログを確認してください。"
+        case .idle, .submitted:
+            return "この Mac の通信をトンネルに通すには NetworkExtension のシステム拡張が"
+                 + "必要です。有効化には macOS の承認が要ります。"
         }
     }
 
@@ -303,17 +324,9 @@ struct MainWindowView: View {
     /// 契約（`TunnelCopy`）に無い文言。`presentation.detail` の未ルーティング説明は
     /// **セッション確立中だけ**出るが、この 1 文は「このビルドは何をやっても経路を
     /// 張らない」という常に真の事実なので、未接続のうちから出しておく。
-    private var buildLimitationNotice: some View {
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: "info.circle")
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            Text("このビルドには NetworkExtension プロバイダも utun もありません。"
-                 + "接続してもこの Mac の通信はトンネルを通らず、経路も DNS も変わりません。")
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-        .padding(.top, 14)
-    }
+    // ★ `buildLimitationNotice` を削除（2026-08-29）。
+    //   「このビルドには NetworkExtension プロバイダも utun もありません」と
+    //   書いてあったが、**拡張は入って動いており utun も生える**。拡張が無かった
+    //   時代の文言の消し忘れで、そのままだと嘘を表示し続ける。
+    //   経路の広さは「経路」の節の説明が担うので、この注意書き自体が不要になった。
 }

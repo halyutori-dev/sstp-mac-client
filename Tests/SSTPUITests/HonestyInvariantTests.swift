@@ -177,14 +177,35 @@ final class HonestyInvariantTests: XCTestCase {
 
     // MARK: - 3. 説明文が「ある」と「使われている」の差を書いているか
 
-    /// 説明文は「セッションはある」「通信は通っていない」の両方を言わなければならない。
-    /// 片方だけだと、ユーザーは何が起きているのか判断できない。
+    /// 説明文は「セッションはある」「通信は通っていない」の両方を言い、
+    /// かつ**理由**を書かなければならない。片方だけだと何が起きているか判断できない。
     func testTheUnroutedExplanationSaysBothThatTheSessionExistsAndThatTrafficIsNotUsingIt() {
         let text = TunnelCopy.unroutedExplanation
         XCTAssertTrue(text.contains("確立"), "セッションが張れている事実が書かれていない: \(text)")
-        XCTAssertTrue(text.contains("トンネルを通っていません"),
+        // 「通りません」「通っていません」どちらの言い回しでもよいが、
+        // **通っていないことは必ず書く**。
+        XCTAssertTrue(text.contains("通りません") || text.contains("通っていません"),
                       "通信が通っていない事実が書かれていない: \(text)")
-        XCTAssertTrue(text.contains("NetworkExtension"),
-                      "なぜ通らないのか（NE が無い）が書かれていない: \(text)")
+        // 理由が書かれていること（対処に繋がらない説明は説明ではない）。
+        XCTAssertTrue(text.contains("経路"), "なぜ通らないのか（経路の設定）が書かれていない: \(text)")
+    }
+
+    /// ★ 2026-08-29 追加。**原因を NetworkExtension に帰してはいけない。**
+    ///
+    /// 以前この説明文は「経路を張るには NetworkExtension が必要です」と書いていた。
+    /// 拡張が存在しなかった時代は正しかったが、いまは**入って動いている**
+    /// （`systemextensionsctl` が `[activated enabled]`、utun 経由で ping が往復する）。
+    /// routed == false の実際の理由は**経路の設定**であって拡張の不在ではない。
+    ///
+    /// 原因を別のものに帰する文言は、利用者を**間違った対処**へ誘導する
+    /// （「拡張を入れ直す」ことに時間を使わせる）。文言の陳腐化はテストでしか止まらない。
+    func testTheUnroutedExplanationDoesNotBlameAMissingNetworkExtension() {
+        let text = TunnelCopy.unroutedExplanation
+        XCTAssertFalse(text.contains("NetworkExtension"),
+                       "拡張は存在するのに、原因を拡張の不在に帰している: \(text)")
+        for phrase in ["ありません", "必要です", "未インストール"] {
+            XCTAssertFalse(text.contains(phrase),
+                           "「\(phrase)」は拡張が無い時代の言い回し。原因を取り違えさせる: \(text)")
+        }
     }
 }
