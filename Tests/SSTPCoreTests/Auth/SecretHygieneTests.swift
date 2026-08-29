@@ -117,79 +117,6 @@ final class SecretHygieneTests: XCTestCase {
     /// sentinel を**本番の認証経路に実際に流して**、認証層の診断面に出ないことを見る。
     /// PAP の**送信バイト列**には（PAP の定義上）平文が入る — それが同意型を要求する理由。
     /// ここで検査するのは診断・エラー・要約であって、ワイヤではない。
-    func testAuthLayerDiagnosticsNeverContainTheSecret() throws {
-        let credentials = InMemoryCredentialProvider(username: "sentinel-user",
-                                                    syntheticPassword: Self.sentinel)
-        let server = "sentinel.example.invalid"
-        var diagnostics: [String] = []
-
-        // --- MS-CHAPv2 経路
-        var chap = try MSCHAPv2Authenticator(credentials: credentials, random: SecRandomSource())
-        diagnostics.append(chap.redactedSummary())
-        let challenge: [UInt8] = [1, 0x01, 0x00, 0x15, 16] + [UInt8](repeating: 0x5A, count: 16)
-        _ = try chap.receive(challenge)
-        diagnostics.append(chap.redactedSummary())
-        // 失敗経路の文言も診断面
-        do {
-            _ = try chap.receive([3, 0x01, 0x00, 0x06, UInt8(ascii: "S"), UInt8(ascii: "=")])
-            XCTFail("不正な S= が通った")
-        } catch let failure as AuthFailure {
-            diagnostics.append(String(describing: failure))
-            diagnostics.append(failure.localizedDescription)
-        }
-
-        // --- PAP 経路（同意あり）
-        guard let granted = PAPConsent.grant(server: server, typedPhrase: PAPConsent.requiredPhrase) else {
-            return XCTFail("同意が発行できない")
-        }
-        var pap = try PAPClient(consent: granted, server: server,
-                                credentials: credentials, identifier: 1)
-        diagnostics.append(pap.redactedSummary())
-        _ = try pap.start()
-        diagnostics.append(pap.redactedSummary())
-        do {
-            _ = try pap.receive([0x03, 0x01, 0x00, 0x04])
-            XCTFail("Nak が通った")
-        } catch let failure as AuthFailure {
-            diagnostics.append(String(describing: failure))
-        }
-
-        // --- 同意が別サーバ向けだった場合のエラー文言も診断面
-        guard let otherGrant = PAPConsent.grant(server: "elsewhere.example.invalid",
-                                                typedPhrase: PAPConsent.requiredPhrase) else {
-            return XCTFail("同意が発行できない")
-        }
-        do {
-            _ = try PAPClient(consent: otherGrant, server: server,
-                              credentials: credentials, identifier: 1)
-            XCTFail("別サーバ向けの同意が通った")
-        } catch let failure as AuthFailure {
-            diagnostics.append(String(describing: failure))
-        }
-
-        // --- 本番経路で取り出した秘密の redacted 表現（Keychain から出た直後の姿）
-        diagnostics.append(try credentials.withSecret { (secret: borrowing SecretBytes) -> String in
-            secret.redactedDescription()
-        })
-
-        // --- AuthSession の状態も診断面（UI へ出る可能性がある）
-        var session = AuthSession(try MSCHAPv2Authenticator(credentials: credentials,
-                                                            random: SecRandomSource()))
-        _ = try session.start()
-        diagnostics.append(String(describing: session.state))
-        diagnostics.append(String(describing: session.attemptedProtocols))
-
-        // 観測下限: 診断面を 1 つも集めていないのに緑、を禁止する。
-        XCTAssertGreaterThanOrEqual(diagnostics.count, 10, "診断面を集められていない（空振り）")
-        for (index, text) in diagnostics.enumerated() {
-            XCTAssertFalse(text.contains(Self.sentinel),
-                           "診断面 #\(index) に平文パスワードが出た: \(text)")
-            XCTAssertFalse(text.contains("SENTINEL"),
-                           "診断面 #\(index) に平文の断片が出た: \(text)")
-            XCTAssertFalse(text.lowercased().contains("sentinel-synthetic"),
-                           "診断面 #\(index) に平文の断片が出た: \(text)")
-        }
-    }
 
     // MARK: - 2. API surface の golden（W1-7a: 文字列 grep ではなくインタフェースのダンプ）
 
@@ -284,7 +211,7 @@ final class SecretHygieneTests: XCTestCase {
 
     /// 秘密を運びうる型。ここに入っている型の public 宣言は全て golden で固定される。
     static let secretCarryingTypes = [
-        "SecretBytes", "NTHash", "PlaintextPasswordUse", "PAPConsent",
+        "SecretBytes", "NTHash",   // PlaintextPasswordUse / PAPConsent は削除済み
         "CredentialProvider", "InMemoryCredentialProvider",
         "MSCHAPv2", "MPPE", "PAPClient", "MSCHAPv2Authenticator",
         "AuthSession", "AuthenticatorResponse", "RandomSource", "SecRandomSource",

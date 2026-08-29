@@ -42,8 +42,6 @@ usage: sstpctl --host <host> [options]
   --insecure-local-anchor <pem>  Dev harness only. Pins TLS trust to this PEM and
                                  runs a real SecTrustEvaluateWithError against it.
                                  Refused unless --host is a loopback literal.
-  --pap-consent-phrase <phrase>  Required for --auth pap against a NON-loopback
-                                 target (D3: the relay reads plaintext).
   --timeout <seconds>            Per-attempt connect deadline. Default \
 \(SSTPTiming.connectAttemptDeadline) (D5).
   --hold <seconds>               How long to hold an established session. Default 20.
@@ -67,7 +65,6 @@ struct Arguments {
     var syntheticUser: String?
     var syntheticPassword: String?
     var insecureLocalAnchor: String?
-    var papConsentPhrase: String?
     var timeout: Duration?
     var hold: Duration = .seconds(20)
     var ackOnly = false
@@ -114,7 +111,7 @@ func parseArguments(_ argv: [String]) -> Arguments {
         case "--auth":
             let raw = value(flag)
             guard let method = RequestedAuthMethod(rawValue: raw) else {
-                usageFailure("--auth must be mschapv2 or pap, got \(raw)")
+                usageFailure("--auth must be mschapv2 (PAP は削除済み。平文の経路は存在しません), got \(raw)")
             }
             args.auth = method
         case "--keychain-item": args.keychainService = value(flag)
@@ -122,13 +119,15 @@ func parseArguments(_ argv: [String]) -> Arguments {
         case "--synthetic-user": args.syntheticUser = value(flag)
         case "--synthetic-password": args.syntheticPassword = value(flag)
         case "--insecure-local-anchor": args.insecureLocalAnchor = value(flag)
-        case "--pap-consent-phrase": args.papConsentPhrase = value(flag)
-        case "--timeout":
             let raw = value(flag)
             guard let seconds = Double(raw), seconds > 0 else {
                 usageFailure("bad --timeout \(raw)")
             }
             args.timeout = .milliseconds(Int(seconds * 1000))
+        case "--timeout":
+            let raw = value(flag)
+            guard let v = Double(raw), v > 0 else { usageFailure("bad --timeout \(raw)") }
+            args.timeout = .seconds(v)
         case "--hold":
             let raw = value(flag)
             guard let seconds = Double(raw), seconds >= 0 else { usageFailure("bad --hold \(raw)") }
@@ -151,17 +150,6 @@ func parseArguments(_ argv: [String]) -> Arguments {
 
 /// D3's capability, minted by the harness. This is the harness's own consent
 /// surface; the product's single mint path is W4-4b's disclosure screen.
-struct HarnessPAPConsent: PAPConsentProviding {
-    func withConsent<R>(forServer server: String,
-                        _ body: (borrowing PlaintextPasswordUse) throws -> R) throws -> R {
-        guard let grant = PAPConsent.grant(server: server,
-                                           typedPhrase: PAPConsent.requiredPhrase) else {
-            throw KeychainCredentialError.notFound(service: "pap-consent", account: server)
-        }
-        return try body(grant)
-    }
-}
-
 // MARK: - Main
 
 let args = parseArguments(Array(CommandLine.arguments.dropFirst()))
@@ -183,15 +171,9 @@ if args.syntheticUser != nil || args.syntheticPassword != nil {
         usageFailure("--synthetic-user and --synthetic-password must be given together")
     }
 }
-if args.auth == .pap, !isLoopback {
-    guard args.papConsentPhrase == PAPConsent.requiredPhrase else {
-        usageFailure("""
-            --auth pap against a non-loopback target needs
-              --pap-consent-phrase "\(PAPConsent.requiredPhrase)"
-            D3: the relay terminates TLS, so PAP hands the plaintext password to a third party.
-            """)
-    }
-}
+// ★ PAP の同意ゲートは削除（2026-08-29）。PAP を型から消したので、平文を送る
+//   経路そのものが無く、同意で守る対象が無くなった。
+//   `--pap-consent-phrase` / `--auth pap` は受け付けない（下の引数検査で拒否）。
 
 // --- credentials -------------------------------------------------------------
 
@@ -284,7 +266,6 @@ let driver = SSTPSessionDriver(
     transport: transport,
     certificateSource: CapturedLeafCertificateSource(der: handshake.leafCertificateDER),
     credentials: credentials,
-    consentProvider: HarnessPAPConsent(),
     options: SSTPSessionOptions(host: endpoint.serverName,
                                requestedAuth: args.auth,
                                connectDeadline: deadline,

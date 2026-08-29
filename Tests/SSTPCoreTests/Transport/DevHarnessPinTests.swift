@@ -207,10 +207,23 @@ final class DevHarnessPinTests: XCTestCase {
     }
 
     /// Positive pin: the harness's own mint path exists and is exactly one.
-    func testHarnessHasExactlyOneConsentMintPath() throws {
-        let harness = try Self.scan("Sources/sstpctl")
-        let mints = harness.filter { $0.code.contains("PAPConsent.grant") }
-        XCTAssertEqual(mints.map(\.relativePath), ["Sources/sstpctl/main.swift"])
+    /// ★ 2026-08-29 に性質が**強くなった**: 以前は「同意を mint する経路が
+    ///   ハーネスにちょうど 1 つ」を pin していた。PAP を型から削除したので、
+    ///   いまは **どこにも存在しない**ことを pin する。
+    ///   平文の経路は「選ばない」のではなく存在しない。
+    func testNoConsentMintPathExistsAnywhere() throws {
+        let scan = try SourceScan(root: SecretHygieneTests.repoRoot
+            .appendingPathComponent("Sources"))
+        // 観測床: 走査が空振りしていないこと。
+        XCTAssertGreaterThanOrEqual(scan.files.count, 8, "走査したファイルが少なすぎる")
+
+        for token in ["PAPConsent", "PlaintextPasswordUse", "PAPClient"] {
+            let offenders = scan.files
+                .filter { f in f.lines.contains { $0.contains(token) && !SourceScan.isComment($0) } }
+                .map(\.relativePath)
+            XCTAssertEqual(offenders, [],
+                           "\(token) が Sources/ に残っている（平文の経路が復活している）: \(offenders)")
+        }
     }
 
     // MARK: - 4. Positive pins for the new transport

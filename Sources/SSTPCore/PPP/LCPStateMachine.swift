@@ -45,16 +45,6 @@ public struct LCPConfig: Sendable, Equatable {
     public var maxConfigure: Int
     /// RFC 1661 §4.6 default Max-Terminate.
     public var maxTerminate: Int
-    /// ★ こちらが**使いたい**認証方式。`nil` なら相手の提案を受け入れる。
-    ///
-    /// PPP では認証方式は**サーバ（authenticator）が提案**する。クライアントは
-    /// RFC 1661 §5.3 の Configure-Nak で**対案を出せる**。これを持たなかった間、
-    /// 実装は提案された PAP を無条件に Ack していて、その結果を
-    /// 「このサーバは PAP しか提供しない」と誤って記録していた（実測で判明）。
-    ///
-    /// 希望と違う方式を提案されたら Nak して対案を出し、**受理はしない**。
-    /// 平文である PAP に黙って落ちないことがこの値の存在理由。
-    public var preferredAuth: LCPAuthMethod?
 
     /// `magicNumber` has no default on purpose: it must come from an injectable
     /// random source (see `randomMagicNumber(using:)`), which is also what
@@ -65,15 +55,13 @@ public struct LCPConfig: Sendable, Equatable {
                 firstIdentifier: UInt8 = 1,
                 restartInterval: Duration = .seconds(3),
                 maxConfigure: Int = 10,
-                maxTerminate: Int = 2,
-                preferredAuth: LCPAuthMethod? = nil) {
+                maxTerminate: Int = 2) {
         self.magicNumber = magicNumber
         self.mru = mru
         self.firstIdentifier = firstIdentifier
         self.restartInterval = restartInterval
         self.maxConfigure = maxConfigure
         self.maxTerminate = maxTerminate
-        self.preferredAuth = preferredAuth
     }
 
     /// RFC 1661 §6.4: the Magic-Number should be "as random as possible", and 0
@@ -98,20 +86,20 @@ extension LCP {
         case .msChapV2:
             return .authenticationProtocol(protocol: LCPAuthProtocol.chap,
                                            data: [LCPCHAPAlgorithm.msCHAPv2])
-        case .pap:
-            return .authenticationProtocol(protocol: LCPAuthProtocol.pap, data: [])
         }
     }
 }
 
 // MARK: - Observable surface
 
+/// こちらが受理できる認証方式。
+///
+/// ★ **PAP は意図的に含まれていない**（2026-08-29 に削除）。含まれていない方式は
+///   「未対応の提案」として Nak され、MS-CHAPv2 が対案される。つまり PAP を
+///   受理する経路がコードとして存在しない。
+///   EAP を実装したらここに `case eap` を足す（そのときも PAP は足さない）。
 public enum LCPAuthMethod: Sendable, Equatable {
     case msChapV2
-    /// Acknowledged at the LCP layer only. Whether the plaintext password may
-    /// actually leave the device is the auth lane's decision, gated by
-    /// `PlaintextPasswordUse` (D3) — not this lane's call.
-    case pap
 }
 
 public struct LCPNegotiated: Sendable, Equatable {
@@ -184,10 +172,19 @@ public struct LCP: Sendable {
     /// Protocols we implement and hand to their owning lane.
     /// Everything else is Protocol-Rejected — an allowlist, so a protocol we
     /// forgot about fails closed instead of being silently accepted.
-    public static let deliverableProtocols: Set<PPPProtocol> = [.pap, .chap, .ipcp, .ipv4]
+    ///
+    /// ★ `.pap` は**含めない**（2026-08-29）。PAP で認証する経路が無いので、PAP フレームが
+    ///   来ることは想定外。allowlist から外して Protocol-Reject させる
+    ///   （「実装していない」と「受け取らない」を一致させる）。
+    public static let deliverableProtocols: Set<PPPProtocol> = [.chap, .ipcp, .ipv4]
     /// Protocols we deliberately refuse. `ccp` is PLAN §10.2 (MPPE out of
     /// scope); `ipv6cp` is out of the MVP.
-    public static let refusedProtocols: Set<PPPProtocol> = [.ccp, .ipv6cp, .ipv6]
+    ///
+    /// ★ `.pap` は 2026-08-29 にここへ移した。PAP で認証する経路を型から削除したので、
+    ///   「配信する」側ではなく「明示的に拒否する」側に属する。allowlist と
+    ///   refuse-list の**分割が全プロトコルを覆う**ことは
+    ///   `LCPRejectTests.testProtocolAllowlistPartitionsEveryKnownProtocol` が pin する。
+    public static let refusedProtocols: Set<PPPProtocol> = [.pap, .ccp, .ipv6cp, .ipv6]
 
     /// The identifier of the Configure-Request currently outstanding. Exposed so
     /// a transcript (test or diagnostic replay) can answer the request we
@@ -398,26 +395,13 @@ public struct LCP: Sendable {
                 break
 
             case .authenticationProtocol(let proto, let data):
-                // 相手の提案をこちらが実装している方式に写す。未対応なら nil。
-                let offered: LCPAuthMethod?
+                // ★ 受理するのは MS-CHAPv2 だけ。PAP も EAP も「未対応」として
+                //   Nak し、MS-CHAPv2 を対案する（RFC 1661 §5.3）。
+                //   PAP を受理する分岐は**存在しない** — 平文の経路を型から消したため。
                 if proto == LCPAuthProtocol.chap, data == [LCPCHAPAlgorithm.msCHAPv2] {
-                    offered = .msChapV2
-                } else if proto == LCPAuthProtocol.pap, data.isEmpty {
-                    offered = .pap
+                    proposedAuth = .msChapV2
                 } else {
-                    offered = nil
-                }
-
-                // 誘導先。希望があればそれ、無ければ MS-CHAPv2（PAP より強い方）。
-                let steerTo = config.preferredAuth ?? .msChapV2
-
-                if let offered, config.preferredAuth == nil || config.preferredAuth == offered {
-                    proposedAuth = offered
-                } else {
-                    // ★ 希望と違う（または未対応の）提案は **Nak して対案を出す**。
-                    //   ここで受理してしまうと、`--auth mschapv2` を指定しても
-                    //   PAP で繋がる（実測で踏んだ）。何度提案されても受理しない。
-                    naks.append(Self.authOption(for: steerTo))
+                    naks.append(Self.authOption(for: .msChapV2))
                 }
 
             case .magicNumber(let v):

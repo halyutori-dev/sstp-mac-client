@@ -95,7 +95,7 @@ final class LadderFormattingTests: XCTestCase {
     /// a word rather than as `nil`.
     func testAuthNameIsSingleSourced() {
         XCTAssertEqual(SSTPLadder.name(.msChapV2), RequestedAuthMethod.msChapV2.rawValue)
-        XCTAssertEqual(SSTPLadder.name(.pap), RequestedAuthMethod.pap.rawValue)
+        // PAP は型から削除済み（`LCPAuthOnlyMSCHAPv2Tests` が全数を pin する）。
         XCTAssertEqual(SSTPLadder.name(nil), "none")
     }
 

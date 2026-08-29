@@ -40,28 +40,19 @@ import Foundation
 
 // MARK: - Options
 
+/// 要求できる認証方式。
+///
+/// ★ **PAP は含まれていない**（2026-08-29 に削除）。このサーバは MS-CHAPv2 に対応して
+///   おり、Windows 組み込みの SSTP も PAP を選ばない。PAP になっていたのは、こちらが
+///   提案された PAP を無条件に Ack していたからだった（実測）。
+///   平文の経路は「選ばない」のではなく**存在しない**。
+///   EAP を実装したらここに `case eap` を足す（そのときも PAP は足さない）。
 public enum RequestedAuthMethod: String, Sendable, CaseIterable {
     case msChapV2 = "mschapv2"
-    case pap = "pap"
-}
-
-/// D3: the plaintext-password capability is NOT minted here. The caller owns the
-/// grant and lends it, so the number of `PAPConsent.grant` call sites inside
-/// `Sources/SSTPCore` stays zero and W4-4b remains the only mint path.
-///
-/// Shaped as a lend (like `CredentialProvider.withSecret`) rather than a return,
-/// because `PlaintextPasswordUse` is `~Copyable` and a borrow crosses an
-/// existential boundary cleanly where a return does not.
-public protocol PAPConsentProviding {
-    /// Calls `body` with the grant. Throws if no grant exists — a refusal must be
-    /// named, never silently turned into "no PAP".
-    func withConsent<R>(forServer server: String,
-                        _ body: (borrowing PlaintextPasswordUse) throws -> R) throws -> R
 }
 
 public struct SSTPSessionOptions: Sendable {
-    /// Goes in the HTTP `Host:` header and binds the PAP consent (W4-4b's rule:
-    /// consent is per-server).
+    /// HTTP の `Host:` ヘッダに載る名前。
     public var host: String
     public var requestedAuth: RequestedAuthMethod
     /// D5. Defaults to the seam; a harness may shorten it for a decoy but the
@@ -119,7 +110,6 @@ public final class SSTPSessionDriver {
     private let transport: any SSTPTransportStream
     private let certificateSource: any PeerCertificateSource
     private let credentials: (any CredentialProvider)?
-    private let consentProvider: (any PAPConsentProviding)?
     private let random: any RandomSource
     private let options: SSTPSessionOptions
     private let emit: (SSTPSessionEvent) -> Void
@@ -151,7 +141,6 @@ public final class SSTPSessionDriver {
     public init(transport: any SSTPTransportStream,
                 certificateSource: any PeerCertificateSource,
                 credentials: (any CredentialProvider)?,
-                consentProvider: (any PAPConsentProviding)? = nil,
                 options: SSTPSessionOptions,
                 attemptStartedAt: ContinuousClock.Instant,
                 random: any RandomSource = SecRandomSource(),
@@ -165,7 +154,6 @@ public final class SSTPSessionDriver {
         self.transport = transport
         self.certificateSource = certificateSource
         self.credentials = credentials
-        self.consentProvider = consentProvider
         self.options = options
         self.attemptStartedAt = attemptStartedAt
         self.random = random
@@ -358,16 +346,12 @@ public final class SSTPSessionDriver {
         } catch {
             throw SSTPSessionFailure(stage: .lcp, reason: "magic_number:\(short(error))")
         }
-        // ★ 呼び出し側が要求した認証方式を LCP に渡す。
-        //   これが無かった間、実装は提案された PAP を無条件に Ack していて、
-        //   `--auth mschapv2` を指定しても PAP で繋がっていた（実測）。
-        //   希望と違う提案は LCP が Nak して対案を出す。
-        let preferred: LCPAuthMethod = options.requestedAuth == .msChapV2 ? .msChapV2 : .pap
+        // ★ 受理する認証方式は MS-CHAPv2 だけ。LCP が PAP や EAP の提案を Nak して
+        //   MS-CHAPv2 を対案する。選択肢が 1 つなので「希望」を渡す必要はない。
         var machineLCP = LCP(config: LCPConfig(magicNumber: magic,
                                                restartInterval: SSTPTiming.lcpRestartInterval,
                                                maxConfigure: SSTPTiming.lcpMaxConfigure,
-                                               maxTerminate: SSTPTiming.lcpMaxTerminate,
-                                               preferredAuth: preferred))
+                                               maxTerminate: SSTPTiming.lcpMaxTerminate))
         let actions = machineLCP.start()
         lcp = machineLCP
         try await applyLCP(actions, now: now)
@@ -499,17 +483,12 @@ public final class SSTPSessionDriver {
         guard let method = negotiated.authMethod else {
             throw SSTPSessionFailure(stage: .auth, reason: "peer_offered_no_auth_protocol")
         }
-        // No automatic downgrade, ever (D3): if the peer settled on something
-        // other than what the operator asked for, stop.
-        switch (options.requestedAuth, method) {
-        case (.msChapV2, .msChapV2), (.pap, .pap):
-            break
-        case (.msChapV2, .pap):
+        // ★ 交渉が MS-CHAPv2 以外で落ち着くことは無い（LCP が他を全て Nak する）。
+        //   それでもここで確認する: LCP の実装が変わったときに黙って別方式へ
+        //   落ちないための最後の門。**降格は絶対にしない。**
+        guard method == .msChapV2 else {
             throw SSTPSessionFailure(stage: .auth,
-                                     reason: "peer_requires_pap_but_mschapv2_was_requested")
-        case (.pap, .msChapV2):
-            throw SSTPSessionFailure(stage: .auth,
-                                     reason: "peer_settled_on_mschapv2_but_pap_was_requested")
+                                     reason: "peer_settled_on_unsupported_auth_method")
         }
 
         guard let credentials else {
@@ -521,21 +500,6 @@ public final class SSTPSessionDriver {
             do {
                 session = AuthSession(try MSCHAPv2Authenticator(credentials: credentials,
                                                                 random: random))
-            } catch {
-                throw SSTPSessionFailure(stage: .auth, reason: short(error))
-            }
-        case .pap:
-            guard let consentProvider else {
-                throw SSTPSessionFailure(stage: .auth, reason: "pap_consent_not_supplied")
-            }
-            do {
-                session = AuthSession(try consentProvider.withConsent(forServer: options.host) {
-                    grant in
-                    try PAPClient(consent: grant,
-                                  server: options.host,
-                                  credentials: credentials,
-                                  identifier: 1)
-                })
             } catch {
                 throw SSTPSessionFailure(stage: .auth, reason: short(error))
             }
@@ -576,7 +540,6 @@ public final class SSTPSessionDriver {
     private func authProtocol(_ method: LCPAuthMethod) -> PPPProtocol {
         switch method {
         case .msChapV2: return .chap
-        case .pap: return .pap
         }
     }
 
@@ -623,7 +586,7 @@ public final class SSTPSessionDriver {
     private func deliver(proto: PPPProtocol, payload: [UInt8],
                          now: ContinuousClock.Instant) async throws {
         switch proto {
-        case .pap, .chap:
+        case .chap:
             guard var session = auth else {
                 note("auth frame before authentication started, dropped")
                 return
@@ -654,7 +617,8 @@ public final class SSTPSessionDriver {
             }
             summary.ipv4In += 1
             emitIPv4(payload)
-        case .lcp, .ipv6cp, .ccp, .ipv6:
+        case .pap, .lcp, .ipv6cp, .ccp, .ipv6:
+            // PAP は実装していない（平文の経路は存在しない）。届いたら想定外。
             note("unexpected delivered protocol \(proto)")
         }
     }

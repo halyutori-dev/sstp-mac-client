@@ -69,7 +69,9 @@ final class SessionCoordinator: ObservableObject {
     /// Ack していたので PAP になっていただけで、Nak して対案すると
     /// `AUTH ok method=mschapv2` まで通る（実測）。
     /// PAP は平文なので、明示的に選び同意した場合だけ使う。
-    @Published var auth: RequestedAuthMethod = .msChapV2
+    /// ★ MS-CHAPv2 固定。PAP は型から消してあるので選択肢が 1 つしかない。
+    ///   EAP を実装したら選べるようになる。
+    let auth: RequestedAuthMethod = .msChapV2
     @Published var passwordSource: PasswordSourceChoice = .keychain
     /// 経路の広さ。`all` は全通信をトンネルへ（DNS も奪う）。既定は VPN 内部レンジのみ。
     @Published var routesMode: String = "vpn-subnet"
@@ -80,9 +82,6 @@ final class SessionCoordinator: ObservableObject {
 
     @Published private(set) var ladder: [LadderLine] = []
     /// 平文送信の開示シート。
-    @Published var disclosureIsPresented = false
-    /// 開示シートのトグル。**必ず false から始まる。pre-tick しない。**
-    @Published var disclosureToggleIsOn = false
 
     /// ★ NE トンネルの単一の駆動点。UI と CLI が同じコードを通る
     ///   （`--ui-connect` がこれを叩くので、CLI での検証が UI の検証になる）。
@@ -139,41 +138,13 @@ final class SessionCoordinator: ObservableObject {
     // MARK: - 接続
 
     func requestConnect() {
-        guard let serverName = effectiveServerName() else {
+        guard effectiveServerName() != nil else {
             store.failed(.cannotReachServer(detail: "ホスト名か SNI が不正です"))
             return
         }
-        guard auth == .pap else {
-            startSession(consent: nil)
-            return
-        }
-        // ★ PAP は平文。**最初の接続の前に**開示する。毎回トグルを倒してから出す
-        //   ので、前回の同意が今回に持ち越されることはない。
-        disclosureToggleIsOn = false
-        disclosureIsPresented = true
-        append("PAP（平文）の同意を求めています: \(serverName)")
-    }
-
-    /// 開示シートの「PAP で接続」。トグルが on でなければ `accepted` が nil を返すので
-    /// ここから先へは進めない（ボタン側でも disabled にしてある = 二重の錠）。
-    func confirmDisclosure() {
-        defer {
-            disclosureIsPresented = false
-            disclosureToggleIsOn = false      // 同意を残さない
-        }
-        guard let serverName = effectiveServerName(),
-              let acceptance = PlaintextDisclosureAcceptance.accepted(
-                server: serverName, toggleIsOn: disclosureToggleIsOn) else {
-            append("同意が得られなかったので接続しません。")
-            return
-        }
-        startSession(consent: acceptance)
-    }
-
-    func cancelDisclosure() {
-        disclosureIsPresented = false
-        disclosureToggleIsOn = false
-        append("平文送信に同意しなかったため接続を中止しました。")
+        // ★ 同意フローは無くなった（2026-08-29）。PAP を型から消したので、
+        //   平文を送る可能性が無く、人に同意を求める理由も無い。
+        startSession()
     }
 
     func disconnect() {
@@ -192,7 +163,7 @@ final class SessionCoordinator: ObservableObject {
             sniOverride: override.isEmpty ? nil : override)
     }
 
-    private func startSession(consent: PlaintextDisclosureAcceptance?) {
+    private func startSession() {
         guard let portNumber = Int(port.trimmingCharacters(in: .whitespaces)),
               portNumber > 0, portNumber <= 65_535 else {
             store.failed(.cannotReachServer(detail: "ポート番号が不正です"))
@@ -203,15 +174,6 @@ final class SessionCoordinator: ObservableObject {
             store.failed(.unexpected(detail: "ユーザー名が空です"))
             return
         }
-        // ★ 同意は「PAP で接続してよいか」の人の判断。ここで捨てずに構成へ反映される
-        //   （`TunnelController.connect` が `papConsented` を書く）。
-        //   同意が無いのに PAP で進めてはいけない。
-        if auth == .pap, consent == nil {
-            store.failed(.serverWantsWeakerAuth(method: "PAP"))
-            append("PAP の同意が無いので接続しません。")
-            return
-        }
-
         // ★ パスワードはこのアプリでは扱えない。拡張は root で動くので System
         //   キーチェーンを読み、アプリはサンドボックス下の非 root なのでそこに書けない。
         //   導入は一度だけ `sudo build/sstpcred --install --user <name>`。

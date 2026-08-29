@@ -107,7 +107,6 @@ public enum SSTPLadder {
     public static func name(_ method: LCPAuthMethod?) -> String {
         switch method {
         case .msChapV2: return "mschapv2"
-        case .pap: return "pap"
         case nil: return "none"
         }
     }

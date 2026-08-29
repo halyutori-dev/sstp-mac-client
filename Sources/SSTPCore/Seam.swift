@@ -187,32 +187,23 @@ public struct NTHash: Sendable, Equatable {
     }
 }
 
-// MARK: - D3: PAP の capability 型（この型なしでは PAPClient を呼べない）
 
-/// 平文パスワードをネットワークに出すことへの同意。
-/// **`PAPConsent.grant` 以外からは生成できない**（`init` は非公開）。
-public struct PlaintextPasswordUse: ~Copyable {
-    /// 同意が紐づく接続先。ここが変わったら同意は無効（W4-4b）。
-    public let grantedForServer: String
-    fileprivate init(server: String) { grantedForServer = server }
-}
+// MARK: - 平文パスワードの経路は存在しない
 
-public enum PAPConsent {
-    /// 同意を発行する唯一の入口。所定フレーズ以外は拒否する。
-    /// **本番の呼び出し箇所はちょうど 1 つ**（W4-4b の同意画面）であることを pin で強制する。
-    public static let requiredPhrase = "send my password in cleartext to this server"
+// ★ 2026-08-29 に PAP を**型から削除**した。
+//
+//   以前ここには `PlaintextPasswordUse`（平文送信の許可証）と `PAPConsent`
+//   （同意フレーズの検査）があった。PAP を「同意があれば使える」経路として
+//   設計していたため。
+//
+//   その前提は誤っていた: このサーバは MS-CHAPv2 に対応しており、Windows 組み込みの
+//   SSTP クライアントも PAP を選ばない。PAP になっていたのは、こちらが提案された
+//   PAP を無条件に Ack していたからだった（実測）。
+//
+//   ⇒ 平文の経路は「選ばない」のではなく**存在しない**。同意 UI も許可証の型も
+//     不要になった。将来のバグでも平文は流れない（送る実装が無い）。
+//     LCP は PAP の提案を「未対応」として Nak し、MS-CHAPv2 を対案する。
 
-    public static func grant(server: String, typedPhrase: String) -> PlaintextPasswordUse? {
-        guard typedPhrase == requiredPhrase, !server.isEmpty else { return nil }
-        return PlaintextPasswordUse(server: server)
-    }
-}
-
-// MARK: - D8/C5: 資格情報の受け渡し（配布形態に依存するので seam を切る）
-
-/// 拡張は**単独で**これを解決できなければならない（N8: `startTunnel(options:)` は
-/// アプリが起動していない全てのケースで nil）。
-/// appex は data-protection keychain + access group、sysex は root で System keychain。
 public protocol CredentialProvider {
     var username: String { get }
     /// 秘密は返さずに借用させる（`~Copyable` を戻り値にしないため）。

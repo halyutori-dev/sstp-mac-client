@@ -34,25 +34,15 @@ enum VPNCredentialCommand {
         }
         // ★ 既定は MS-CHAPv2。PAP は明示的に選び、かつ同意フレーズを渡した場合だけ。
         let authRaw = value("--auth") ?? "mschapv2"
-        guard authRaw == "pap" || authRaw == "mschapv2" else {
-            say("FAILED --auth は pap か mschapv2"); exit(64)
+        // ★ MS-CHAPv2 のみ。PAP は型から消してあるので受け付けない。
+        guard authRaw == "mschapv2" else {
+            say("FAILED --auth は mschapv2 のみ（PAP は非対応。平文の経路は存在しません）")
+            exit(64)
         }
         let host = value("--host") ?? "vpn624027891.vpnazure.net"
         let sni = value("--sni") ?? host
         let port = Int(value("--port") ?? "443") ?? 443
 
-        // ★ PAP のときだけ同意フレーズを要求する。省略や不一致は fail-closed。
-        var consented = false
-        if authRaw == "pap" {
-            let phrase = value("--pap-consent-phrase") ?? ""
-            guard phrase == PAPConsent.requiredPhrase else {
-                say("FAILED PAP は平文でパスワードを送る。--pap-consent-phrase に")
-                say("       次の文字列をそのまま渡すこと:")
-                say("       \(PAPConsent.requiredPhrase)")
-                exit(65)
-            }
-            consented = true
-        }
 
         // ★ stdin から読む。改行を落とす。空は拒否。
         guard let line = readLine(strippingNewline: true), !line.isEmpty else {
@@ -92,7 +82,6 @@ enum VPNCredentialCommand {
                     "port": NSNumber(value: port),
                     "sni": sni,
                     "auth": authRaw,
-                    "papConsented": NSNumber(value: consented),
                     // 拡張が System キーチェーンを引くときのサービス名。
                     "keychainService": VPNCredentialStore.service,
                     // 経路の広さ。既定は VPN 内部レンジだけ（"all" にすると全通信が
@@ -106,7 +95,7 @@ enum VPNCredentialCommand {
                 try await manager.saveToPreferences()
                 try await manager.loadFromPreferences()
                 say("configuration updated host=\(host) user=\(user) auth=\(authRaw) "
-                    + "papConsented=\(consented) passwordRef=present")
+                    + "passwordRef=present")
                 say("DONE")
                 exit(0)
             } catch {

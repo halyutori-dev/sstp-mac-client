@@ -134,20 +134,6 @@ struct SystemKeychainCredentials: CredentialProvider {
     }
 }
 
-/// PAP の同意。**判断は人がアプリの開示シートで行い、その結果が構成に記録されている。**
-/// 拡張はその記録に従うだけで、自分で同意を捏造しない。記録が無ければ拒否する
-/// （fail-closed。「記録が無い」を「同意あり」に読み替えてはいけない）。
-struct RecordedPAPConsent: PAPConsentProviding {
-    /// アプリの開示シートで人がトグルを入れて「PAP で接続」を押したか。
-    let humanConsented: Bool
-
-    func withConsent<R>(forServer server: String,
-                        _ body: (borrowing PlaintextPasswordUse) throws -> R) throws -> R {
-        guard humanConsented else { throw ProviderCredentialError.noReference }
-        guard let grant = PAPConsent.grant(server: server,
-                                           typedPhrase: PAPConsent.requiredPhrase) else {
-            throw ProviderCredentialError.noReference
-        }
-        return try body(grant)
-    }
-}
+// ★ PAP の同意は**もう存在しない**（2026-08-29）。以前ここには `RecordedPAPConsent`
+//   （アプリの開示シートで人が同意した記録に従う型）があった。PAP を型から消したので
+//   同意を運ぶ必要が無くなった。平文の経路は「選ばない」のではなく存在しない。

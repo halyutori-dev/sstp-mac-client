@@ -348,7 +348,7 @@ final class MSCHAPv2AuthTests: XCTestCase {
     // MARK: - 6. source-scan pin: Tests/ の外に challenge/nonce リテラルと他の RNG が無いこと
 
     func testNoRNGOrChallengeLiteralsOutsideTests() throws {
-        let scan = try SourceScan(root: PAPTests.repoRoot.appendingPathComponent("Sources"))
+        let scan = try SourceScan(root: SecretHygieneTests.repoRoot.appendingPathComponent("Sources"))
 
         // 観測下限（0 件走査の緑を禁止）
         XCTAssertGreaterThanOrEqual(scan.files.count, 8, "走査したファイルが少なすぎる（scan が空振り）")
@@ -410,9 +410,9 @@ final class MSCHAPv2AuthTests: XCTestCase {
         }
         XCTAssertEqual(
             withSecretCallSites.map { String($0.split(separator: ":")[0]) }.sorted(),
-            ["SSTPCore/Auth/MSCHAPv2Authenticator.swift", "SSTPCore/Auth/PAPClient.swift"],
+            ["SSTPCore/Auth/MSCHAPv2Authenticator.swift"],
             """
-            秘密を借用する消費者がちょうど 2 つでない。3 つ目の受け渡し口が増えている:
+            秘密を借用する消費者がちょうど 1 つでない。受け渡し口が増えている（PAP 削除後は MS-CHAPv2 のみ）:
             \(withSecretCallSites.joined(separator: "\n"))
             """)
 

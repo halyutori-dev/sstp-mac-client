@@ -87,7 +87,7 @@ final class TimingBudgetTests: XCTestCase {
 final class HoldDurationSemanticsTests: XCTestCase {
 
     func testNilHoldDurationNeverExpires() {
-        var options = SSTPSessionOptions(host: "example.invalid", requestedAuth: .pap)
+        var options = SSTPSessionOptions(host: "example.invalid", requestedAuth: .msChapV2)
         options.holdDuration = nil
 
         // driver 内の判定と同じ形。nil のときは条件式そのものが成立しない。
@@ -104,7 +104,7 @@ final class HoldDurationSemanticsTests: XCTestCase {
     }
 
     func testAFiniteHoldDurationStillExpires() {
-        var options = SSTPSessionOptions(host: "example.invalid", requestedAuth: .pap)
+        var options = SSTPSessionOptions(host: "example.invalid", requestedAuth: .msChapV2)
         options.holdDuration = .seconds(30)
 
         let established = ContinuousClock.now

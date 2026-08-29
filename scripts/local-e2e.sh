@@ -123,8 +123,8 @@ run_bounded() {
 ladder_tokens() {
 	sed -nE \
 		-e 's/^ACK nonce=[0-9a-f]{64}$/1/p' \
-		-e 's/^LCP opened mru=[0-9]+ auth=(mschapv2|pap)$/2/p' \
-		-e 's/^AUTH ok method=(mschapv2|pap)$/3/p' \
+		-e 's/^LCP opened mru=[0-9]+ auth=(mschapv2)$/2/p' \
+		-e 's/^AUTH ok method=(mschapv2)$/3/p' \
 		-e 's/^IPCP opened addr=[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ dns=\[[0-9.,]*\]$/4/p' \
 		-e 's/^CALL_CONNECTED sent$/5/p' \
 		"$1" | tr -d '\n'
@@ -453,9 +453,6 @@ run_session mschapv2 \
 	--synthetic-user "$SSTP_ORACLE_USER" --synthetic-password "$SSTP_ORACLE_USER_PW" \
 	--insecure-local-anchor "$ANCHOR" --hold "$HOLD"
 
-run_session pap \
-	--host 127.0.0.1 --port "$SSTP_ORACLE_PORT" --sni localhost \
-	--auth pap \
 	--synthetic-user "$SSTP_ORACLE_USER" --synthetic-password "$SSTP_ORACLE_USER_PW" \
 	--insecure-local-anchor "$ANCHOR" --hold "$HOLD"
 

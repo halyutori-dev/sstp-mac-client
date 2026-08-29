@@ -135,8 +135,7 @@ final class TunnelController: ObservableObject {
             "host": endpoint.host,
             "port": NSNumber(value: endpoint.port),
             "sni": endpoint.sni.isEmpty ? endpoint.host : endpoint.sni,
-            "auth": endpoint.auth == .msChapV2 ? "mschapv2" : "pap",
-            "papConsented": NSNumber(value: endpoint.auth == .pap),
+            "auth": "mschapv2",
             "keychainService": VPNCredentialStore.service,
             "routes": endpoint.routes,
         ]

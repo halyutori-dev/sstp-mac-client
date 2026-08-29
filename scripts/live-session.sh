@@ -11,22 +11,23 @@
 #     一回限りの承認ダイアログで `SecItemCopyMatching` がブロックする（実測）。
 #     人の同席が必要になるので、無人実行にはこの stdin 経路を使う。
 #
-# ★ 訂正（2026-08-29）: このサーバは **MS-CHAPv2 に対応している**。
-#   以前「PAP しか提供しない」と書いていたのは誤りで、実装が提案された PAP を
-#   無条件に Ack していただけだった。PPP では認証方式はサーバが提案し、
+# ★ 認証は **MS-CHAPv2 のみ**（2026-08-29）。
+#
+#   以前「このサーバは PAP しか提供しない」と書いていたのは誤りで、実装が提案された
+#   PAP を無条件に Ack していただけだった。PPP では認証方式はサーバが提案し、
 #   クライアントは Configure-Nak で対案を出せる（RFC 1661 §5.3）。
-#   ⇒ **既定を mschapv2 にした。** 以下は PAP を明示的に選んだ場合の注意:
-#   PAP は平文パスワードを
-#   PPP に載せ、TLS はリレーが終端しているので**リレー運営者に平文が渡る**。
-#   だから D3 の同意フレーズを明示的に渡す必要がある。資格情報はローテーション前提。
+#   Windows 組み込みの SSTP も PAP を選ばない。
+#
+#   ⇒ **PAP は型から削除した。** 平文の経路は「選ばない」のではなく存在しない。
+#     同意フレーズも不要になった（同意で守る対象が無い）。
 set -uo pipefail
 
 HOST="${SSTP_LIVE_HOST:-vpn624027891.vpnazure.net}"
 USER_NAME="${SSTP_LIVE_USER:-test}"
 KC_SERVICE="${SSTP_LIVE_KEYCHAIN:-sstp-live}"
+# 受理される値は mschapv2 のみ（他を渡すと sstpctl が拒否する）。
 AUTH="${SSTP_LIVE_AUTH:-mschapv2}"
 HOLD="${SSTP_LIVE_HOLD:-15}"
-CONSENT="send my password in cleartext to this server"
 
 cd "$(dirname "$0")/.."
 PASS=0; FAIL=0
@@ -56,7 +57,6 @@ echo "==> full session: $HOST auth=$AUTH"
 OUT="$(security find-generic-password -s "$KC_SERVICE" -w 2>/dev/null | \
   "$BIN" --host "$HOST" --port 443 --sni "$HOST" \
          --password-stdin --user "$USER_NAME" --auth "$AUTH" \
-         $([ "$AUTH" = "pap" ] && echo "--pap-consent-phrase" ) $([ "$AUTH" = "pap" ] && echo "$CONSENT") \
          --hold "$HOLD" --timeout 30 2>&1)"
 echo "$OUT" | grep -E "^(ACK|LCP|AUTH|IPCP|CALL_CONNECTED|ECHO|FAILED)" | sed 's/^/  | /'
 

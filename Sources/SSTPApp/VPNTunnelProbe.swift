@@ -92,9 +92,8 @@ enum VPNTunnelProbe {
                 "host": "vpn624027891.vpnazure.net",
                 "port": NSNumber(value: 443),
                 "sni": "vpn624027891.vpnazure.net",
-                "auth": "pap",
-                "papConsented": NSNumber(value: false),
-            ]
+                "auth": "mschapv2",
+                    ]
         }
         manager.protocolConfiguration = proto
         if (manager.localizedDescription ?? "").isEmpty {

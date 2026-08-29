@@ -50,14 +50,9 @@ struct MainWindowView: View {
             .background(.regularMaterial)
         }
         .frame(minWidth: 520, minHeight: 480)
-        .sheet(isPresented: $coordinator.disclosureIsPresented) {
-            PlaintextDisclosureSheet(
-                serverName: coordinator.effectiveServerName() ?? coordinator.host,
-                username: coordinator.username,
-                toggleIsOn: $coordinator.disclosureToggleIsOn,
-                onConfirm: { coordinator.confirmDisclosure() },
-                onCancel: { coordinator.cancelDisclosure() })
-        }
+        // ★ 開示シートは削除（2026-08-29）。PAP を型から消したので、平文送信の
+        //   同意を人に求める理由が無くなった。同意 UI は「平文を送りうる」という
+        //   前提の上に立っていたので、前提ごと消えた。
     }
 
     // MARK: - 状態
@@ -111,24 +106,14 @@ struct MainWindowView: View {
                 TextField("user", text: $coordinator.username)
             }
             labelled("認証") {
-                Picker("", selection: $coordinator.auth) {
-                    ForEach(RequestedAuthMethod.allCases, id: \.self) { method in
-                        Text(method.rawValue).tag(method)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 220)
+                // ★ MS-CHAPv2 固定。PAP は型から消してあるので選択肢が無い。
+                Text("MS-CHAPv2")
+                    .font(.body.weight(.medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text(coordinator.auth == .pap
-                 ? "⚠️ PAP はパスワードを平文で送ります。リレーが TLS を終端するため、"
-                   + "運営者に平文が渡ります。接続の前に同意を求めます。"
-                   + "このサーバは MS-CHAPv2 に対応しているので、通常はそちらを使ってください。"
-                 : "MS-CHAPv2 で認証します。パスワードは平文で流れません。"
-                   + "サーバは最初に PAP を提案しますが、こちらが Configure-Nak で"
-                   + "MS-CHAPv2 を要求します（RFC 1661 §5.3）。")
+            Text(authExplanation)
                 .font(.footnote)
-                .foregroundStyle(coordinator.auth == .pap ? .orange : .secondary)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             // ★ 経路の広さ。`all` は全通信をトンネルへ通し DNS も奪う。
@@ -175,6 +160,14 @@ struct MainWindowView: View {
         }
         .disabled(coordinator.isBusy)
         .textFieldStyle(.roundedBorder)
+    }
+
+    /// 認証の説明。**PAP は選べない**ことと、なぜ MS-CHAPv2 になるのかを書く。
+    private var authExplanation: String {
+        "MS-CHAPv2 で認証します。パスワードは平文で流れません。"
+        + "サーバは最初に PAP を提案してきますが、こちらが Configure-Nak で "
+        + "MS-CHAPv2 を要求します（RFC 1661 §5.3）。"
+        + "PAP は実装から削除してあるので選択できません。"
     }
 
     private var routeExplanation: String {

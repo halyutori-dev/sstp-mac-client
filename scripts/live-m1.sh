@@ -140,8 +140,8 @@ sed 's/^/  # /' "$WORK/client.err"
 
 full_tokens=$(sed -nE \
 	-e 's/^ACK nonce=[0-9a-f]{64}$/1/p' \
-	-e 's/^LCP opened mru=[0-9]+ auth=(mschapv2|pap)$/2/p' \
-	-e 's/^AUTH ok method=(mschapv2|pap)$/3/p' \
+	-e 's/^LCP opened mru=[0-9]+ auth=(mschapv2)$/2/p' \
+	-e 's/^AUTH ok method=(mschapv2)$/3/p' \
 	-e 's/^IPCP opened addr=[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ dns=\[[0-9.,]*\]$/4/p' \
 	-e 's/^CALL_CONNECTED sent$/5/p' \
 	"$WORK/client.out" | tr -d '\n')

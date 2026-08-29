@@ -161,7 +161,8 @@ final class LCPRejectTests: XCTestCase {
     /// The allowlist must not over-reject: protocols other lanes own are handed on.
     func testProtocolsOwnedByOtherLanes_areDeliveredNotRejected() throws {
         var lcp = try openedLCP()
-        for proto in [PPPProtocol.chap, .pap, .ipcp, .ipv4] {
+        // ★ `.pap` は allowlist から外した（PAP で認証する経路が無いので受け取らない）。
+        for proto in [PPPProtocol.chap, .ipcp, .ipv4] {
             let payload = bytes("0102 0304")
             let actions = lcp.receive(frame: try PPPFramer.sstp.encode(proto, payload: payload))
             XCTAssertEqual(sent(actions), [], "\(proto) must not be rejected")

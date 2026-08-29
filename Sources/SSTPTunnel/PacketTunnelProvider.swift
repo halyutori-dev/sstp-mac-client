@@ -61,14 +61,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let port = (conf["port"] as? NSNumber)?.intValue ?? 443
         let username = proto.username ?? (conf["username"] as? String) ?? ""
         let authRaw = (conf["auth"] as? String) ?? "pap"
-        let consented = (conf["papConsented"] as? NSNumber)?.boolValue ?? false
-        let auth: RequestedAuthMethod = (authRaw == "mschapv2") ? .msChapV2 : .pap
+        // ★ 受理する方式は MS-CHAPv2 だけ。構成に別の値が入っていても
+        //   PAP へ落ちる経路は存在しない（型から消してある）。
+        let auth: RequestedAuthMethod = .msChapV2
         routesMode = (conf["routes"] as? String) ?? "vpn-subnet"
 
         Self.log.notice("""
             config host=\(host, privacy: .public) port=\(port, privacy: .public) \
             sni=\(sni, privacy: .public) user.len=\(username.count, privacy: .public) \
-            auth=\(authRaw, privacy: .public) papConsented=\(consented, privacy: .public) \
+            auth=\(authRaw, privacy: .public) \
             passwordRef=\(proto.passwordReference == nil ? "absent" : "present", privacy: .public)
             """)
 
@@ -89,7 +90,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self else { return }
             await self.runSession(host: host, sni: sni, port: port,
                                   username: username, auth: auth,
-                                  consented: consented,
                                   conf: conf,
                                   passwordReference: proto.passwordReference,
                                   ackOnly: ackOnly,
@@ -102,7 +102,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func runSession(host: String, sni: String, port: Int,
                             username: String, auth: RequestedAuthMethod,
-                            consented: Bool,
                             conf: [String: Any],
                             passwordReference: Data?,
                             ackOnly: Bool,
@@ -183,7 +182,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             transport: tls,
             certificateSource: CapturedLeafCertificateSource(der: handshake.leafCertificateDER),
             credentials: credentials,
-            consentProvider: RecordedPAPConsent(humanConsented: consented),
             options: SSTPSessionOptions(host: endpoint.serverName,
                                         requestedAuth: auth,
                                         connectDeadline: SSTPTiming.connectAttemptDeadline,
