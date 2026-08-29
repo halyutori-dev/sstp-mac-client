@@ -27,4 +27,10 @@ if CommandLine.arguments.contains("--activate-extension") {
     SystemExtensionActivationProbe.run()   // 内部で exit する
 }
 
+// `--start-tunnel` は VPN 構成を作ってトンネルを開始し、状態遷移と 30 秒の生存を
+// 観測して終わる。N9（macOS 26 で NE プロバイダが SIGKILL される報告）の切り分け用。
+if CommandLine.arguments.contains("--start-tunnel") {
+    VPNTunnelProbe.run()   // 内部で exit する
+}
+
 SSTPClientApp.main()
