@@ -52,6 +52,51 @@ public struct ConnectionProfile: Codable, Sendable, Equatable, Identifiable {
     public var username: String
     /// 認証方式。要件どおりプロファイルの一部だが、受理される値は 1 つだけ。
     public var auth: RequestedAuthMethod
+    /// 切れたときに自動で張り直すか。**接続先ごとの設定**（利用者の要求）。
+    ///
+    /// ★ 既定は **false**。既存の利用者の挙動を黙って変えないため。
+    ///   旧形式の保存（このキーが無い）から昇格したときも false になる（下の init(from:)）。
+    public var autoReconnect: Bool
+
+    /// 明示的なメンバワイズ初期化子。
+    /// `init(from:)` を自分で書くと合成のメンバワイズ初期化子が消えるので、必要。
+    /// **公開の入口は `make`** — こちらは検査を通さないので internal に留める。
+    init(id: UUID, name: String, host: String, port: Int,
+         sni: String, username: String, auth: RequestedAuthMethod,
+         autoReconnect: Bool) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.port = port
+        self.sni = sni
+        self.username = username
+        self.auth = auth
+        self.autoReconnect = autoReconnect
+    }
+
+    /// ★ 保存形式の昇格。**フィールドを足したときに保存済みのファイルを壊さない。**
+    ///
+    ///   Swift の合成 `Decodable` は、足したキーが無い JSON を**拒否する**。
+    ///   保存済みのファイルは当然そのキーを持たないので、decode が throw し、
+    ///   `ProfileSet.decode` が投げ、アプリは一覧を空にする
+    ///   = **利用者の保存済み接続先が全部消える**。
+    ///   fresh な保存で書いて読むテストでは絶対に捕まらない失敗なので、
+    ///   旧形式の実バイト列を置いた昇格テストと対で入れている
+    ///   （`ProfileSetTests.testAProfileSavedBeforeTheAutoReconnectFieldExistedStillLoads`）。
+    ///
+    ///   新しいキーを足すときは**必ずここに `decodeIfPresent` + 既定値**を足すこと。
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decode(Int.self, forKey: .port)
+        sni = try c.decode(String.self, forKey: .sni)
+        username = try c.decode(String.self, forKey: .username)
+        auth = try c.decode(RequestedAuthMethod.self, forKey: .auth)
+        // 旧形式にはこのキーが無い。**既定は OFF**（挙動を黙って変えない）。
+        autoReconnect = try c.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? false
+    }
 
     /// 唯一の入口。**検査を通った値しか作れない。**
     public static func make(id: UUID = UUID(),
@@ -60,7 +105,8 @@ public struct ConnectionProfile: Codable, Sendable, Equatable, Identifiable {
                             port: Int,
                             sni: String,
                             username: String,
-                            auth: RequestedAuthMethod = .msChapV2) throws -> ConnectionProfile {
+                            auth: RequestedAuthMethod = .msChapV2,
+                            autoReconnect: Bool = false) throws -> ConnectionProfile {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let s = sni.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -70,13 +116,15 @@ public struct ConnectionProfile: Codable, Sendable, Equatable, Identifiable {
         guard !u.isEmpty else { throw ProfileError.emptyUsername }
         guard (1...65_535).contains(port) else { throw ProfileError.portOutOfRange(port) }
         return ConnectionProfile(id: id, name: n, host: h, port: port,
-                                 sni: s, username: u, auth: auth)
+                                 sni: s, username: u, auth: auth,
+                                 autoReconnect: autoReconnect)
     }
 
     /// 保存済みの値を検査し直す（復元経路で使う。手で編集された plist を通さない）。
     public func revalidated() throws -> ConnectionProfile {
         try Self.make(id: id, name: name, host: host, port: port,
-                      sni: sni, username: username, auth: auth)
+                      sni: sni, username: username, auth: auth,
+                      autoReconnect: autoReconnect)
     }
 
     /// TLS で実際に検証される名前。SNI が空ならホスト名がそれになる。

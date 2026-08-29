@@ -172,3 +172,70 @@ final class ProfileSetTests: XCTestCase {
         XCTAssertThrowsError(try ProfileSet.decode(try set.encoded()))
     }
 }
+
+// MARK: - 5. ★旧形式からの昇格（フィールドを足したときに保存を壊さない）
+
+extension ProfileSetTests {
+
+    /// ★ なぜこのテストが必要か:
+    ///   `ConnectionProfile` にフィールドを足すと、Swift の合成 Decodable は
+    ///   **そのキーが無い JSON を拒否する**。保存済みのファイルは当然その
+    ///   キーを持たないので、decode が throw し、`ProfileSet.decode` が投げ、
+    ///   アプリは「保存された接続先を読めませんでした」で**一覧を空にする**。
+    ///   = 利用者の保存済み接続先が全部消える。
+    ///
+    ///   fresh-DB のテストだけでは絶対に捕まらない（新形式で書いて新形式で読むので）。
+    ///   だから**旧形式の実バイト列**をリテラルで置いて、昇格経路を固定する。
+    ///
+    /// この JSON は `autoReconnect` を足す前の実際の保存形式。
+    static let legacyPayload = """
+    {"profiles":[{"auth":"mschapv2","host":"vpn.example.com","id":"1B4E28BA-2FA1-11D2-883F-0016D3CCA427","name":"旧形式","port":443,"sni":"","username":"test"}],"selectedID":"1B4E28BA-2FA1-11D2-883F-0016D3CCA427"}
+    """
+
+    func testAProfileSavedBeforeTheAutoReconnectFieldExistedStillLoads() throws {
+        let data = Data(Self.legacyPayload.utf8)
+        let set = try ProfileSet.decode(data)
+        XCTAssertEqual(set.profiles.count, 1, "旧形式の保存が読めていない（保存が消える）")
+        XCTAssertEqual(set.profiles.first?.name, "旧形式")
+        XCTAssertEqual(set.profiles.first?.host, "vpn.example.com")
+        XCTAssertEqual(set.selectedID, set.profiles.first?.id,
+                       "選択が復元されていない")
+    }
+
+    /// 昇格したときの既定値。**自動再接続は既定 OFF**
+    /// （既存の利用者の挙動を黙って変えない）。
+    func testTheAutoReconnectDefaultForALegacyProfileIsOff() throws {
+        let set = try ProfileSet.decode(Data(Self.legacyPayload.utf8))
+        XCTAssertEqual(set.profiles.first?.autoReconnect, false,
+                       "旧形式から昇格したプロファイルが自動再接続 ON になっている")
+    }
+
+    /// 新形式で書いたものは値を保つ（既定で潰さない）。
+    func testAutoReconnectSurvivesARoundTrip() throws {
+        var set = ProfileSet()
+        var p = try ConnectionProfile.make(name: "A", host: "h.example", port: 443,
+                                           sni: "", username: "u", autoReconnect: true)
+        try set.upsert(p)
+        var restored = try ProfileSet.decode(try set.encoded())
+        XCTAssertEqual(restored.profiles.first?.autoReconnect, true,
+                       "round trip で自動再接続の設定が落ちた")
+
+        // 切り替えて往復（true→false も保つ）。
+        p.autoReconnect = false
+        try restored.upsert(p)
+        let again = try ProfileSet.decode(try restored.encoded())
+        XCTAssertEqual(again.profiles.first(where: { $0.id == p.id })?.autoReconnect, false)
+    }
+
+    /// 新しいフィールドが**保存形式に実際に現れる**こと。
+    /// 現れていなければ、次回の読み込みは毎回「既定 OFF」に戻る（設定が保存されない）。
+    func testTheEncodedFormActuallyCarriesTheAutoReconnectKey() throws {
+        var set = ProfileSet()
+        try set.upsert(try ConnectionProfile.make(name: "A", host: "h.example", port: 443,
+                                                  sni: "", username: "u",
+                                                  autoReconnect: true))
+        let json = String(decoding: try set.encoded(), as: UTF8.self)
+        XCTAssertTrue(json.contains("autoReconnect"),
+                      "保存形式に autoReconnect が無い（設定が永続化されない）: \(json)")
+    }
+}

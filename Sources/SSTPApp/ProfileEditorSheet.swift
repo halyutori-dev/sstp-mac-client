@@ -27,14 +27,17 @@ struct ProfileDraft: Identifiable {
     var port: String
     var sni: String
     var username: String
+    /// 切れたときに自動で張り直すか。**接続先ごと**の設定。
+    var autoReconnect: Bool
 
     static func new() -> ProfileDraft {
         ProfileDraft(id: UUID(), isNew: true, name: "", host: "",
-                     port: String(ConnectionProfile.defaultPort), sni: "", username: "")
+                     port: String(ConnectionProfile.defaultPort), sni: "", username: "",
+                     autoReconnect: false)
     }
 
     init(id: UUID, isNew: Bool, name: String, host: String,
-         port: String, sni: String, username: String) {
+         port: String, sni: String, username: String, autoReconnect: Bool) {
         self.id = id
         self.isNew = isNew
         self.name = name
@@ -42,11 +45,13 @@ struct ProfileDraft: Identifiable {
         self.port = port
         self.sni = sni
         self.username = username
+        self.autoReconnect = autoReconnect
     }
 
     init(editing profile: ConnectionProfile) {
         self.init(id: profile.id, isNew: false, name: profile.name, host: profile.host,
-                  port: String(profile.port), sni: profile.sni, username: profile.username)
+                  port: String(profile.port), sni: profile.sni, username: profile.username,
+                  autoReconnect: profile.autoReconnect)
     }
 
     /// 検査を通した値。**ここを通らない値は保存されない。**
@@ -56,7 +61,8 @@ struct ProfileDraft: Identifiable {
             throw ProfileError.portOutOfRange(-1)
         }
         return try ConnectionProfile.make(id: id, name: name, host: host,
-                                          port: number, sni: sni, username: username)
+                                          port: number, sni: sni, username: username,
+                                          autoReconnect: autoReconnect)
     }
 }
 
@@ -139,6 +145,10 @@ struct ProfileEditorSheet: View {
                     // 受理される値が 1 つしかないので選択肢にしない。
                     // 増えたら `RequestedAuthMethod.allCases` を並べる Picker にする。
                     Text(RequestedAuthMethod.msChapV2.displayName)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                labelled("自動再接続") {
+                    Toggle("切れたら自動で張り直す", isOn: binding.autoReconnect)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }

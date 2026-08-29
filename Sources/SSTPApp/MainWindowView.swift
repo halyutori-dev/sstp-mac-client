@@ -168,6 +168,15 @@ struct MainWindowView: View {
                 .accessibilityHidden(true)
             Text(profile.name)
                 .font(.body.weight(isSelected ? .semibold : .regular))
+            // ★ 自動再接続が入っている接続先は一覧で分かるようにする。
+            //   設定したのに見えないと、入っているかどうかを編集画面を開くまで
+            //   確認できない（「設定したつもり」を作らない）。
+            if profile.autoReconnect {
+                Image(systemName: "arrow.clockwise.circle.fill")
+                    .foregroundStyle(.secondary)
+                    .help("自動再接続: オン")
+                    .accessibilityLabel("自動再接続オン")
+            }
             Spacer(minLength: 12)
             Text(profile.destinationLabel)
                 .font(.system(.callout, design: .monospaced))
