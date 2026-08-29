@@ -220,3 +220,20 @@ sudo .build/release/sstpcred --remove  --user test
 
 `--install` は 4 バイト未満を**拒否する**（"-U" のような取り違えを黙って保存しないため）。
 保存後に読み戻して長さの一致まで確認する（「保存できた」と「読み戻せる」は別）。
+
+### ACL の罠（実測）
+
+`SecKeychainAddGenericPassword` が作る項目は **作成元アプリだけを信頼する ACL** を持つ。
+拡張は別バイナリなので読めず、キーチェーンは利用者に許可を求めようとするが拡張には
+UI が無いため `errSecInteractionNotAllowed (-25308)` になる。
+
+`security -A` はこれを「どのアプリでも可」に設定する。`sstpcred` は
+`SecAccessCreate` + `SecACLSetContents(acl, nil, …)` で同等の ACL を作り、
+**作成前に「アプリ制限なし」であることを構造的に確認**してから保存する
+（`aclIsUnrestricted`）。制限付きのままなら保存しない。
+
+既存項目の ACL が新しいバイナリを信頼していないと**削除もできない**。その場合は:
+
+```
+sudo security delete-generic-password -s com.ratrun.sstpclient.vpn /Library/Keychains/System.keychain
+```

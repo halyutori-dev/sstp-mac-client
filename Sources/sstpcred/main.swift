@@ -58,6 +58,89 @@ func readSecret(prompt: String) -> [UInt8] {
     return Array(line.utf8)
 }
 
+// FourCharCode の属性タグ。Swift の SecItemAttr 列挙は環境差があるので、
+// 文字から組み立てて意図が読める形にする。
+func fourCharCode(_ s: String) -> FourCharCode {
+    precondition(s.utf8.count == 4)
+    var v: FourCharCode = 0
+    for b in s.utf8 { v = (v << 8) | FourCharCode(b) }
+    return v
+}
+let serviceAttrTag = fourCharCode("svce")
+let accountAttrTag = fourCharCode("acct")
+
+/// 「どのアプリからでも読める」ACL を作る。`security -A` と同等。
+///
+/// ★ なぜ必要か（実測）: `SecKeychainAddGenericPassword` が作る項目は
+///   **作成元アプリだけを信頼する ACL** を持つ。拡張は別バイナリなので読めず、
+///   キーチェーンは利用者に許可を求めようとするが拡張には UI が無いため
+///   `errSecInteractionNotAllowed (-25308)` になる。
+///
+/// ★ トレードオフ: 本来は拡張の実行ファイルだけを信頼したい。しかし拡張の実体パスは
+///   `/Library/SystemExtensions/<UUID>/…` で**バージョン更新ごとに変わる**ので、
+///   特定パスを信頼する ACL は更新のたびに壊れる。項目は root 専用の System
+///   キーチェーンにあるので、実質的な露出は root に限られる。
+func makeAnyApplicationAccess(label: String) -> SecAccess? {
+    var access: SecAccess?
+    guard SecAccessCreate(label as CFString, nil, &access) == errSecSuccess,
+          let access else { return nil }
+    var aclList: CFArray?
+    guard SecAccessCopyACLList(access, &aclList) == errSecSuccess,
+          let acls = aclList as? [SecACL] else { return access }
+    for acl in acls {
+        var apps: CFArray?
+        var desc: CFString?
+        var prompt = SecKeychainPromptSelector()
+        guard SecACLCopyContents(acl, &apps, &desc, &prompt) == errSecSuccess else { continue }
+        // 信頼アプリを nil にすると「どのアプリでも可」になる。
+        // プロンプトも外す（拡張には UI が無く、出せないと -25308 になる）。
+        _ = SecACLSetContents(acl, nil, desc ?? (label as CFString), SecKeychainPromptSelector())
+    }
+    return access
+}
+
+/// ACL が実際に「アプリ制限なし」になっているかを構造的に確認する。
+/// 「作れた」を「読める」と読まないための検査。
+func aclIsUnrestricted(_ access: SecAccess) -> Bool {
+    var aclList: CFArray?
+    guard SecAccessCopyACLList(access, &aclList) == errSecSuccess,
+          let acls = aclList as? [SecACL], !acls.isEmpty else { return false }
+    for acl in acls {
+        var apps: CFArray?
+        var desc: CFString?
+        var prompt = SecKeychainPromptSelector()
+        guard SecACLCopyContents(acl, &apps, &desc, &prompt) == errSecSuccess else { return false }
+        if let apps, CFArrayGetCount(apps) > 0 { return false }
+    }
+    return true
+}
+
+/// 項目を作る。`SecKeychainAddGenericPassword` は SecAccess を受け取れないので
+/// `SecKeychainItemCreateFromContent` を使う。
+func addGenericPassword(keychain: SecKeychain, service: String, account: String,
+                        secret: [UInt8], access: SecAccess?) -> OSStatus {
+    guard let svcC = strdup(service), let acctC = strdup(account) else { return errSecAllocate }
+    defer { free(svcC); free(acctC) }
+    var attrs = [
+        SecKeychainAttribute(tag: serviceAttrTag, length: UInt32(strlen(svcC)),
+                             data: UnsafeMutableRawPointer(svcC)),
+        SecKeychainAttribute(tag: accountAttrTag, length: UInt32(strlen(acctC)),
+                             data: UnsafeMutableRawPointer(acctC)),
+    ]
+    return attrs.withUnsafeMutableBufferPointer { buf -> OSStatus in
+        var list = SecKeychainAttributeList(count: UInt32(buf.count), attr: buf.baseAddress)
+        var item: SecKeychainItem?
+        return secret.withUnsafeBufferPointer { sec -> OSStatus in
+            // Swift では SecItemClass の名前付きメンバが公開されていないので
+            // FourCharCode 'genp'（generic password）から作る。実測で確認済み。
+            SecKeychainItemCreateFromContent(
+                SecItemClass(rawValue: fourCharCode("genp"))!, &list,
+                UInt32(sec.count), sec.baseAddress,
+                keychain, access, &item)
+        }
+    }
+}
+
 let mode = CommandLine.arguments.dropFirst().first ?? ""
 
 switch mode {
@@ -86,17 +169,33 @@ case "--install":
         nil, nil, &existing)
     if found == errSecSuccess, let item = existing {
         let del = SecKeychainItemDelete(item)
-        say("既存項目を削除 status=\(del)")
+        if del == errSecSuccess {
+            say("既存項目を削除")
+        } else {
+            // ★ 既存項目の ACL がこのバイナリを信頼していないと削除できない
+            //   （-25308 = errSecInteractionNotAllowed）。黙って上書きせず、
+            //   手当ての手順を名指しで出す。
+            say("既存項目を削除できなかった (OSStatus \(del))")
+            die("""
+                先に既存項目を消してから再実行してください:
+                  sudo security delete-generic-password -s \(service) \(systemKeychainPath)
+                （古い項目の ACL がこのツールを信頼していないため削除できません）
+                """)
+        }
     }
 
-    let status = secret.withUnsafeBufferPointer { buf -> OSStatus in
-        SecKeychainAddGenericPassword(
-            kc,
-            UInt32(service.utf8.count), service,
-            UInt32(account.utf8.count), account,
-            UInt32(buf.count), buf.baseAddress!,
-            nil)
+    // ★ ACL を「どのアプリでも可」にする。既定の ACL は作成元だけを信頼するので、
+    //   別バイナリである拡張から読むと errSecInteractionNotAllowed (-25308) になる（実測）。
+    guard let access = makeAnyApplicationAccess(label: "SSTP Client") else {
+        die("ACL を作れなかった")
     }
+    guard aclIsUnrestricted(access) else {
+        die("ACL がアプリ制限付きのまま。拡張から読めないので保存しない。")
+    }
+    say("ACL: アプリ制限なし（拡張から読めるようにするため）")
+
+    let status = addGenericPassword(keychain: kc, service: service, account: account,
+                                    secret: secret, access: access)
     guard status == errSecSuccess else {
         die("保存に失敗 (OSStatus \(status))")
     }
@@ -178,12 +277,12 @@ case "--selftest":
     for length in [4, 5, 37, 128] {
         let secret = [UInt8](repeating: 0x41, count: length)
         // 追加
-        let add = secret.withUnsafeBufferPointer { buf in
-            SecKeychainAddGenericPassword(kc,
-                UInt32(service.utf8.count), service,
-                UInt32(acct.utf8.count), acct,
-                UInt32(buf.count), buf.baseAddress!, nil)
-        }
+        // 本番と同じ ACL 経路を通す（本番だけ別経路にすると検査が意味を失う）。
+        let access = makeAnyApplicationAccess(label: "selftest")
+        check(access != nil, "len=\(length) ACL 生成")
+        if let access { check(aclIsUnrestricted(access), "len=\(length) ACL がアプリ制限なし") }
+        let add = addGenericPassword(keychain: kc, service: service, account: acct,
+                                     secret: secret, access: access)
         check(add == errSecSuccess, "len=\(length) 追加 (OSStatus \(add))")
         // 読み戻し
         var outLen: UInt32 = 0
