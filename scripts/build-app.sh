@@ -142,6 +142,17 @@ case "$TUNNEL_ID" in
   *) die "tunnel '$TUNNEL_ID' が app '$APP_ID' の接頭辞関係を満たしていない" ;;
 esac
 
+# ★ `NSSystemExtensionUsageDescription` は **アプリと拡張の両方**に必要。
+#   実測で踏んだ: アプリ側だけに入れて有効化すると
+#   「extensions belonging to the com.apple.system_extension.network_extension
+#    category require the presence of the 'NSSystemExtensionUsageDescription'
+#    property.」で VALIDATION_FAILED になる。片方だけでは通らない。
+for P in "$APP_PLIST_SRC" "$TUNNEL_PLIST_SRC"; do
+  V=$(plutil -extract NSSystemExtensionUsageDescription raw -o - "$P" 2>/dev/null)
+  if [ -n "$V" ]; then ok "NSSystemExtensionUsageDescription あり: $(basename "$(dirname "$P")")"
+  else die "NSSystemExtensionUsageDescription が無い: $P（アプリと拡張の両方に必要）"; fi
+done
+
 TUN_PKG=$(plutil -extract CFBundlePackageType raw -o - "$TUNNEL_PLIST_SRC")
 [ "$TUN_PKG" = "SYSX" ] && ok "tunnel CFBundlePackageType = SYSX" \
                         || die "tunnel CFBundlePackageType が '$TUN_PKG'（期待 SYSX）"
@@ -150,6 +161,37 @@ NEMACH=$(plutil -extract NetworkExtension.NEMachServiceName raw -o - "$TUNNEL_PL
 [ "$NEMACH" = "$TEAM.$TUNNEL_ID" ] && ok "NEMachServiceName = $NEMACH" \
   || die "NEMachServiceName が '$NEMACH'（期待 $TEAM.$TUNNEL_ID）"
 NECLASS=$(plutil -extract NetworkExtension.NEProviderClasses.com\\.apple\\.networkextension\\.packet-tunnel raw -o - "$TUNNEL_PLIST_SRC" 2>/dev/null)
+# ★ OS が実際に課す関係を pin する（実測で踏んだ）:
+#   「NEMachServiceName キーは com.apple.security.application-groups エンタイトルメントに
+#     あるアプリグループの内の 1 つが行頭についていなければなりません」
+#     — NetworkExtensionErrorDomain Code=6
+#   チーム ID 接頭辞だけでは不十分。App Group の宣言と、その接頭辞関係が必要。
+#   plutil のキーパスはドットを escape しないと**空を返す**。空文字は case の
+#   パターンとして何にでもマッチするので、そのままでは「OK」が空振りになる（踏んだ）。
+APP_GROUPS_JSON=$(plutil -extract 'com\.apple\.security\.application-groups' json -o - "$TUNNEL_ENT" 2>/dev/null)
+if [ -z "$APP_GROUPS_JSON" ]; then
+  die "$TUNNEL_ENT に com.apple.security.application-groups が無い（NEMachServiceName の前提）"
+fi
+FIRST_GROUP=$(printf '%s' "$APP_GROUPS_JSON" \
+  | python3 -c 'import json,sys; v=json.load(sys.stdin); assert isinstance(v,list) and v and v[0], "empty"; print(v[0])' 2>/dev/null)
+if [ -z "$FIRST_GROUP" ]; then
+  die "app group の値が空。空文字は接頭辞判定を無条件に通してしまう"
+fi
+ok "app group: $FIRST_GROUP"
+case "$NEMACH" in
+  "$FIRST_GROUP"*) ok "NEMachServiceName は app group を接頭辞に持つ" ;;
+  *) die "NEMachServiceName '$NEMACH' が app group '$FIRST_GROUP' で始まっていない" ;;
+esac
+# macOS では app group 識別子はチーム ID で始まらなければならない。
+case "$FIRST_GROUP" in
+  "$TEAM".*) ok "app group はチーム ID で始まる" ;;
+  *) die "app group '$FIRST_GROUP' がチーム ID '$TEAM' で始まっていない" ;;
+esac
+# アプリ側にも同じ group が要る（XPC の相手側）。
+grep -qF "$FIRST_GROUP" "$APP_ENT"
+[ $? -eq 0 ] && ok "アプリ側の entitlements にも同じ app group がある" \
+             || die "アプリ側の entitlements に app group '$FIRST_GROUP' が無い"
+
 [ -n "$NECLASS" ] && ok "NEProviderClasses[packet-tunnel] = $NECLASS" \
                   || die "NEProviderClasses に packet-tunnel の写像が無い"
 
@@ -274,6 +316,20 @@ RC=${PIPESTATUS[0]}
 [ $RC -eq 0 ] || die "codesign --verify --deep --strict exited $RC"
 ok "codesign --verify --deep --strict exit 0"
 
+# ★ secure timestamp が実際に入ったか。`codesign --timestamp` は Apple の
+#   タイムスタンプ局への通信に失敗しても **exit 0 のまま警告だけ**出すことがある
+#   （"A timestamp was expected but was not found." を実際に見た）。
+#   notarize は secure timestamp を要求するので、ここで直接確認する。
+if [ "$MODE" = "devid" ]; then
+  for T in "$SYSEX" "$APP"; do
+    N=$(basename "$T")
+    TS=$(codesign -dvvv "$T" 2>&1 | grep -c "^Timestamp=")
+    [ "$TS" -ge 1 ] && ok "$N に secure timestamp あり" \
+                    || bad "$N に secure timestamp が無い（notarize が通らない）"
+  done
+  [ "$FAILED" -eq 0 ] || die "$FAILED timestamp assertion(s) failed"
+fi
+
 # ─────────────────────────────────────────────────────────────────────────
 # ★ ここが決定的な検証。`--entitlements` を渡したからといって付いたとは限らない。
 #   署名後のバイナリから読み出して、期待するキーが実際に在ることを確かめる。
@@ -304,16 +360,20 @@ verify_ent() {
 EXPECT_NE="packet-tunnel-provider"
 [ "$VARIANT" = "distribution" ] && EXPECT_NE="packet-tunnel-provider-systemextension"
 
-MIN_KEYS=5
+MIN_KEYS=6
 verify_ent "$APP" "app" \
   "com.apple.security.app-sandbox" \
+  "com.apple.security.application-groups" \
+  "$FIRST_GROUP" \
   "com.apple.developer.networking.networkextension" \
   "$EXPECT_NE" \
   "com.apple.developer.system-extension.install"
 
-MIN_KEYS=4
+MIN_KEYS=5
 verify_ent "$SYSEX" "sysex" \
   "com.apple.security.app-sandbox" \
+  "com.apple.security.application-groups" \
+  "$FIRST_GROUP" \
   "com.apple.developer.networking.networkextension" \
   "$EXPECT_NE"
 

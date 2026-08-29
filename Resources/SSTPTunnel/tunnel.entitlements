@@ -1,12 +1,30 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  tunnel.entitlements — システム拡張（com.ratrun.sstpclient.tunnel）用。Developer ID 配布向け。
+  tunnel.entitlements — システム拡張 (com.ratrun.sstpclient.tunnel) / Developer ID 配布向け
 
-  ★ `com.apple.developer.system-extension.install` は **入れない**。あれは
-    「拡張をインストールしてよいか」の権限で、インストールするのはコンテナアプリ側。
-    拡張はインストールされる側なので持つ意味がなく、profile も認可していない
-    （実測: tunnel の profile に当該キーは存在しない）。
+  規律 1: このファイルの <plist> より内側に XML コメントを置いてはならない。
+    AMFI の entitlements パーサ (AMFIUnserializeXML) がコメントを拒否し、
+    codesign が "Failed to parse entitlements: syntax error" で落ちる。
+    plutil -lint は通ってしまうので、lint を根拠にしてはいけない（実測で踏んだ）。
+
+  規律 2: com.apple.security.application-groups は必須。
+    OS が課す関係（NetworkExtensionErrorDomain Code=6 で実測）:
+      「NEMachServiceName キーは com.apple.security.application-groups
+        エンタイトルメントにあるアプリグループの内の 1 つが行頭についていなければ
+        なりません」
+    チーム ID を接頭辞にするだけでは不十分で、App Group の宣言が要る。
+    macOS では App Group 識別子はチーム ID で始まらなければならない。
+    拡張の Info.plist の NEMachServiceName は 2U5G544JTD.com.ratrun.sstpclient.tunnel で、
+    App Group 2U5G544JTD.com.ratrun.sstpclient を接頭辞に持つ。
+    この関係は scripts/build-app.sh が pin する。
+
+  規律 3: com.apple.developer.system-extension.install はコンテナアプリのみ。
+    拡張はインストールされる側なので持つ意味がなく、tunnel の profile も認可していない
+    （profile の実測で確認済み）。
+
+  規律 4: NE の値は Developer ID 配布では -systemextension サフィックス付き、
+    Apple Development 署名での開発ではサフィックス無し。だからファイルを分けている。
 -->
 <plist version="1.0">
 <dict>
@@ -16,6 +34,10 @@
 	<true/>
 	<key>com.apple.security.network.server</key>
 	<true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>2U5G544JTD.com.ratrun.sstpclient</string>
+	</array>
 	<key>com.apple.developer.networking.networkextension</key>
 	<array>
 		<string>packet-tunnel-provider-systemextension</string>

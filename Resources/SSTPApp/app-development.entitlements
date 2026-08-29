@@ -1,20 +1,30 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  app.entitlements — コンテナアプリ用。**Apple Development 署名での開発向け**（サフィックス無し）。
+  app-development.entitlements — コンテナアプリ / Apple Development 署名での開発向け
 
-  ★ 値は provisioning profile が認可するものと一致していなければならない。
-    profile は 8 種の NE provider すべてを認可しているが、ここでは**実際に使う 1 つだけ**を
-    名乗る（最小権限。profile が許すことと、こちらが要求することは別）。
+  規律 1: このファイルの <plist> より内側に XML コメントを置いてはならない。
+    AMFI の entitlements パーサ (AMFIUnserializeXML) がコメントを拒否し、
+    codesign が "Failed to parse entitlements: syntax error" で落ちる。
+    plutil -lint は通ってしまうので、lint を根拠にしてはいけない（実測で踏んだ）。
 
-  ★ `-systemextension` サフィックス付きは **Developer ID 配布用**。
-    Apple Development 署名で開発するときはサフィックス無し（`packet-tunnel-provider`）を
-    使う。この付け替え忘れが「Profile doesn't support Network Extensions」の正体なので、
-    ファイルを 2 本に分けている（もう 1 本は app-development.entitlements）。
+  規律 2: com.apple.security.application-groups は必須。
+    OS が課す関係（NetworkExtensionErrorDomain Code=6 で実測）:
+      「NEMachServiceName キーは com.apple.security.application-groups
+        エンタイトルメントにあるアプリグループの内の 1 つが行頭についていなければ
+        なりません」
+    チーム ID を接頭辞にするだけでは不十分で、App Group の宣言が要る。
+    macOS では App Group 識別子はチーム ID で始まらなければならない。
+    拡張の Info.plist の NEMachServiceName は 2U5G544JTD.com.ratrun.sstpclient.tunnel で、
+    App Group 2U5G544JTD.com.ratrun.sstpclient を接頭辞に持つ。
+    この関係は scripts/build-app.sh が pin する。
 
-  ★ App Sandbox はコンテナアプリと provider の両方で必須（一次資料）。
-    sandbox を入れると login Keychain の既存項目の読み出しに macOS の承認が要る場合がある。
-    その経路が塞がってもアプリが使えるよう、UI 側に SecureField 経路を残してある。
+  規律 3: com.apple.developer.system-extension.install はコンテナアプリのみ。
+    拡張はインストールされる側なので持つ意味がなく、tunnel の profile も認可していない
+    （profile の実測で確認済み）。
+
+  規律 4: NE の値は Developer ID 配布では -systemextension サフィックス付き、
+    Apple Development 署名での開発ではサフィックス無し。だからファイルを分けている。
 -->
 <plist version="1.0">
 <dict>
@@ -22,6 +32,12 @@
 	<true/>
 	<key>com.apple.security.network.client</key>
 	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>2U5G544JTD.com.ratrun.sstpclient</string>
+	</array>
 	<key>com.apple.developer.networking.networkextension</key>
 	<array>
 		<string>packet-tunnel-provider</string>

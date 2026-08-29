@@ -39,6 +39,8 @@
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>VPN 接続の経路を張るために、このネットワーク拡張が必要です。</string>
 	<key>NetworkExtension</key>
 	<dict>
 		<key>NEMachServiceName</key>
