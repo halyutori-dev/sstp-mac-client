@@ -13,16 +13,16 @@
 // `SSTPApp --verify-symbols` で GUI を起動せずに表を印字して終了する
 // （`main.swift` のゲート）。`scripts/build-app.sh` が **組み上がった .app の
 // バイナリに対して**これを実行し、exit 0 を要求する。
-// 「観測ゼロを緑にしない」ため、まず件数が 12 であることを確認してから表を回す。
+// 「観測ゼロを緑にしない」ため、まず件数が 13 であることを確認してから表を回す。
 
 import AppKit
 import SSTPUI
 
 enum SymbolCatalogCheck {
 
-    /// 12 = `TunnelUIState` の 11 ケース + `.sessionEstablished` の routed 両値。
+    /// 13 = `TunnelUIState` の 11 ケース + `.sessionEstablished` の経路 3 範囲。
     /// `routed` はタイトルもアイコンも変えるので、両方を別の表示として数える。
-    static let expectedCount = 12
+    static let expectedCount = 13
 
     /// 検査対象。ラベルは失敗時に人が読む用。
     static let cases: [(label: String, state: TunnelUIState)] = [
@@ -32,14 +32,18 @@ enum SymbolCatalogCheck {
         ("off",                            .off),
         ("armed",                          .armed),
         ("connecting",                     .connecting(stage: .auth)),
-        ("sessionEstablished routed=true", .sessionEstablished(address: "10.0.0.1",
-                                                              dns: ["10.0.0.2"],
-                                                              liveness: .alive,
-                                                              routed: true)),
-        ("sessionEstablished routed=false", .sessionEstablished(address: "10.0.0.1",
+        ("sessionEstablished scope=all", .sessionEstablished(address: "10.0.0.1",
+                                                            dns: ["10.0.0.2"],
+                                                            liveness: .alive,
+                                                            scope: .all)),
+        ("sessionEstablished scope=subnet", .sessionEstablished(address: "10.0.0.1",
                                                                dns: ["10.0.0.2"],
                                                                liveness: .alive,
-                                                               routed: false)),
+                                                               scope: .subnet(cidr: "10.0.0.0/16"))),
+        ("sessionEstablished scope=none", .sessionEstablished(address: "10.0.0.1",
+                                                             dns: ["10.0.0.2"],
+                                                             liveness: .alive,
+                                                             scope: .noRoutes)),
         ("reconnecting",                   .reconnecting(attempt: 1, of: 2)),
         ("disconnecting",                  .disconnecting),
         ("autoConnectDisabledByLoopGuard", .autoConnectDisabledByLoopGuard),

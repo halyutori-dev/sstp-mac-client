@@ -43,11 +43,14 @@ enum UIFixtures {
     static let address = "10.255.0.16"
     static let dns = ["10.255.0.1", "8.8.8.8"]
 
-    static func established(routed: Bool,
+    /// 代表の VPN 内部レンジ。実測値（払い出し 10.255.0.16）から導かれる /16。
+    static let subnetScope = RouteScope.subnet(cidr: "10.255.0.0/16")
+
+    static func established(scope: RouteScope,
                             liveness: LivenessBadge = .alive,
                             address: String = UIFixtures.address,
                             dns: [String] = UIFixtures.dns) -> TunnelUIState {
-        .sessionEstablished(address: address, dns: dns, liveness: liveness, routed: routed)
+        .sessionEstablished(address: address, dns: dns, liveness: liveness, scope: scope)
     }
 
     struct StateFixture {
@@ -58,8 +61,8 @@ enum UIFixtures {
         let state: TunnelUIState
     }
 
-    /// **12 個**: 11 case の代表値 + `sessionEstablished` の routed 両方。
-    /// routed を片方しか並べないと「両方を同じアイコンで描く」嘘を検出できない。
+    /// **13 個**: 11 case の代表値 + `sessionEstablished` の経路 3 範囲。
+    /// 範囲を 1 つしか並べないと「すべて同じアイコン・同じ警告で描く」嘘を検出できない。
     static let all: [StateFixture] = [
         .init(caseName: "loading", label: "loading", state: .loading),
         .init(caseName: "notConfigured", label: "notConfigured", state: .notConfigured),
@@ -69,10 +72,12 @@ enum UIFixtures {
         .init(caseName: "armed", label: "armed", state: .armed),
         .init(caseName: "connecting", label: "connecting",
               state: .connecting(stage: .ipcp)),
-        .init(caseName: "sessionEstablished", label: "sessionEstablished(routed:true)",
-              state: established(routed: true)),
-        .init(caseName: "sessionEstablished", label: "sessionEstablished(routed:false)",
-              state: established(routed: false)),
+        .init(caseName: "sessionEstablished", label: "sessionEstablished(scope:all)",
+              state: established(scope: .all)),
+        .init(caseName: "sessionEstablished", label: "sessionEstablished(scope:subnet)",
+              state: established(scope: subnetScope)),
+        .init(caseName: "sessionEstablished", label: "sessionEstablished(scope:none)",
+              state: established(scope: .noRoutes)),
         .init(caseName: "reconnecting", label: "reconnecting",
               state: .reconnecting(attempt: 2, of: 3)),
         .init(caseName: "disconnecting", label: "disconnecting", state: .disconnecting),
@@ -82,6 +87,17 @@ enum UIFixtures {
         .init(caseName: "failed", label: "failed",
               state: .failed(.credentialsRejected)),
     ]
+
+    /// **case ごとに 1 つだけ**の代表（宣言順、最初に現れたもの）。
+    ///
+    /// なぜ要るか: アイコンの単射性は「**状態 case** を見分けられること」の話で、
+    /// 同じ case の付随値どうしを見分ける話ではない。`sessionEstablished` の
+    /// `all` と `subnet` は**どちらも正常**なので、別のアイコンを与えたら
+    /// 「健全さに差がある」という嘘になる（利用者が報告した欠陥はまさにそれ）。
+    static var oneRepresentativePerCase: [StateFixture] {
+        var seen = Set<String>()
+        return all.filter { seen.insert($0.caseName).inserted }
+    }
 
     struct ErrorFixture {
         let caseName: String

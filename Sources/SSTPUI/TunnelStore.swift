@@ -67,17 +67,17 @@ public final class TunnelStore: ObservableObject {
         apply(s)
     }
 
-    /// セッション確立。**`routed` に既定値を置かない** — 呼び出し側に毎回宣言させる。
-    /// 既定 false を置くと「渡し忘れ」が型で落ちず、経路の有無という最も重要な事実が
-    /// 黙って決まってしまう（NE が入った日に真を渡すのは呼び出し側の責任）。
-    public func established(address: String, dns: [String], routed: Bool) {
+    /// セッション確立。**`scope` に既定値を置かない** — 呼び出し側に毎回宣言させる。
+    /// 既定を置くと「渡し忘れ」が型で落ちず、どこまでがトンネルを通るのかという
+    /// 最も重要な事実が黙って決まってしまう。
+    public func established(address: String, dns: [String], scope: RouteScope) {
         apply(TunnelSnapshot(phase: .established,
                              address: address,
                              dns: dns,
                              establishedAtWall: Date(),
                              liveness: LivenessSample(establishedAt: clock()),
                              lastError: nil,
-                             routed: routed))
+                             scope: scope))
     }
 
     /// 死活サンプルの差し替え。判定はしない（判定は reducer が now と一緒に行う）。
@@ -99,13 +99,20 @@ public final class TunnelStore: ObservableObject {
         apply(TunnelSnapshot(phase: .idle))
     }
 
+    /// 接続先が 1 件も無い。**`finished()`（未接続）と混同してはならない**:
+    /// 未接続として描くと「接続」ボタンが出て、押すと宛先の無い接続を試し、
+    /// 画面は理由も出さずに戻る（黙った失敗）。ここは「未設定」を出す入口。
+    public func noProfiles() {
+        apply(TunnelSnapshot(phase: .notConfigured))
+    }
+
     /// 失敗。理由を必ず載せる（載せないと reducer が `.unexpected` に落ちる）。
-    /// `routed` は偽に戻す — 失敗したのに真が残ると「経路がある」という嘘が残る。
+    /// 経路の範囲は `none` に戻す — 失敗したのに範囲が残ると「経路がある」嘘が残る。
     public func failed(_ error: TunnelUIError) {
         var s = snapshot
         s.phase = .failed
         s.lastError = error
-        s.routed = false
+        s.scope = .noRoutes
         apply(s)
     }
 }

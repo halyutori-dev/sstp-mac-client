@@ -21,7 +21,13 @@ enum UIWalkProbe {
         setvbuf(stdout, nil, _IONBF, 0)
         Task { @MainActor in
             let store = TunnelStore()
-            let coordinator = SessionCoordinator(store: store)
+            // ★ プローブは**利用者の実データに触らない**。既定の
+            //   `UserDefaultsProfileStorage` を使うと、検証のたびに保存された接続先を
+            //   読み書きしてしまう（本番状態を汚す検証は検証ではない）。
+            //   在庫 1 件（実測済みの endpoint）を持つメモリ上の保存を注入する。
+            let profiles = ProfileStoreObject(storage: InMemoryProfileStorage())
+            let coordinator = SessionCoordinator(store: store, profiles: profiles)
+            say("接続先: \(profiles.selected?.destinationLabel ?? "（無し）")")
 
             say("初期状態: \(store.presentation.title)")
 
@@ -50,6 +56,19 @@ enum UIWalkProbe {
                     exit(0)
                 }
                 if case .sessionEstablished = store.state {
+                    // ★ ここで即 exit していたせいで、**製品ではなくハーネスが**
+                    //   「範囲不明」を報告していた。アドレスの観測は別の 1 秒周期の
+                    //   ループなので、確立を見た直後にはまだ入っていないことがある。
+                    //   数周期待って、**最終的な表示**を出す。
+                    for _ in 0 ..< 8 {
+                        try? await Task.sleep(for: .milliseconds(500))
+                        if case .sessionEstablished(_, _, _, let scope) = store.state,
+                           scope != .subnet(cidr: RouteScope.unknownRange) { break }
+                    }
+                    let final = store.presentation
+                    say("最終表示: \(final.title)")
+                    say("  詳細: \(final.detail.replacingOccurrences(of: "\n", with: " / "))")
+                    say("  警告色: \(final.warns)  アイコン: \(final.symbol)")
                     say("DONE 接続できた seen=\(seen.joined(separator: " -> "))")
                     exit(0)
                 }

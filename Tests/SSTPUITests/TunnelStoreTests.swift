@@ -37,13 +37,13 @@ final class TunnelStoreTests: XCTestCase {
 
     let t0 = ContinuousClock.now
 
-    private func establishedSnapshot(routed: Bool = false) -> TunnelSnapshot {
+    private func establishedSnapshot(scope: RouteScope = .noRoutes) -> TunnelSnapshot {
         TunnelSnapshot(phase: .established,
                        address: UIFixtures.address,
                        dns: UIFixtures.dns,
                        establishedAtWall: UIFixtures.establishedAtWall,
                        liveness: LivenessSample(lastRecvAt: t0, establishedAt: t0),
-                       routed: routed)
+                       scope: scope)
     }
 
     /// 時計を進めながら状態を読み、各段の判定を並べて返す。
@@ -150,7 +150,7 @@ final class TunnelStoreTests: XCTestCase {
         XCTAssertNil(store.snapshot.address)
         XCTAssertEqual(store.snapshot.dns, [])
         XCTAssertNil(store.snapshot.lastError)
-        XCTAssertFalse(store.snapshot.routed)
+        XCTAssertEqual(store.snapshot.scope, RouteScope.noRoutes)
     }
 
     func testAdvanceMovesTheStageWithoutLosingWhatWasAlreadyLearned() {
@@ -184,38 +184,40 @@ final class TunnelStoreTests: XCTestCase {
         XCTAssertEqual(duplicatedValues(details), [], "段が変わっても detail が同じ: \(details)")
     }
 
-    /// `established` は `routed` に既定値を持たない（呼び出し側に毎回宣言させる）。
+    /// `established` は `scope` に既定値を持たない（呼び出し側に毎回宣言させる）。
     /// 経路の有無という最も重要な事実が「渡し忘れ」で黙って決まるのを防ぐ。
     func testEstablishedRequiresTheCallerToDeclareWhetherTrafficIsRouted() throws {
         let clock = MutableClock(t0)
         let store = TunnelStore(clock: { clock.instant })
 
-        store.established(address: UIFixtures.address, dns: UIFixtures.dns, routed: false)
+        store.established(address: UIFixtures.address, dns: UIFixtures.dns,
+                          scope: UIFixtures.subnetScope)
 
-        guard case .sessionEstablished(let address, let dns, let badge, let routed) = store.state
+        guard case .sessionEstablished(let address, let dns, let badge, let scope) = store.state
         else { return XCTFail("established が確立状態に着地しなかった: \(store.state)") }
         XCTAssertEqual(address, UIFixtures.address)
         XCTAssertEqual(dns, UIFixtures.dns)
-        XCTAssertFalse(routed)
+        XCTAssertEqual(scope, UIFixtures.subnetScope)
         // 確立直後はサンプルが無いので unknown。ここが alive だと、まだ 1 往復も
         // していないセッションを「応答あり」と主張することになる。
         XCTAssertEqual(badge, .unknown)
         XCTAssertEqual(store.snapshot.liveness.establishedAt, t0,
                        "確立時刻に注入した時計が使われていない")
 
-        // `routed:` を省略できない = 呼び出し側が必ず宣言する。
+        // `scope:` を省略できない = 呼び出し側が必ず宣言する。
         // これはソースで pin する（既定引数が後から付くと型では落ちない）。
         let source = try ContractSource.text(of: "Sources/SSTPUI/TunnelStore.swift")
-        XCTAssertTrue(source.contains("routed: Bool)"),
-                      "established の routed に既定値が付いた（渡し忘れが検出できなくなる）")
-        XCTAssertFalse(source.contains("routed: Bool = "),
-                       "established の routed に既定値が付いた")
+        XCTAssertTrue(source.contains("scope: RouteScope)"),
+                      "established の scope に既定値が付いた（渡し忘れが検出できなくなる）")
+        XCTAssertFalse(source.contains("scope: RouteScope = "),
+                       "established の scope に既定値が付いた")
     }
 
     func testUpdateLivenessOnlyReplacesTheSampleAndLeavesTheJudgementToTheReducer() {
         let clock = MutableClock(t0)
         let store = TunnelStore(clock: { clock.instant })
-        store.established(address: UIFixtures.address, dns: [], routed: false)
+        store.established(address: UIFixtures.address, dns: [],
+                          scope: UIFixtures.subnetScope)
         XCTAssertEqual(UIFixtures.badge(of: store.state), .unknown)
 
         store.updateLiveness(LivenessSample(lastRecvAt: t0, establishedAt: t0))
@@ -233,7 +235,8 @@ final class TunnelStoreTests: XCTestCase {
     func testBeginDisconnectingLandsInDisconnectingAndKeepsTheAddressOnScreen() {
         let clock = MutableClock(t0)
         let store = TunnelStore(clock: { clock.instant })
-        store.established(address: UIFixtures.address, dns: UIFixtures.dns, routed: false)
+        store.established(address: UIFixtures.address, dns: UIFixtures.dns,
+                          scope: UIFixtures.subnetScope)
 
         store.beginDisconnecting()
 
@@ -245,7 +248,8 @@ final class TunnelStoreTests: XCTestCase {
     func testFinishedLandsInIdleAndLeavesNoTraceOfTheSession() {
         let clock = MutableClock(t0)
         let store = TunnelStore(clock: { clock.instant })
-        store.established(address: UIFixtures.address, dns: UIFixtures.dns, routed: false)
+        store.established(address: UIFixtures.address, dns: UIFixtures.dns,
+                          scope: UIFixtures.subnetScope)
         store.beginDisconnecting()
 
         store.finished()
@@ -279,17 +283,17 @@ final class TunnelStoreTests: XCTestCase {
         }
     }
 
-    /// 失敗したら `routed` は偽に戻る。真が残ると「経路がある」という嘘が残る。
-    func testFailingClearsTheRoutedClaim() {
+    /// 失敗したら経路の範囲は `none` に戻る。範囲が残ると「経路がある」嘘が残る。
+    func testFailingClearsTheRouteScopeClaim() {
         let clock = MutableClock(t0)
-        let store = TunnelStore(snapshot: establishedSnapshot(routed: true),
+        let store = TunnelStore(snapshot: establishedSnapshot(scope: .all),
                                 clock: { clock.instant })
-        XCTAssertTrue(store.snapshot.routed)
+        XCTAssertEqual(store.snapshot.scope, RouteScope.all)
 
         store.failed(.reconnectGaveUp)
 
-        XCTAssertFalse(store.snapshot.routed,
-                       "失敗後も routed: true が残っている（経路があると主張し続ける）")
+        XCTAssertEqual(store.snapshot.scope, RouteScope.noRoutes,
+                       "失敗後も経路の範囲が残っている（経路があると主張し続ける）")
     }
 
     // MARK: - 3. 変更通知
@@ -313,9 +317,10 @@ final class TunnelStoreTests: XCTestCase {
         store.finished()
         store.beginConnecting()
         store.advance(to: .auth)
-        store.established(address: "10.0.0.2", dns: [], routed: false)
+        store.established(address: "10.0.0.2", dns: [], scope: UIFixtures.subnetScope)
         store.failed(.offline)
-        XCTAssertEqual(notifications, 8, "通知を出していない mutator がある")
+        store.noProfiles()
+        XCTAssertEqual(notifications, 9, "通知を出していない mutator がある")
     }
 
     /// 初期化では通知を出さない（購読者がまだ居ない時点の通知は無意味だが、

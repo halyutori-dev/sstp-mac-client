@@ -16,22 +16,58 @@ final class PresentationContractTests: XCTestCase {
 
     // MARK: - 1. アイコンの単射性
 
-    /// 12 表示（11 case + routed 両方）のアイコンが互いに異なること。
-    /// 防ぐ失敗: 「未接続」と「接続済み（未ルーティング）」が同じ絵になり、
+    /// **11 の状態 case** のアイコンが互いに異なること。
+    /// 防ぐ失敗: 「未接続」と「セッション確立」が同じ絵になり、
     /// メニューバーだけを見ているユーザーが状態を区別できなくなる。
-    func testEveryPresentableStateHasADistinctSymbol() {
+    ///
+    /// ★ 2026-08-29 に主張の単位を **fixture ごと → case ごと** に直した。
+    ///   旧版は 12 fixture すべてに異なるアイコンを要求していた。当時の 12 個目は
+    ///   「同じ状態の routed 反転」だったので妥当だったが、経路が 3 範囲になった今は
+    ///   `sessionEstablished` の `all` と `subnet` が**どちらも正常**で、
+    ///   別のアイコンを与えると「健全さに差がある」という嘘になる
+    ///   （利用者が報告した欠陥がまさにそれ）。
+    ///   同じ case 内で守るべき区別は次のテストが別に固定する。
+    func testEveryPresentableStateCaseHasADistinctSymbol() {
+        let representatives = UIFixtures.oneRepresentativePerCase
         // 観測の床を先に。列挙が縮んでいたら以降の「重複なし」は無意味。
-        XCTAssertEqual(UIFixtures.all.count, 12,
-                       "代表値が 12 個ない — 列挙が縮むと単射性の主張が空疎になる")
+        XCTAssertEqual(representatives.count, 11,
+                       "case ごとの代表が 11 個ない — 列挙が縮むと単射性の主張が空疎になる")
+        XCTAssertEqual(Set(representatives.map(\.caseName)).count, 11,
+                       "case 名が重複している（射影が壊れている）")
 
-        let symbols = UIFixtures.all.map { TunnelCopy.present($0.state).symbol }
-        XCTAssertEqual(symbols.count, 12)
+        let symbols = representatives.map { TunnelCopy.present($0.state).symbol }
         XCTAssertEqual(duplicatedValues(symbols), [],
                        "同じアイコンで複数の状態を描いている: "
-                       + "\(zip(UIFixtures.all.map(\.label), symbols).map { "\($0)=\($1)" })")
+                       + "\(zip(representatives.map(\.label), symbols).map { "\($0)=\($1)" })")
         XCTAssertTrue(symbols.allSatisfy { !$0.isEmpty }, "空のアイコン名がある")
         // SF Symbols 名に空白は入らない。入っていたら描画が黙って失敗する。
         XCTAssertTrue(symbols.allSatisfy { !$0.contains(" ") }, "\(symbols)")
+    }
+
+    /// 同じ `sessionEstablished` の中で守るべき区別:
+    /// **通信が通る範囲と、何も通らない範囲は同じアイコンで描かない。**
+    /// 経路が広いか狭いかは健全さの差ではないが、「1 バイトも通らない」は差である。
+    func testWithinAnEstablishedSessionOnlyTheNoRouteScopeGetsADifferentIcon() {
+        let all = TunnelCopy.present(UIFixtures.established(scope: .all)).symbol
+        let subnet = TunnelCopy.present(UIFixtures.established(scope: UIFixtures.subnetScope))
+            .symbol
+        let noRoutes = TunnelCopy.present(UIFixtures.established(scope: .noRoutes)).symbol
+        XCTAssertEqual(all, subnet,
+                       "どちらも正常なのに別のアイコンで描いている（健全さの差を捏造している）")
+        XCTAssertNotEqual(all, noRoutes,
+                          "何も通らない構成が、通る構成と同じアイコンで描かれている")
+        for s in [all, subnet, noRoutes] { XCTAssertFalse(s.isEmpty) }
+    }
+
+    /// 13 の代表表示すべてでアイコン名が実在しうる形（空でない・空白なし）であること。
+    /// 上の 2 つが case / 範囲の**関係**を見るのに対し、こちらは全 fixture の**形**を見る。
+    func testEveryFixtureYieldsAWellFormedSymbolName() {
+        XCTAssertEqual(UIFixtures.all.count, 13, "代表値が 13 個ない")
+        for f in UIFixtures.all {
+            let symbol = TunnelCopy.present(f.state).symbol
+            XCTAssertFalse(symbol.isEmpty, f.label)
+            XCTAssertFalse(symbol.contains(" "), "\(f.label): \(symbol)")
+        }
     }
 
     /// 重複検出器そのものの decoy。`duplicatedValues` が定数 `[]` を返す実装なら
@@ -46,7 +82,7 @@ final class PresentationContractTests: XCTestCase {
     /// ウインドウ側の表示では区別がつかない）。
     func testEveryPresentableStateHasADistinctTitle() {
         let titles = UIFixtures.all.map { TunnelCopy.present($0.state).title }
-        XCTAssertEqual(titles.count, 12)
+        XCTAssertEqual(titles.count, 13)
         XCTAssertEqual(duplicatedValues(titles), [], "同じタイトルの状態がある: \(titles)")
         XCTAssertTrue(titles.allSatisfy { !$0.isEmpty }, "空のタイトルがある")
         // タイトルは 1 行に描かれる。改行が入ると menu bar のレイアウトが壊れる。
@@ -139,9 +175,11 @@ final class PresentationContractTests: XCTestCase {
     /// 現在のビルドで到達する `sessionEstablished` は routed == false の方だけ。
     /// この事実（＝まだ誰も routed: true を作れない）を明示的に残す。
     func testInThisBuildTheOnlyEstablishedStateAnyoneCanHonestlyProduceIsUnrouted() {
-        // NE が無いので `TunnelSnapshot.routed` の既定は false でなければならない。
-        XCTAssertFalse(TunnelSnapshot().routed,
-                       "snapshot の既定が routed: true — NE が無いのに経路があると主張している")
+        // `TunnelSnapshot.scope` の既定は **`.none`**（= 何も通らない）でなければならない。
+        // fail-closed。既定が `.all` だと、範囲を渡し忘れた経路が「全通信が守られている」
+        // と主張してしまう。
+        XCTAssertEqual(TunnelSnapshot().scope, RouteScope.noRoutes,
+                       "snapshot の既定の経路範囲が none でない — 渡し忘れが過大主張になる")
     }
 
     // MARK: - 4. ConnectingStage の全射性・網羅性

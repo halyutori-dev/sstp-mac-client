@@ -175,9 +175,69 @@ appex（App Store 経路）なら拡張は利用者として動くのでこち�
 
 ### 潰れた経路 2: `sendProviderMessage` でアプリから渡す
 
-拡張が起動したあとアプリが XPC で渡す形。**`connecting` の段では通らない**（実測:
-500ms 間隔で 20 回試行、すべて nil 応答、拡張には未達）。資格情報が無いと `connected`
-に到達できないので鶏と卵になる。接続後の更新には使えるが、初回の受け渡しには使えない。
+拡張が起動したあとアプリが XPC で渡す形。**このシステム拡張には届かない。**
+
+* `connecting` の段（実測: 500ms 間隔で 20 回試行、すべて nil 応答、拡張には未達）
+* `connected` の段（実測 2026-08-29: 接続 90 秒後に問い合わせても completion は nil、
+  拡張側の `handleAppMessage` のログ行は**一度も出ない**）
+
+> ★ 訂正: ここには以前「接続後の更新には使えるが、初回の受け渡しには使えない」と
+> 書いていた。**後半だけが実測で、前半は測っていない推測だった。** 実測したら
+> 接続後も届かなかった。測っていない部分を断定形で書いたのが誤り。
+
+### 潰れた経路 3: 共有 App Group の `UserDefaults`
+
+拡張が書き、アプリが読む形。**動かない。** 拡張は root で動くので、`UserDefaults`
+の実体が `/var/root/Library/Group Containers/<group>/…` になる。アプリは利用者として
+動くので、そこは読めない。
+
+実測（2026-08-29、接続成功直後）:
+
+```
+$ ls /var/root/Library/Group Containers/2U5G544JTD.com.ratrun.sstpclient/…
+ls: Permission denied            # root 側には存在する
+$ ls ~/Library/Group Containers/2U5G544JTD.com.ratrun.sstpclient/Library/Preferences/
+（空）                            # 利用者側には何も無い
+```
+
+両端のコードは正しいのに中継が存在しない、という形の失敗。
+
+### 潰れた経路 4: root が利用者の group container へファイルを書く
+
+アプリがパスを渡し（`providerConfiguration["statusPath"]`）、root がそこへ atomic に
+書く形。**EPERM で落ちる。** root でも「拡張自身の sandbox」が自分のコンテナ外への
+書き込みを止める。
+
+実測（2026-08-29）:
+
+```
+状態の書き出しに失敗: Error Domain=NSCocoaErrorDomain Code=513
+"フォルダ…にファイル….tmp を保存するためのアクセス権がありません。"
+NSUnderlyingError=… NSPOSIXErrorDomain Code=1 "Operation not permitted"
+```
+
+`EACCES` ではなく `EPERM`。ディレクトリの所有者は利用者で、root は POSIX 上は書ける
+はずなので、止めているのは sandbox。
+
+### 結論: 拡張 → アプリの報告経路は**存在しない**
+
+4 通り試して全滅した。だから設計を変えた: **報告を待たず、アプリがシステムに直接聞く。**
+
+払い出されたアドレスは utun に**実際に載っている**。アプリは
+`getifaddrs` でそれを読む（`TunnelInterfaceWitness`）。自己申告より強い証拠でもある
+— 「インターフェースに載っている」ことまで確かめているので。
+
+どの utun が自分のものかは**推測しない**。`startVPNTunnel()` の直前に一覧を取り、
+接続後に差分を取る。増えた候補が 1 つならそれ。複数なら自分が設定した MTU (1400) で
+絞り、それでも 1 つに決まらなければ**「範囲不明」と言う**（他の VPN のアドレスを
+自分のものとして画面に出さない）。
+
+**失敗理由については経路が無いままである。** 画面は理由を捏造せず、拡張のログを読む
+コマンドを出す:
+
+```
+log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' --style compact
+```
 
 ### 採用: System キーチェーン
 

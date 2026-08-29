@@ -29,6 +29,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let heartbeatQueue = DispatchQueue(label: "com.ratrun.sstpclient.tunnel.heartbeat")
     private var startedAt: ContinuousClock.Instant?
     private var routesMode: String?
+    /// ★ **実際に utun へ適用した**アドレスとモード。`setTunnelNetworkSettings` が
+    ///   成功した後にだけ入れる（要求しただけを事実として持たない）。
+    ///   アプリはこれを `sendProviderMessage` で問い合わせる。
+    private var appliedAddress: String?
+    private var appliedMode: String?
     private var readLoopStarted = false
     private var readBatches = 0
 
@@ -68,6 +73,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         //   PAP へ落ちる経路は存在しない（型から消してある）。
         let auth: RequestedAuthMethod = .msChapV2
         routesMode = (conf["routes"] as? String) ?? "vpn-subnet"
+
 
         Self.log.notice("""
             config host=\(host, privacy: .public) port=\(port, privacy: .public) \
@@ -243,7 +249,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // ★ アプリに理由を渡す。これが無いと画面は「未接続」に戻るだけで、
             //   利用者から見ると「押したけど何も起きなかった」になる。
             //   秘密は載せない（text は sanitize 済みの診断文字列）。
-            ProviderStatusChannel.recordFailure(text, at: Date())
+            // ★ アプリへ理由を渡す経路は**接続済みの間しか無い**（`handleAppMessage`）。
+            //   ここは接続に失敗した文脈なので、渡す先が無い。
+            //   共有 App Group の UserDefaults を試したが、拡張は root で動くため
+            //   書き込み先が /var/root 配下になり、アプリからは読めなかった（実測）。
+            //   ⇒ 理由は unified log にだけ残し、アプリは読み方を画面に出す。
+            Self.log.error("失敗理由: \(text, privacy: .public)")
             settle(completionHandler, ProviderStartError.session(text))
             cancelTunnelWithError(error)
         }
@@ -270,18 +281,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         //   /16 を採るのは、SoftEther の SecureNAT が払い出すアドレス
         //   （例 10.255.0.16）と内部 DNS（例 10.255.170.254）が同じ /16 に載るため。
         //   /24 だと DNS に届かず「データプレーンが動かない」と誤診する。
-        let mode = (routesMode ?? "vpn-subnet")
+        //
+        // ★ 範囲の導出は `RoutePlan`（SSTPCore）に 1 つだけ置く。ここに手書きで
+        //   書き戻すと、**画面に出る範囲と実際に入る経路が食い違う**（利用者はその差を
+        //   確かめられない）。ソース走査の pin がこの委譲を固定している。
+        let mode = RoutePlan.Mode.resolve(routesMode)
         switch mode {
-        case "none":
+        case .none:
             ipv4.includedRoutes = []
-        case "all":
+        case .all:
             ipv4.includedRoutes = [NEIPv4Route.default()]
-        default:
-            let octets = address.split(separator: ".")
-            if octets.count == 4 {
-                let prefix = "\(octets[0]).\(octets[1]).0.0"
-                ipv4.includedRoutes = [NEIPv4Route(destinationAddress: prefix,
-                                                   subnetMask: "255.255.0.0")]
+        case .vpnSubnet:
+            if let subnet = RoutePlan.subnet(forAssignedAddress: address) {
+                ipv4.includedRoutes = [NEIPv4Route(destinationAddress: subnet.network,
+                                                   subnetMask: subnet.mask)]
             } else {
                 ipv4.includedRoutes = []
             }
@@ -304,7 +317,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         //     * routes=all        … トンネルの DNS を**使う**（matchDomains=[""] で全ドメイン）
         //     * routes=vpn-subnet … 設定しない（LAN のリゾルバは生きているので奪わない）
         //     * routes=none       … 設定しない
-        if mode == "all", !dns.isEmpty {
+        if mode == .all, !dns.isEmpty {
             let resolver = NEDNSSettings(servers: dns)
             resolver.matchDomains = [""]   // 空文字 = 全ドメインに一致
             settings.dnsSettings = resolver
@@ -320,10 +333,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let routeText = ipv4.includedRoutes?.map {
                 "\($0.destinationAddress)/\($0.destinationSubnetMask)"
             }.joined(separator: ",") ?? "none"
+            // ★ **経路が実際に入ってから**事実を持つ。要求した時点で持つと
+            //   「画面には範囲が出ているが実際には入っていない」状態を作る。
+            //   アプリはこれを `handleAppMessage` 経由で問い合わせ、
+            //   「セッション確立（10.255.0.0/16 のみ）」を組む。
+            self.appliedAddress = address
+            self.appliedMode = mode.rawValue
             Self.log.notice("""
                 utun settings applied addr=\(address, privacy: .public) \
                 offered_dns=\(dns.joined(separator: ","), privacy: .public) \
-                routes=\(routeText, privacy: .public) mode=\(self.routesMode ?? "?", privacy: .public) \
+                routes=\(routeText, privacy: .public) mode=\(mode.rawValue, privacy: .public) \
                 dns=\(settings.dnsSettings == nil ? "not-applied" : "applied-all-domains", privacy: .public)
                 """)
             // ★ 経路が入ってから読み取りを始める。先に始めても届く先が無い。
@@ -406,7 +425,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         if let error {
             Self.log.error("startTunnel 失敗: \(String(describing: error), privacy: .public)")
-            ProviderStatusChannel.recordFailure(String(describing: error), at: Date())
+            let reason = String(describing: error)
+            Self.log.error("失敗理由: \(reason, privacy: .public)")
         } else {
             Self.log.notice("startTunnel completed")
         }

@@ -4,9 +4,18 @@
 //   ボタン文言・警告色を**ここで導出しない**。導出をここに書いた瞬間に
 //   メニューバー側と食い違うので、それを構造的に禁じている。
 //
-// 契約に無い文言はこのファイルにあるものだけ（フォームのラベルと、下部の恒常的な
-// 注意書き 1 文）。恒常的な注意書きは「セッション状態に依らないビルドの制約」なので
-// presentation には載らない — 報告に明記してある。
+// ── 2026-08-29 の改訂（利用者の指摘）───────────────────────────────────────
+//  1. 一覧に出すのは **接続名と接続先だけ**（Windows の SSTP 設定に合わせる）。
+//     ホストと SNI を両方並べない。SNI は編集シートの「詳細」にだけ置く。
+//  2. 接続先は**保存されたプロファイル**から選ぶ。
+//  3. 「MS-CHAPv2 で認証します…」の説明文を**削除**した。
+//     受理される認証方式は 1 つで、利用者に判断の余地が無い。判断に使えない説明は
+//     画面を読む時間だけ増やす。認証名はプロファイルの行と編集シートに出る。
+//  4. 「資格情報は System キーチェーンに置きます（一度だけ）」の常設ブロックも**削除**。
+//     一度きりの導入作業なので、**プロファイル登録時のダイアログ**で確認する
+//     （`ProfileEditorSheet` の 2 ページ目）。
+//  5. システム拡張の**設定は設定画面へ移した**（⌘,）。ここには状態の 1 行だけ残す —
+//     有効かどうかは接続の前提条件なので、無効なまま接続を押させないために見える必要がある。
 
 import AppKit
 import SSTPCore
@@ -18,19 +27,23 @@ struct MainWindowView: View {
     @ObservedObject var store: AppTunnelStore
     @ObservedObject var coordinator: SessionCoordinator
     @ObservedObject var installer: SystemExtensionInstaller
+    @ObservedObject var profiles: ProfileStoreObject
+
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         let presentation = store.presentation
         // ★ ScrollView で包む。節を 1 つ足したときに、内容が枠を超えて
         //   **ヘッダ（状態表示と主ボタン）が枠外へ押し出されて消えた**（実測）。
-        //   画面外に描かれたボタンは「無反応」と区別できない。ウインドウを
-        //   小さくしても主ボタンに到達できることを、レイアウトで保証する。
-        //   ヘッダは `.safeAreaInset` で**常に上に固定**し、スクロールしても消えない。
+        //   画面外に描かれたボタンは「無反応」と区別できない。ヘッダは
+        //   `.safeAreaInset` で**常に上に固定**し、スクロールしても消えない。
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                endpointForm
+                profileSection
                 Divider().padding(.vertical, 14)
-                systemExtensionSection
+                routeSection
+                Divider().padding(.vertical, 14)
+                extensionStatusRow
                 Divider().padding(.vertical, 14)
                 ladderLog
             }
@@ -49,9 +62,18 @@ struct MainWindowView: View {
             .background(.regularMaterial)
         }
         .frame(minWidth: 520, minHeight: 480)
-        // ★ 開示シートは削除（2026-08-29）。PAP を型から消したので、平文送信の
-        //   同意を人に求める理由が無くなった。同意 UI は「平文を送りうる」という
-        //   前提の上に立っていたので、前提ごと消えた。
+        .task {
+            // 検証用: 設定画面を開いた状態にする（実装者はクリックできない）。
+            // **製品の操作面は増えない**（メニューと主画面のボタンが正規の入口）。
+            if CommandLine.arguments.contains("--ui-settings") {
+                openWindow(id: SSTPClientApp.settingsWindowID)
+            }
+        }
+        .sheet(item: $coordinator.editingProfile) {
+            ProfileEditorSheet(draft: $coordinator.editingProfile,
+                               onCommit: { profile in coordinator.commitProfile(profile) },
+                               initialPage: coordinator.sheetInitialPage)
+        }
     }
 
     // MARK: - 状態
@@ -85,203 +107,127 @@ struct MainWindowView: View {
         }
     }
 
-    // MARK: - 接続先
+    // MARK: - 接続先（接続名と接続先だけ）
 
-    private var endpointForm: some View {
+    private var profileSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("接続先").font(.headline)
-
-            labelled("ホスト") {
-                TextField("host", text: $coordinator.host)
-            }
-            labelled("ポート") {
-                TextField("443", text: $coordinator.port)
-                    .frame(width: 90)
-            }
-            labelled("SNI") {
-                TextField("空欄ならホスト名を使用", text: $coordinator.sni)
-            }
-            labelled("ユーザー") {
-                TextField("user", text: $coordinator.username)
-            }
-            labelled("認証") {
-                // ★ MS-CHAPv2 固定。PAP は型から消してあるので選択肢が無い。
-                Text("MS-CHAPv2")
-                    .font(.body.weight(.medium))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Text(authExplanation)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            // ★ 経路の広さ。`all` は全通信をトンネルへ通し DNS も奪う。
-            //   既定は VPN 内部レンジのみ（データプレーンに不具合があっても
-            //   通常の通信が死なない）。
-            labelled("経路") {
-                Picker("", selection: $coordinator.routesMode) {
-                    Text("VPN 内部のみ").tag("vpn-subnet")
-                    Text("すべて").tag("all")
-                    Text("張らない").tag("none")
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 280)
-            }
-            Text(routeExplanation)
-                .font(.footnote)
-                .foregroundStyle(coordinator.routesMode == "all" ? .orange : .secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Divider().padding(.vertical, 6)
-
-            // ★ パスワードはこのアプリでは扱えない。実測で確定した制約:
-            //   システム拡張は root (euid=0) で動くので **System キーチェーン**を読み、
-            //   アプリはサンドボックス下の非 root なのでそこに書けない。
-            //   だから「入力欄を出して受け取る」のは嘘になる。手順を出す。
-            VStack(alignment: .leading, spacing: 6) {
-                Label("資格情報は System キーチェーンに置きます（一度だけ）",
-                      systemImage: "key.fill")
-                    .font(.footnote.weight(.medium))
-                Text("システム拡張は root で動くため、この App（サンドボックス下の非 root）"
-                     + "からは書き込めません。ターミナルで次を 1 度実行してください。"
-                     + "パスワードは対話で聞かれ、argv にも履歴にも残りません。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("sudo build/sstpcred --install --user \(coordinator.username)")
-                    .font(.system(.footnote, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.06)))
-            }
-        }
-        .disabled(coordinator.isBusy)
-        .textFieldStyle(.roundedBorder)
-    }
-
-    /// 認証の説明。**PAP は選べない**ことと、なぜ MS-CHAPv2 になるのかを書く。
-    private var authExplanation: String {
-        "MS-CHAPv2 で認証します。パスワードは平文で流れません。"
-        + "サーバは最初に PAP を提案してきますが、こちらが Configure-Nak で "
-        + "MS-CHAPv2 を要求します（RFC 1661 §5.3）。"
-        + "PAP は実装から削除してあるので選択できません。"
-    }
-
-    private var routeExplanation: String {
-        switch coordinator.routesMode {
-        case "all":
-            return "⚠️ この Mac の通信すべてがトンネルを通り、DNS もトンネル側になります。"
-        case "none":
-            return "経路を張りません。トンネルは上がりますが通信は通りません（配線の確認用）。"
-        default:
-            return "VPN 内部レンジ（払い出しアドレスの /16）だけがトンネルを通ります。"
-                 + "通常の通信は今までどおりです。"
-        }
-    }
-
-    private func labelled<Content: View>(_ title: String,
-                                         @ViewBuilder _ content: () -> Content) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(title)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .frame(width: 84, alignment: .trailing)
-            content()
-            Spacer(minLength: 0)
-        }
-    }
-
-    // MARK: - システム拡張（これが有効になるまで経路は張れない）
-
-    private var systemExtensionSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("システム拡張").font(.headline)
-            // ★ 状態に応じた文言にする。入っているのに「必要です」と出すと
-            //   未導入に見えて、利用者が不要な作業をしようとする。
-            Text(extensionExplanation)
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 10) {
-                Button("システム拡張をインストール") { installer.activate() }
-                    // 過渡状態だけを無効にする。失敗後は必ず再試行できる。
-                    .disabled(installer.phase == .submitted)
-                Button("無効化") { installer.deactivate() }
+            HStack(alignment: .firstTextBaseline) {
+                Text("接続先").font(.headline)
                 Spacer()
-                statusChip
+                Text("\(profiles.profileSet.profiles.count) 件")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
-            // ★ /Applications 判定は OS のエラーを待たずに先に出す。
-            //   ここが原因の失敗はメッセージだけ見ても分かりにくい。
-            if !installer.isInInstallableLocation {
-                Label("この App は /Applications にありません。システム拡張は "
-                      + "/Applications 配下の App からしか有効化できません。",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.orange)
+            if profiles.profileSet.profiles.isEmpty {
+                Text("接続先が登録されていません。「追加」から登録してください。")
+                    .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if !installer.log.isEmpty {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(installer.log.enumerated()), id: \.offset) { _, line in
-                            Text(line).font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 8)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(profiles.profileSet.profiles) { profile in
+                        profileRow(profile)
+                        if profile.id != profiles.profileSet.profiles.last?.id {
+                            Divider().padding(.leading, 30)
                         }
                     }
                 }
-                .frame(height: 76)
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+                .background(RoundedRectangle(cornerRadius: 6)
+                    .fill(Color(nsColor: .textBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color(nsColor: .separatorColor)))
             }
+
+            if let error = coordinator.profileError ?? profiles.lastError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                Button("追加") { coordinator.beginAddingProfile() }
+                Button("編集") { coordinator.beginEditingSelectedProfile() }
+                    .disabled(profiles.selected == nil)
+                Button("削除") { coordinator.removeSelectedProfile() }
+                    .disabled(profiles.selected == nil)
+                Spacer()
+            }
+            // ★ セッション中は一覧をいじれない。いじれると「接続中の接続先」と
+            //   「画面に選ばれている接続先」が食い違い、どちらが真か分からなくなる。
+            .disabled(coordinator.isBusy)
         }
     }
 
-    /// 拡張の説明。**入っているなら「必要です」と言わない。**
-    private var extensionExplanation: String {
-        switch installer.phase {
-        case .alreadyInstalled(let version, let enabled):
-            return enabled
-                ? "NetworkExtension のシステム拡張 \(version) が有効です。"
-                  + "この Mac の通信をトンネルに通す実体はこれです。"
-                : "システム拡張 \(version) は入っていますが無効です。"
-                  + "System Settings > 一般 > ログイン項目と機能拡張 で有効にしてください。"
-        case .activated:
-            return "システム拡張が有効になりました。"
-        case .awaitingUserApproval:
-            return "System Settings > 一般 > ログイン項目と機能拡張 で承認してください。"
-        case .failed:
-            return "システム拡張の有効化に失敗しました。下のログを確認してください。"
-        case .idle, .submitted:
-            return "この Mac の通信をトンネルに通すには NetworkExtension のシステム拡張が"
-                 + "必要です。有効化には macOS の承認が要ります。"
+    /// 1 行 = 接続名 + 接続先。**それ以外は出さない**（要件）。
+    /// ホスト・ポート・ユーザー・認証名は編集シートで見る。
+    private func profileRow(_ profile: ConnectionProfile) -> some View {
+        let isSelected = profiles.selected?.id == profile.id
+        return HStack(spacing: 10) {
+            Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                .accessibilityHidden(true)
+            Text(profile.name)
+                .font(.body.weight(isSelected ? .semibold : .regular))
+            Spacer(minLength: 12)
+            Text(profile.destinationLabel)
+                .font(.system(.callout, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture { coordinator.select(profile) }
+        .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
+        .accessibilityLabel("\(profile.name) \(profile.destinationLabel)")
+    }
+
+    // MARK: - 経路（どこまでトンネルを通すか）
+
+    private var routeSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("経路").font(.headline)
+            Picker("", selection: $coordinator.routesMode) {
+                ForEach(RoutePlan.Mode.allCases, id: \.rawValue) { mode in
+                    Text(mode.pickerLabel).tag(mode.rawValue)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 300)
+            .disabled(coordinator.isBusy)
+
+            Text(routeExplanation)
+                .font(.footnote)
+                .foregroundStyle(coordinator.routesMode == RoutePlan.Mode.all.rawValue
+                                 ? .orange : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    @ViewBuilder
-    private var statusChip: some View {
-        switch installer.phase {
-        case .idle:
-            Text("未インストール").font(.caption).foregroundStyle(.secondary)
-        case .submitted:
-            Text("要求中…").font(.caption).foregroundStyle(.secondary)
-        case .awaitingUserApproval:
-            // ★「送信した」を「有効になった」と表示しない。人の承認が必要。
-            Label("System Settings で承認してください", systemImage: "hand.raised.fill")
-                .font(.caption).foregroundStyle(.orange)
-        case .activated:
-            Label("有効", systemImage: "checkmark.seal.fill")
-                .font(.caption).foregroundStyle(.green)
-        case .alreadyInstalled(let version, let enabled):
-            Label(enabled ? "有効 \(version)" : "無効 \(version)",
-                  systemImage: enabled ? "checkmark.seal.fill" : "pause.circle")
-                .font(.caption).foregroundStyle(enabled ? .green : .orange)
-        case .failed(let code, _):
-            Label(code, systemImage: "xmark.octagon.fill")
-                .font(.caption).foregroundStyle(.red)
+    private var routeExplanation: String {
+        switch RoutePlan.Mode.resolve(coordinator.routesMode) {
+        case .all:
+            return "⚠️ この Mac の通信すべてがトンネルを通り、DNS もトンネル側になります。"
+        case .none:
+            return "経路を張りません。トンネルは上がりますが通信は通りません（配線の確認用）。"
+        case .vpnSubnet:
+            return "VPN 内部レンジ（払い出しアドレスの /16）だけがトンネルを通ります。"
+        }
+    }
+
+    // MARK: - システム拡張（状態の 1 行だけ。設定は設定画面）
+
+    /// ★ 設定は `SettingsView`（⌘,）へ移した。ここに残すのは**状態**だけ。
+    ///   有効でなければ接続できないので、無効なまま接続を押させないために見せる。
+    private var extensionStatusRow: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text("システム拡張").font(.headline)
+            Spacer(minLength: 12)
+            ExtensionStatusChip(installer: installer)
+            Button("設定を開く") { openWindow(id: SSTPClientApp.settingsWindowID) }
         }
     }
 
@@ -318,15 +264,18 @@ struct MainWindowView: View {
         f.dateFormat = "HH:mm:ss"
         return f
     }()
+}
 
-    // MARK: - このビルドの恒常的な制約
-
-    /// 契約（`TunnelCopy`）に無い文言。`presentation.detail` の未ルーティング説明は
-    /// **セッション確立中だけ**出るが、この 1 文は「このビルドは何をやっても経路を
-    /// 張らない」という常に真の事実なので、未接続のうちから出しておく。
-    // ★ `buildLimitationNotice` を削除（2026-08-29）。
-    //   「このビルドには NetworkExtension プロバイダも utun もありません」と
-    //   書いてあったが、**拡張は入って動いており utun も生える**。拡張が無かった
-    //   時代の文言の消し忘れで、そのままだと嘘を表示し続ける。
-    //   経路の広さは「経路」の節の説明が担うので、この注意書き自体が不要になった。
+/// `Identifiable` な `Binding<T?>` からシートを出す。SwiftUI の
+/// `sheet(item:content:)` は `Binding<Item?>` を要求するが、こちらは
+/// **内容側にも同じ binding を渡したい**（2 ページ目から 1 ページ目へ戻れるように）。
+private extension View {
+    func sheet<Item: Identifiable, Content: View>(
+        item: Binding<Item?>,
+        @ViewBuilder content: @escaping () -> Content) -> some View {
+        sheet(isPresented: Binding(get: { item.wrappedValue != nil },
+                                   set: { if !$0 { item.wrappedValue = nil } })) {
+            content()
+        }
+    }
 }

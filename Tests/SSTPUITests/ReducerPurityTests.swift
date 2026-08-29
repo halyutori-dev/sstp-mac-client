@@ -46,13 +46,14 @@ final class ReducerPurityTests: XCTestCase {
     /// 台本の基準時刻。以降はすべて `t0` からの算術で、実時間は待たない。
     let t0 = ContinuousClock.now
 
-    private func established(_ sample: LivenessSample, routed: Bool = false) -> TunnelSnapshot {
+    private func established(_ sample: LivenessSample,
+                             scope: RouteScope = .noRoutes) -> TunnelSnapshot {
         TunnelSnapshot(phase: .established,
                        address: UIFixtures.address,
                        dns: UIFixtures.dns,
                        establishedAtWall: UIFixtures.establishedAtWall,
                        liveness: sample,
-                       routed: routed)
+                       scope: scope)
     }
 
     // MARK: - 0. 定数どうしの関係（これが崩れると以下の歩みが空振りする）
@@ -353,8 +354,9 @@ final class ReducerPurityTests: XCTestCase {
 
     static func phaseLabel(_ phase: TunnelSnapshot.Phase) -> String {
         switch phase {
-        case .loading:      return "loading"
-        case .idle:         return "idle"
+        case .loading:        return "loading"
+        case .notConfigured:  return "notConfigured"
+        case .idle:           return "idle"
         case .connecting:   return "connecting"
         case .established:  return "established"
         case .disconnecting: return "disconnecting"
@@ -418,19 +420,19 @@ final class ReducerPurityTests: XCTestCase {
                                              dns: UIFixtures.dns,
                                              establishedAtWall: wall,
                                              liveness: sample,
-                                             routed: false)))
+                                             scope: .noRoutes)))
             }
         }
         // 欠落形と routed == true（この build では作れないが reducer は通せる）
         out.append(.init(label: "established/noAddress/emptyDNS/noWall",
                          snapshot: TunnelSnapshot(phase: .established, address: nil, dns: [],
                                                   establishedAtWall: nil, liveness: fresh,
-                                                  routed: false)))
+                                                  scope: .noRoutes)))
         out.append(.init(label: "established/routed/noWall",
                          snapshot: TunnelSnapshot(phase: .established,
                                                   address: UIFixtures.address, dns: [],
                                                   establishedAtWall: nil, liveness: fresh,
-                                                  routed: true)))
+                                                  scope: .all)))
         return out
     }
 }

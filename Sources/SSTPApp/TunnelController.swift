@@ -52,7 +52,18 @@ final class TunnelController: ObservableObject {
 
     @Published private(set) var status: NEVPNStatus = .invalid
     @Published private(set) var configuredRoutes: String = "vpn-subnet"
+    /// ★ 拡張が**実際に utun へ載せた**アドレス。`nil` は「まだ知らない」。
+    ///   ここに推測を入れてはならない（画面に出た範囲を利用者は確かめられない）。
+    @Published private(set) var assignedAddress: String?
+    /// 拡張が**実際に適用した**経路モード。構成に書いた値ではなく、適用された値。
+    @Published private(set) var appliedRoutes: String?
     @Published private(set) var lastErrorText: String?
+    /// 拡張への問い合わせが**どう転んだか**。検証用（届かない理由を推測しないため）。
+    @Published private(set) var lastProviderQueryDetail: String?
+    /// 失敗理由。**いまは必ず nil**（拡張からアプリへ理由を渡す経路が存在しないことを
+    /// 3 通り実測で確認した）。面だけ残してあるのは、経路が見つかったときの受け口。
+    /// **埋めるまでは「知らない」と言う。**
+    @Published private(set) var providerFailureReason: String?
     /// 直近の観測時刻。**観測が止まっていないこと**を UI から見えるようにする。
     @Published private(set) var lastPolledAt: Date?
 
@@ -96,9 +107,66 @@ final class TunnelController: ObservableObject {
                let r = conf["routes"] as? String {
                 configuredRoutes = r
             }
+            // ★ 接続済みの間だけ、拡張に「いま何が適用されているか」を問い合わせる。
+            //   接続していない間は答えが無いので、前回の値を消す
+            //   （消さないと、切断後も古いアドレスが画面に残る）。
+            observeAssignedAddress()
         } catch {
             lastErrorText = "状態の読み出しに失敗: \(error.localizedDescription)"
         }
+    }
+
+    /// 払い出されたアドレスを**アプリが独立に観測する**。
+    ///
+    /// ★ 拡張に報告させる経路は 3 つとも実測で潰れた（`TunnelInterfaceWitness` の
+    ///   ヘッダに詳細）。要点だけ: 共有 UserDefaults は root のコンテナに落ちる、
+    ///   `sendProviderMessage` は届かない、root でもファイルは EPERM（拡張の sandbox）。
+    ///   ⇒ 報告を待たず、utun に**実際に載っている**アドレスを見る。
+    ///     自己申告より強い証拠でもある。
+    ///
+    /// どの utun が自分のものかは、接続開始前に取った一覧との差分で決める。
+    /// 曖昧なら**入れない**（画面は「範囲不明」と言う）。
+    private func observeAssignedAddress() {
+        guard status == .connected else { return }
+        let after = TunnelInterfaceWitness.current()
+        guard let before = interfacesBeforeConnect else {
+            // ★ アプリを再起動したがトンネルは上がったまま、という普通の状況。
+            //   差分の基準が無いので、**MTU が一致する候補がちょうど 1 つ**のときだけ
+            //   受け入れる。それ以外は「範囲不明」と言う（当てにいかない）。
+            if let sole = TunnelInterfaceWitness.soleCandidate(
+                in: after, matchingMTU: TunnelInterfaceWitness.tunnelMTU) {
+                assignedAddress = sole.address
+                appliedRoutes = configuredRoutes
+                lastProviderQueryDetail = "基準なし → MTU 一致の唯一の候補 "
+                    + "\(sole.name) addr=\(sole.address)"
+            } else {
+                lastProviderQueryDetail =
+                    "基準なし かつ MTU 一致の候補が 1 つに決まらない（範囲不明）"
+            }
+            return
+        }
+        guard let witness = TunnelInterfaceWitness.newlyAppeared(
+            before: before, after: after,
+            preferringMTU: TunnelInterfaceWitness.tunnelMTU) else {
+            lastProviderQueryDetail = "新しく載った utun を一意に特定できない"
+            return
+        }
+        assignedAddress = witness.address
+        appliedRoutes = configuredRoutes
+        lastProviderQueryDetail = "witness \(witness.name) addr=\(witness.address) "
+            + "mtu=\(witness.mtu)"
+    }
+
+    /// 接続を始める**直前**のインターフェース一覧。差分の基準。
+    private var interfacesBeforeConnect: [IPv4Interface]?
+
+    /// 接続の開始時に呼ぶ。前回の観測を捨て、基準を取り直す。
+    func clearProviderStatus() {
+        assignedAddress = nil
+        appliedRoutes = nil
+        providerFailureReason = nil
+        lastProviderQueryDetail = nil
+        interfacesBeforeConnect = TunnelInterfaceWitness.current()
     }
 
     // MARK: - 接続
@@ -139,6 +207,7 @@ final class TunnelController: ObservableObject {
             "keychainService": VPNCredentialStore.service,
             "routes": endpoint.routes,
         ]
+
         manager.protocolConfiguration = proto
         manager.localizedDescription = "SSTP Client"
         manager.isEnabled = true
@@ -154,6 +223,9 @@ final class TunnelController: ObservableObject {
             throw Failure.save(error.localizedDescription)
         }
 
+        // ★ **開始の直前**に基準を取る。ここより後で取ると自分の utun が
+        //   「前からあった」側に入り、永久に特定できなくなる。
+        interfacesBeforeConnect = TunnelInterfaceWitness.current()
         do {
             try manager.connection.startVPNTunnel()
         } catch {
@@ -193,6 +265,12 @@ final class TunnelController: ObservableObject {
     }
 
     var isRouted: Bool { status == .connected && configuredRoutes == "all" }
+
+    /// 画面に出す経路の範囲。**拡張が適用した実測値**から組む。
+    /// アドレスが未知なら `subnet(cidr: 範囲不明)` になる — 適当な CIDR を出さない。
+    var routeScope: RouteScope {
+        RouteScope(mode: appliedRoutes ?? configuredRoutes, assignedAddress: assignedAddress)
+    }
 
     var statusText: String {
         switch status {

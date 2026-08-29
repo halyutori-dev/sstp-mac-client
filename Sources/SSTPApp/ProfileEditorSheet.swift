@@ -1,0 +1,301 @@
+// ProfileEditorSheet.swift — 接続先（プロファイル）の登録・編集シート。
+//
+// 要件（2026-08-29、利用者）:
+//   * ホスト・ポート・ユーザー・認証名を 1 つのプロファイルとして保存する。
+//   * 画面（一覧）に出すのは **接続名と接続先だけ**。ホストと SNI を両方並べない。
+//     ⇒ SNI はここ（編集シート）の「詳細」にだけ置く。IP 直打ちのときしか要らない。
+//   * 「資格情報は System キーチェーンに置きます（一度だけ）」の常設の説明文は削除し、
+//     **プロファイルを登録するときにダイアログで確認する**。
+//     ⇒ このシートは 2 ページ構成。保存を押すと資格情報の確認ページへ進み、
+//       そこで確認してから初めて保存が確定する。
+//
+// ★ パスワードはこのシートでは受け取らない。受け取れないからではなく、
+//   **受け取っても置く場所が無い**（拡張は root で System キーチェーンを読み、
+//   アプリはサンドボックス下の非 root なのでそこに書けない）。入力欄を出すのは嘘になる。
+
+import AppKit
+import SSTPCore
+import SwiftUI
+
+/// 編集中の下書き。`TextField` は文字列しか扱えないので、ポートも文字列で持ち、
+/// 保存時に `ConnectionProfile.make` の検査を通す（検査は 1 箇所だけ）。
+struct ProfileDraft: Identifiable {
+    let id: UUID
+    var isNew: Bool
+    var name: String
+    var host: String
+    var port: String
+    var sni: String
+    var username: String
+
+    static func new() -> ProfileDraft {
+        ProfileDraft(id: UUID(), isNew: true, name: "", host: "",
+                     port: String(ConnectionProfile.defaultPort), sni: "", username: "")
+    }
+
+    init(id: UUID, isNew: Bool, name: String, host: String,
+         port: String, sni: String, username: String) {
+        self.id = id
+        self.isNew = isNew
+        self.name = name
+        self.host = host
+        self.port = port
+        self.sni = sni
+        self.username = username
+    }
+
+    init(editing profile: ConnectionProfile) {
+        self.init(id: profile.id, isNew: false, name: profile.name, host: profile.host,
+                  port: String(profile.port), sni: profile.sni, username: profile.username)
+    }
+
+    /// 検査を通した値。**ここを通らない値は保存されない。**
+    func validated() throws -> ConnectionProfile {
+        let trimmed = port.trimmingCharacters(in: .whitespaces)
+        guard let number = Int(trimmed) else {
+            throw ProfileError.portOutOfRange(-1)
+        }
+        return try ConnectionProfile.make(id: id, name: name, host: host,
+                                          port: number, sni: sni, username: username)
+    }
+}
+
+struct ProfileEditorSheet: View {
+
+    @Binding var draft: ProfileDraft?
+    /// 確認まで通った値を受け取る。保存の失敗理由は呼び出し側が表示する。
+    let onCommit: (ConnectionProfile) -> Void
+
+    /// 検証用に**最初に出すページ**を指定できる。既定は 1 ページ目。
+    ///
+    /// ★ なぜ要るか: 実装者は UI をクリックできない（Accessibility 権限が無い）。
+    ///   「保存を押したら資格情報の確認が出る」を目で確かめる手段が無いと、
+    ///   2 ページ目は**一度も見られないまま出荷される**。だから CLI から開ける穴を
+    ///   1 つ空けてある（`--ui-sheet-credential`）。製品の操作面は増えない。
+    var initialPage: Page = .form
+
+    enum Page { case form, credential }
+
+    @State private var page: Page = .form
+    @State private var showAdvanced = false
+    @State private var error: String?
+    @State private var pending: ConnectionProfile?
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let draft {
+                switch page {
+                case .form:       form(draft)
+                case .credential: credentialConfirmation(pending)
+                }
+            }
+        }
+        .frame(width: 460)
+        .onAppear {
+            page = initialPage
+            // 2 ページ目から始めるときは、検査を通した値を先に用意しておく
+            // （用意しないとコマンドのユーザー名が空欄になり、見ても意味が無い）。
+            if initialPage == .credential, let d = draft {
+                pending = try? d.validated()
+            }
+        }
+        .onChange(of: draft?.id) { _, _ in
+            // 別のプロファイルを開いたら 1 ページ目から。前回の理由も消す。
+            page = .form
+            error = nil
+            pending = nil
+            copied = false
+        }
+    }
+
+    // MARK: - 1 ページ目: プロファイル本体
+
+    @ViewBuilder
+    private func form(_ current: ProfileDraft) -> some View {
+        let binding = Binding<ProfileDraft>(
+            get: { draft ?? current },
+            set: { draft = $0 })
+
+        VStack(alignment: .leading, spacing: 14) {
+            Text(current.isNew ? "接続先を追加" : "接続先を編集")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 10) {
+                labelled("接続名") {
+                    TextField("例: 社内 VPN", text: binding.name)
+                }
+                labelled("接続先") {
+                    TextField("ホスト名または IP", text: binding.host)
+                }
+                labelled("ポート") {
+                    TextField(String(ConnectionProfile.defaultPort), text: binding.port)
+                        .frame(width: 90)
+                }
+                labelled("ユーザー") {
+                    TextField("ユーザー名", text: binding.username)
+                }
+                labelled("認証") {
+                    // 受理される値が 1 つしかないので選択肢にしない。
+                    // 増えたら `RequestedAuthMethod.allCases` を並べる Picker にする。
+                    Text(RequestedAuthMethod.msChapV2.displayName)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            DisclosureGroup("詳細", isExpanded: $showAdvanced) {
+                VStack(alignment: .leading, spacing: 8) {
+                    labelled("SNI") {
+                        TextField("空欄なら接続先の名前を使用", text: binding.sni)
+                    }
+                    Text("接続先に IP を入れたときだけ指定します"
+                         + "（TLS の証明書はこの名前で検証されます）。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 6)
+            }
+            .font(.callout)
+
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            HStack {
+                Button("キャンセル") { draft = nil }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("次へ") { advance(binding.wrappedValue) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .padding(20)
+    }
+
+    private func advance(_ current: ProfileDraft) {
+        do {
+            pending = try current.validated()
+            error = nil
+            page = .credential
+        } catch {
+            // 何が悪いのかを名指しする。「保存できません」だけでは直せない。
+            self.error = "\(error)"
+        }
+    }
+
+    // MARK: - 2 ページ目: 資格情報の確認（要件どおりダイアログで一度だけ確認する）
+
+    @ViewBuilder
+    private func credentialConfirmation(_ profile: ConnectionProfile?) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("資格情報の登録が必要です", systemImage: "key.fill")
+                .font(.headline)
+
+            // ★ Markdown 記法（**強調** / `コード`）を書いてはならない。
+            //   SwiftUI の `Text` が Markdown を解釈するのは**コンパイル時の文字列
+            //   リテラル**のときだけで、`+` で連結した実行時の String では
+            //   記号がそのまま描かれる（実測: 画面に `**System キーチェーン**` と出た）。
+            Text("パスワードは macOS の System キーチェーンに置きます（この接続先に対して"
+                 + "一度だけ）。この App からは書き込めません — トンネルを動かすシステム拡張は"
+                 + "root で動き、App はサンドボックス下の非 root だからです。")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("ターミナルで次を実行してください。パスワードは対話で聞かれるので、"
+                 + "コマンド履歴にもプロセス一覧にも残りません。")
+                .font(.footnote).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .top, spacing: 8) {
+                Text(command(for: profile))
+                    .font(.system(.footnote, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 5)
+                        .fill(Color.primary.opacity(0.06)))
+                Button(copied ? "コピーしました" : "コピー") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(command(for: profile), forType: .string)
+                    copied = true
+                }
+                .disabled(profile == nil)
+            }
+
+            if !CredentialToolLocation.isBesideTheApp {
+                // ★ 嘘をつかない: このパスは**この App の隣には無い**。
+                //   `sstpcred` は製品バンドルに入れない方針なので、リポジトリから使う。
+                Text("sstpcred は製品バンドルに含めていません（root で動く管理ツールなので"
+                     + "配布物に混ぜない方針）。上のコマンドはリポジトリのルートで実行してください。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            HStack {
+                Button("戻る") { page = .form }
+                Spacer()
+                Button(draft?.isNew == true ? "この接続先を保存" : "変更を保存") {
+                    if let profile { onCommit(profile) }
+                    draft = nil
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(profile == nil)
+            }
+        }
+        .padding(20)
+    }
+
+    private func command(for profile: ConnectionProfile?) -> String {
+        let user = profile?.username ?? ""
+        return "sudo \(CredentialToolLocation.displayPath) --install --user \(user)"
+    }
+
+    // MARK: - 部品
+
+    private func labelled<Content: View>(_ title: String,
+                                         @ViewBuilder _ content: () -> Content) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(title)
+                .font(.callout).foregroundStyle(.secondary)
+                .frame(width: 72, alignment: .trailing)
+            content()
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// `sstpcred` の在り処。
+///
+/// ★ 製品バンドルには**入れない**（root で動く管理ツールを配布物に混ぜない方針。
+///   `scripts/build-app.sh` が「バンドル内に sstpcred が 0 件」を検査している）。
+///   なので画面に出すパスは推測になりうる。推測を断定形で出さないために、
+///   **App の隣に実物があるかを実際に見て**、あればその絶対パスを出す
+///   （`build/` から起動している開発時のレイアウトではこれが当たる）。
+enum CredentialToolLocation {
+
+    private static let toolName = "sstpcred"
+
+    /// App の隣（`build/SSTP Client.app` の隣 = `build/sstpcred`）に実物があるか。
+    static var besideTheApp: URL? {
+        let sibling = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(toolName)
+        return FileManager.default.isExecutableFile(atPath: sibling.path) ? sibling : nil
+    }
+
+    static var isBesideTheApp: Bool { besideTheApp != nil }
+
+    /// 画面に出す形。実物が見つかればその絶対パス、見つからなければリポジトリ相対。
+    static var displayPath: String {
+        besideTheApp?.path ?? "./build/\(toolName)"
+    }
+}

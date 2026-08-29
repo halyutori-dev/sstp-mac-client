@@ -29,6 +29,13 @@ enum UIConnectProbe {
                 await controller.pollOnce()
                 say("status=\(controller.statusText) raw=\(controller.status.rawValue) "
                     + "routes=\(controller.configuredRoutes) routed=\(controller.isRouted)")
+                // ★ 拡張への問い合わせが**実際に届いているか**を見る。
+                //   ここが nil のままだと、画面は「範囲不明」しか出せない。
+                say("assignedAddress=\(controller.assignedAddress ?? "nil") "
+                    + "appliedRoutes=\(controller.appliedRoutes ?? "nil") "
+                    + "scope=\(controller.routeScope.label)")
+                if let detail = controller.lastProviderQueryDetail { say("status file: \(detail)") }
+                if let r = controller.providerFailureReason { say("failure reason: \(r)") }
                 exit(0)
 
             case "disconnect":

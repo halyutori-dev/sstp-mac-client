@@ -34,9 +34,10 @@ final class ContractCoverageTests: XCTestCase {
                        "代表値がソースの case を覆っていない。差分: "
                        + "\(Set(declared).symmetricDifference(Set(UIFixtures.all.map(\.caseName))))")
 
-        // 代表値は 12 個 = 11 case + `sessionEstablished` の routed 両方。
-        XCTAssertEqual(UIFixtures.all.count, declared.count + 1)
-        XCTAssertEqual(UIFixtures.all.filter { $0.caseName == "sessionEstablished" }.count, 2)
+        // 代表値は 13 個 = 11 case + `sessionEstablished` の経路 3 範囲（+2）。
+        XCTAssertEqual(UIFixtures.all.count, declared.count + 2)
+        XCTAssertEqual(UIFixtures.all.filter { $0.caseName == "sessionEstablished" }.count, 3,
+                       "経路の 3 範囲（all / subnet / noRoutes）が並んでいない")
         // ラベルは一意（同じラベルが 2 つあると失敗メッセージで区別できない）。
         XCTAssertEqual(duplicatedValues(UIFixtures.all.map(\.label)), [])
     }

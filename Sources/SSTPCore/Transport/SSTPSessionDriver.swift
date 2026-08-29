@@ -47,8 +47,16 @@ import Foundation
 ///   提案された PAP を無条件に Ack していたからだった（実測）。
 ///   平文の経路は「選ばない」のではなく**存在しない**。
 ///   EAP を実装したらここに `case eap` を足す（そのときも PAP は足さない）。
-public enum RequestedAuthMethod: String, Sendable, CaseIterable {
+public enum RequestedAuthMethod: String, Sendable, Codable, CaseIterable {
     case msChapV2 = "mschapv2"
+
+    /// 画面に出す名前。`rawValue` は構成（plist）用の識別子なので、そちらを
+    /// そのまま画面に出さない（`mschapv2` は人が読む語ではない）。
+    public var displayName: String {
+        switch self {
+        case .msChapV2: return "MS-CHAPv2"
+        }
+    }
 }
 
 public struct SSTPSessionOptions: Sendable {

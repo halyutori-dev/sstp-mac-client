@@ -1,7 +1,8 @@
 // SessionCoordinator.swift — 画面と `TunnelController`（NE トンネル）の間。MainActor 上に住む。
 //
 // 役割:
-//   * ユーザーが編集する接続設定を持つ（host / port / SNI / user / 認証方式 / 秘密の由来）
+//   * 保存された接続先（プロファイル）の集合を持ち、選ばれた 1 件から接続する
+//     （接続設定そのものは `ProfileStoreObject` / `SSTPCore.ProfileSet` が持つ）
 //   * 「主アクション」1 つを状態から解釈する（ボタンの**文言**は契約が決める。
 //     ここが決めるのは押されたときの**意味**だけ）
 //   * NE の状態を**毎秒読み直して** store のミューテータへ写す（通知に頼らない）
@@ -25,21 +26,6 @@ enum DefaultEndpoint {
     static let keychainService = "sstp-live"
 }
 
-/// 秘密の由来の選択。**この 2 つ以外の経路は存在しない。**
-enum PasswordSourceChoice: String, CaseIterable, Identifiable {
-    case keychain
-    case typed
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .keychain: return "Keychain"
-        case .typed:    return "この場で入力"
-        }
-    }
-}
-
 struct LadderLine: Identifiable, Sendable {
     let id = UUID()
     let at: Date
@@ -54,34 +40,34 @@ final class SessionCoordinator: ObservableObject {
 
     let store: AppTunnelStore
 
-    // MARK: 接続設定（ユーザーが編集する面）
+    // MARK: 接続設定（保存された接続先から選ぶ）
 
-    @Published var host: String = DefaultEndpoint.host
-    @Published var port: String = String(DefaultEndpoint.port)
-    /// 空なら host をそのまま SNI に使う。IP リテラルを host にした場合は必須。
-    @Published var sni: String = DefaultEndpoint.host
-    @Published var username: String = DefaultEndpoint.user
-    /// ★ 既定は **MS-CHAPv2**。
-    ///
-    /// 訂正（2026-08-29）: 以前ここには「この live サーバは PAP しか提供しない」と
-    /// 書いてあったが**誤りだった**。PPP では認証方式はサーバが提案し、クライアントは
-    /// Configure-Nak で対案を出せる（RFC 1661 §5.3）。実装が提案された PAP を無条件に
-    /// Ack していたので PAP になっていただけで、Nak して対案すると
-    /// `AUTH ok method=mschapv2` まで通る（実測）。
-    /// PAP は平文なので、明示的に選び同意した場合だけ使う。
-    /// ★ MS-CHAPv2 固定。PAP は型から消してあるので選択肢が 1 つしかない。
-    ///   EAP を実装したら選べるようになる。
-    let auth: RequestedAuthMethod = .msChapV2
-    @Published var passwordSource: PasswordSourceChoice = .keychain
+    /// 保存された接続先。画面の一覧もここを読む。
+    let profiles: ProfileStoreObject
+
+    /// 編集中の下書き（nil ならシートは閉じている）。
+    @Published var editingProfile: ProfileDraft?
+    /// シートを開いたときに最初に出すページ。検証用の CLI フラグでだけ動く
+    /// （実装者は UI をクリックできないので、2 ページ目を目で見る手段が必要）。
+    var sheetInitialPage: ProfileEditorSheet.Page {
+        CommandLine.arguments.contains("--ui-sheet-credential") ? .credential : .form
+    }
+    /// プロファイルの保存に失敗した理由。**黙って捨てない。**
+    @Published var profileError: String?
+
     /// 経路の広さ。`all` は全通信をトンネルへ（DNS も奪う）。既定は VPN 内部レンジのみ。
-    @Published var routesMode: String = "vpn-subnet"
-    /// `SecureField` の入力。接続に使った直後に空へ戻す（画面にも残さない）。
-    @Published var typedPassword: String = ""
+    ///
+    /// ★ プロファイルには入れない。接続先ごとに固定したい設定ではなく、
+    ///   「今この接続をどこまで通すか」という**その場の判断**だから
+    ///   （利用者が挙げたプロファイルの項目にも入っていない）。
+    @Published var routesMode: String = RoutePlan.Mode.vpnSubnet.rawValue
+
+    /// いま選ばれている接続先。無ければ「未設定」。
+    var selectedProfile: ConnectionProfile? { profiles.selected }
 
     // MARK: 表示
 
     @Published private(set) var ladder: [LadderLine] = []
-    /// 平文送信の開示シート。
 
     /// ★ NE トンネルの単一の駆動点。UI と CLI が同じコードを通る
     ///   （`--ui-connect` がこれを叩くので、CLI での検証が UI の検証になる）。
@@ -95,14 +81,72 @@ final class SessionCoordinator: ObservableObject {
     private var establishedAt: ContinuousClock.Instant?
     private var echoCount = 0
 
-    init(store: AppTunnelStore) {
+    init(store: AppTunnelStore, profiles: ProfileStoreObject = ProfileStoreObject()) {
         self.store = store
+        self.profiles = profiles
         // 契約の `loading` は「構成を読む前に off を描いてしまわない」ための段。
-        // このアプリの構成は定数なので、初期化のこの時点で読み終わっている。
-        // 凍結面に `configLoaded()` は無く、`.idle` へ落ちるミューテータは
-        // `finished()` だけなのでそれを使う（面が増えたら差し替える）。
-        store.finished()
-        append("SSTP Client — セッションは張れますが、この Mac の経路は変わりません。")
+        // 保存された接続先はここで読み終わっているので、この時点で先へ進める。
+        //
+        // ★ 接続先が 1 件も無いなら `.notConfigured`（未設定）へ。**`.off`（未接続）に
+        //   しない。** 未接続として描くと「接続」ボタンが出て、押すと宛先の無い接続を
+        //   試し、画面は理由も出さずに戻る（このリポジトリで何度も踏んだ黙った失敗）。
+        applyIdleState()
+        if let error = profiles.lastError { profileError = error; append("WARN \(error)") }
+        if let p = profiles.selected {
+            append("接続先: \(p.name) — \(p.destinationLabel)")
+        } else {
+            append("接続先が登録されていません。「追加」から登録してください。")
+        }
+    }
+
+    /// セッションが動いていないときの表示を、接続先の有無に合わせる。
+    /// **動いている間は触らない**（接続中に一覧を編集しても表示が飛ばない）。
+    func applyIdleState() {
+        switch store.state {
+        case .off, .notConfigured, .failed, .loading:
+            if profiles.selected == nil { store.noProfiles() } else { store.finished() }
+        default:
+            break
+        }
+    }
+
+    // MARK: - プロファイルの編集
+
+    func beginAddingProfile() {
+        profileError = nil
+        editingProfile = .new()
+    }
+
+    func beginEditingSelectedProfile() {
+        guard let p = profiles.selected else { return beginAddingProfile() }
+        profileError = nil
+        editingProfile = ProfileDraft(editing: p)
+    }
+
+    /// シートの確認を通った値を保存する。
+    func commitProfile(_ profile: ConnectionProfile) {
+        do {
+            try profiles.save(profile)
+            append("接続先を保存しました: \(profile.name) — \(profile.destinationLabel)")
+            profileError = nil
+        } catch {
+            profileError = "\(error)"
+            append("FAILED 接続先を保存できませんでした: \(error)")
+        }
+        applyIdleState()
+    }
+
+    func removeSelectedProfile() {
+        guard let p = profiles.selected else { return }
+        profiles.remove(id: p.id)
+        append("接続先を削除しました: \(p.name)")
+        applyIdleState()
+    }
+
+    func select(_ profile: ConnectionProfile) {
+        profiles.select(id: profile.id)
+        append("接続先を選択: \(profile.name) — \(profile.destinationLabel)")
+        applyIdleState()
     }
 
     // MARK: - 主アクション
@@ -119,11 +163,10 @@ final class SessionCoordinator: ObservableObject {
             // `presentation.actionEnabled == false` の過渡状態。押せない。
             break
         case .notConfigured:
-            // 契約上は NE の有無と無関係に到達しうる状態（`reachableWithoutNetworkExtension`
-            // は true）。ただし**このアプリでは到達しない**: 接続先は `DefaultEndpoint` の
-            // 定数で常に埋まっており、凍結面のミューテータに `.notConfigured` を作るものが
-            // 1 つも無い。接続先を登録する画面が生えたらここがその入口になる。
-            break
+            // ★ 2026-08-29 に**到達可能になった**（接続先が保存制になったので、
+            //   一覧が空になりうる）。契約の `actionTitle` は「セットアップ」なので、
+            //   意味は「接続先を登録する画面を開く」。
+            beginAddingProfile()
         case .configBlocked, .armed, .reconnecting, .autoConnectDisabledByLoopGuard:
             // NetworkExtension が無いこのビルドでは到達しない
             // （`TunnelUIState.reachableWithoutNetworkExtension` が false の集合）。
@@ -141,13 +184,19 @@ final class SessionCoordinator: ObservableObject {
     // MARK: - 接続
 
     func requestConnect() {
-        guard effectiveServerName() != nil else {
-            store.failed(.cannotReachServer(detail: "ホスト名か SNI が不正です"))
+        guard let profile = profiles.selected else {
+            // 一覧が空 = 未設定。**失敗として描かない**（壊れてはいない）。
+            store.noProfiles()
+            append("接続先が登録されていません。")
+            return
+        }
+        guard effectiveServerName(of: profile) != nil else {
+            store.failed(.cannotReachServer(detail: "接続先の名前が不正です"))
             return
         }
         // ★ 同意フローは無くなった（2026-08-29）。PAP を型から消したので、
         //   平文を送る可能性が無く、人に同意を求める理由も無い。
-        startSession()
+        startSession(profile)
     }
 
     func disconnect() {
@@ -158,50 +207,39 @@ final class SessionCoordinator: ObservableObject {
         }
     }
 
-    /// SNI（= `TLSEndpoint.serverName`）。同意はこの名前に紐づく。
-    func effectiveServerName() -> String? {
-        let override = sni.trimmingCharacters(in: .whitespaces)
-        return try? TLSEndpoint.resolveServerName(
-            host: host.trimmingCharacters(in: .whitespaces),
-            sniOverride: override.isEmpty ? nil : override)
+    /// TLS で実際に検証される名前（= `TLSEndpoint.serverName`）。
+    /// 画面の「接続先」に出しているのと**同じ値**でなければならない。
+    func effectiveServerName(of profile: ConnectionProfile) -> String? {
+        try? TLSEndpoint.resolveServerName(
+            host: profile.host,
+            sniOverride: profile.sni.isEmpty ? nil : profile.sni)
     }
 
-    private func startSession() {
-        guard let portNumber = Int(port.trimmingCharacters(in: .whitespaces)),
-              portNumber > 0, portNumber <= 65_535 else {
-            store.failed(.cannotReachServer(detail: "ポート番号が不正です"))
-            return
-        }
-        let user = username.trimmingCharacters(in: .whitespaces)
-        guard !user.isEmpty else {
-            store.failed(.unexpected(detail: "ユーザー名が空です"))
-            return
-        }
+    private func startSession(_ profile: ConnectionProfile) {
         // ★ パスワードはこのアプリでは扱えない。拡張は root で動くので System
         //   キーチェーンを読み、アプリはサンドボックス下の非 root なのでそこに書けない。
-        //   導入は一度だけ `sudo build/sstpcred --install --user <name>`。
-        //   だから passwordSource の選択はここでは使わない（UI 側に注意書きを出す）。
-        typedPassword = ""
-
+        //   導入は一度だけ `sudo ./build/sstpcred --install --user <name>`
+        //   （プロファイル登録時のダイアログがこのコマンドを出す）。
         ladder = []
         establishedAt = nil
         echoCount = 0
         store.beginConnecting(stage: .tls)
-        let sniOverride = sni.trimmingCharacters(in: .whitespaces)
-        append("接続開始 \(host):\(portNumber) auth=\(auth.rawValue) routes=\(routesMode)")
+        append("接続開始 \(profile.name) — \(profile.destinationLabel) "
+               + "auth=\(profile.auth.rawValue) routes=\(routesMode)")
         append("資格情報は System キーチェーン (\(VPNCredentialStore.service)) から拡張が読みます。")
 
         let endpoint = TunnelController.Endpoint(
-            host: host.trimmingCharacters(in: .whitespaces),
-            port: portNumber,
-            sni: sniOverride,
-            username: user,
-            auth: auth,
+            host: profile.host,
+            port: profile.port,
+            sni: profile.sni,
+            username: profile.username,
+            auth: profile.auth,
             routes: routesMode)
 
         reachedConnected = false
-        // ★ 前回の理由を消す。消さないと古い失敗が今回の理由として出る。
-        ProviderStatusChannel.clear()
+        // ★ 前回のセッションの記録を消す。消さないと古いアドレス／古い失敗理由が
+        //   今回のものとして画面に出る。
+        tunnel.clearProviderStatus()
         startStatusSync()
         Task { [weak self] in
             guard let self else { return }
@@ -244,36 +282,41 @@ final class SessionCoordinator: ObservableObject {
         case .connected:
             reachedConnected = true
             if establishedAt == nil { establishedAt = .now }
-            // ★ `routed` は `routes == "all"` のときだけ true。`vpn-subnet` では
-            //   VPN 内部レンジしか通らないので、見出しで「接続済み」と言い切ると
-            //   過大主張になる。詳細行に実際の経路モードが出る。
-            store.established(address: "—（拡張が保持）",
+            // ★ アドレスと実際に入った経路は**拡張のプロセス内にしかない**ので、
+            //   `sendProviderMessage` で問い合わせた実測値を使う（`TunnelController`）。
+            //   届いていなければ「不明」と言う — 範囲を捏造しない
+            //   （画面に出した範囲を利用者は確かめる手段を持たない）。
+            store.established(address: tunnel.assignedAddress ?? "不明（拡張から未受信）",
                               dns: [],
-                              routed: tunnel.isRouted)
+                              scope: tunnel.routeScope)
         case .disconnecting:
             store.beginDisconnecting()
         case .disconnected:
             guard lastSyncedStatus != nil, lastSyncedStatus != .disconnected else { break }
             if reachedConnected {
                 // 接続していたものが切れた/切った → 未接続へ戻るのが正しい。
+                // ただし接続先が消えていたら「未設定」（`applyIdleState` が判断する）。
                 store.finished()
+                applyIdleState()
                 append("未接続に戻りました。")
             } else {
                 // ★ 一度も connected に到達せずに戻った = **失敗**。
                 //   ここで `finished()`（未接続）にすると、原因も出さずに
                 //   「押したけど何も起きなかった」ように見える。それは黙った失敗。
                 //   理由は拡張のプロセス内にしかないので、読み方を文言で示す。
-                // ★ 理由は拡張のプロセス内にしかないので、共有 App Group 経由で受け取る。
-                //   受け取れなければ**知らないと言う**。適当なエラーコードで埋めると
-                //   誤誘導する（実測: 「サーバ側で SSTP が有効か確認してください」と出た）。
-                if let f = ProviderStatusChannel.lastFailure() {
-                    store.failed(.unexpected(detail: f.reason))
-                    append("接続に失敗しました: \(f.reason)")
+                // ★ 理由は拡張のプロセス内にしかない。渡す経路は 2 つ潰したうえで
+                //   「root が group container 内のファイルへ書く」に落ち着いた
+                //   （UserDefaults は /var/root 配下・`sendProviderMessage` は未達。
+                //   どちらも実測）。読めなければ**知らないと言う**。
+                //   適当なエラーコードで埋めると誤誘導する
+                //   （実測: 「サーバ側で SSTP が有効か確認してください」と出た）。
+                if let reason = tunnel.providerFailureReason {
+                    store.failed(.unexpected(detail: reason))
+                    append("接続に失敗しました: \(reason)")
                 } else {
                     store.failed(.unexpected(detail:
                         "connected に到達せず切断されました。理由は拡張のログにあります"))
-                    append("接続に失敗しました（理由を取得できませんでした）。")
-                    append("拡張側の理由は次で読めます:")
+                    append("接続に失敗しました（理由を受け取れませんでした）。")
                     append("  log show --last 5m --predicate 'subsystem == \"com.ratrun.sstpclient.tunnel\"' --style compact")
                 }
             }
@@ -294,12 +337,11 @@ final class SessionCoordinator: ObservableObject {
             advanceIfConnecting(.ipcp)
         case .ipcpOpened(let address, let dns):
             establishedAt = ContinuousClock.now
-            // ★ routed: false を固定する。このビルドには NetworkExtension の
-            //   packet tunnel provider も utun も無いので、システムのトラフィックは
-            //   このセッションを通らない。true になる条件はただ 1 つ:
-            //   **NE プロバイダが utun を上げ、そこへ既定経路を差すこと**。
-            //   トグルは作らない（嘘をつける余地を UI に残さないため）。
-            store.established(address: address, dns: dns, routed: false)
+            // ★ 経路の範囲は**いま選ばれているモードと払い出しアドレス**から組む。
+            //   ここは driver を直に回す経路（現在の GUI は NE 経由なので通らない）。
+            //   固定値を書き込むと、経路を変えても表示が変わらない嘘になる。
+            store.established(address: address, dns: dns,
+                              scope: RouteScope(mode: routesMode, assignedAddress: address))
             store.updateLiveness(livenessSample())
         case .callConnectedSent:
             store.updateLiveness(livenessSample())

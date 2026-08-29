@@ -33,10 +33,13 @@ final class SecretExposureTests: XCTestCase {
     private static var statesCarryingTheSentinel: [(label: String, state: TunnelUIState)] {
         var out: [(String, TunnelUIState)] = [
             ("configBlocked(reason:)", .configBlocked(reason: sentinel)),
-            ("sessionEstablished(routed:false)",
-             UIFixtures.established(routed: false, address: sentinel, dns: [sentinel])),
-            ("sessionEstablished(routed:true)",
-             UIFixtures.established(routed: true, address: sentinel, dns: [sentinel])),
+            ("sessionEstablished(scope:subnet)",
+             UIFixtures.established(scope: UIFixtures.subnetScope,
+                                    address: sentinel, dns: [sentinel])),
+            ("sessionEstablished(scope:all)",
+             UIFixtures.established(scope: .all, address: sentinel, dns: [sentinel])),
+            ("sessionEstablished(scope:none)",
+             UIFixtures.established(scope: .noRoutes, address: sentinel, dns: [sentinel])),
         ]
         for f in UIFixtures.allErrors(detail: sentinel) {
             out.append(("failed(.\(f.caseName))", .failed(f.error)))
@@ -52,8 +55,8 @@ final class SecretExposureTests: XCTestCase {
     /// サーバ応答（や誤って入れられた秘密）が画面に常時表示される。
     func testNoRenderedTitleOrSymbolOrActionTitleEverEchoesCallerSuppliedText() {
         let cases = Self.statesCarryingTheSentinel
-        // 観測の床: 16 面（configBlocked + established×2 + エラー 13）を実際に流したこと。
-        XCTAssertEqual(cases.count, 16, "sentinel を流す面が減っている: \(cases.map(\.label))")
+        // 観測の床: 17 面（configBlocked + established×3 + エラー 13）を実際に流したこと。
+        XCTAssertEqual(cases.count, 17, "sentinel を流す面が減っている: \(cases.map(\.label))")
 
         for c in cases {
             let p = TunnelCopy.present(c.state)
@@ -85,9 +88,9 @@ final class SecretExposureTests: XCTestCase {
     /// アドレスと DNS は detail にそのまま出る。**仕様である**（ユーザーが確認する情報）。
     /// ゆえに: 呼び出し側は address / dns に秘密を入れてはならない。
     func testTheDetailLineEchoesTheAddressAndDNSVerbatimSoCallersMustNotPutSecretsThere() {
-        for routed in [true, false] {
+        for scope in [RouteScope.all, UIFixtures.subnetScope, .noRoutes] {
             let p = TunnelCopy.present(
-                UIFixtures.established(routed: routed, address: Self.sentinel,
+                UIFixtures.established(scope: scope, address: Self.sentinel,
                                        dns: [Self.sentinel]))
             XCTAssertTrue(p.detail.contains(Self.sentinel),
                           "address / dns が detail に出ていない（契約が変わったなら "
@@ -138,7 +141,7 @@ final class SecretExposureTests: XCTestCase {
         let props = try ContractSource.declaredStoredPropertyNames(ofStruct: "TunnelSnapshot",
                                                                   in: source)
         XCTAssertEqual(props, ["phase", "address", "dns", "establishedAtWall",
-                               "liveness", "lastError", "routed"],
+                               "liveness", "lastError", "scope"],
                        "TunnelSnapshot のフィールドが変わった: \(props)")
 
         let secretish = ["password", "secret", "passphrase", "token", "credential", "pin"]
@@ -180,12 +183,13 @@ final class SecretExposureTests: XCTestCase {
             ofStruct: "Empty", in: "public struct Empty {\n    public init() {}\n}"))
     }
 
-    /// 詳細行は複数行になりうる（未ルーティングの説明が改行で足される）が、
+    /// 詳細行は複数行になりうる（経路の範囲の説明が改行で足される）が、
     /// タイトルは 1 行のまま。改行を挟んで秘密をタイトル行に押し出す経路が無いこと。
     func testASentinelWithNewlinesCannotBeSmuggledIntoTheTitleLine() {
         let nasty = "\(Self.sentinel)\n\(Self.sentinel)"
         for state in [TunnelUIState.configBlocked(reason: nasty),
-                      UIFixtures.established(routed: false, address: nasty, dns: []),
+                      UIFixtures.established(scope: UIFixtures.subnetScope,
+                                             address: nasty, dns: []),
                       .failed(.cannotReachServer(detail: nasty))] {
             let p = TunnelCopy.present(state)
             XCTAssertFalse(p.title.contains("\n"), "タイトルに改行が入った: \(p.title)")

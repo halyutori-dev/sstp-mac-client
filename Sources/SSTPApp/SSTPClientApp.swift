@@ -18,6 +18,15 @@ struct SSTPClientApp: App {
 
     /// `openWindow(id:)` の宛先。メニューバーから開き直すために必要。
     static let mainWindowID = "sstp.main"
+    /// 設定画面。
+    ///
+    /// ★ SwiftUI の `Settings { }` シーンを一度使ったが**やめた**。
+    ///   `showSettingsWindow:` を送ると `sendAction` は true を返すのに、
+    ///   窓が 1 つも増えなかった（実測）。「効いた」と嘘の成功が返る面は、
+    ///   実装者が画面を一度も見られないまま出荷する経路になる。
+    ///   自分で開ける `WindowGroup` にして、⌘, と「設定…」メニューは
+    ///   `CommandGroup(replacing: .appSettings)` で自分で用意する。
+    static let settingsWindowID = "sstp.settings"
 
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
@@ -33,17 +42,43 @@ struct SSTPClientApp: App {
 
     var body: some Scene {
         WindowGroup(id: Self.mainWindowID) {
-            MainWindowView(store: store, coordinator: coordinator, installer: installer)
+            MainWindowView(store: store, coordinator: coordinator,
+                           installer: installer, profiles: coordinator.profiles)
                     .task {
                         // ★ 起動時に実インストール状態を問い合わせる。
                         //   やらないと入っているのに「未インストール」と表示し続ける。
                         installer.refreshInstalledState()
+                        // 検証用: 設定画面を開いた状態で起動する。
+                        //   `SettingsLink` はクリックしないと開かず、実装者は
+                        //   クリックできない（Accessibility 権限が無い）。開ける穴が
+                        //   無いと**設定画面は一度も見られないまま出荷される**。
+                        // 検証用: シートを開いた状態で起動する（クリックできないため）。
+                        if CommandLine.arguments.contains("--ui-sheet")
+                            || CommandLine.arguments.contains("--ui-sheet-credential") {
+                            coordinator.beginAddingProfile()
+                            if var draft = coordinator.editingProfile {
+                                draft.name = "社内 VPN"
+                                draft.host = "vpn.example.com"
+                                draft.username = "test"
+                                coordinator.editingProfile = draft
+                            }
+                        }
                         coordinator.tunnel.startPolling()
                         await coordinator.tunnel.pollOnce()
                     }
         }
         .defaultSize(width: 560, height: 700)
         .windowResizability(.contentMinSize)
+
+        // ★ システム拡張の設定はここ（⌘, か「SSTP Client > 設定…」）。
+        //   主画面には状態の 1 行だけ残す。一度きりの導入作業を接続操作の周りに
+        //   常駐させない（利用者の要求）。
+        WindowGroup(id: Self.settingsWindowID) {
+            SettingsView(installer: installer)
+        }
+        .defaultSize(width: 560, height: 440)
+        .windowResizability(.contentMinSize)
+        .commands { SettingsCommand() }
 
         MenuBarExtra {
             MenuBarContentView(store: store, coordinator: coordinator)
@@ -54,6 +89,21 @@ struct SSTPClientApp: App {
             //       状態ごとに違うので、状態は依然として見分けられる。
             Image(systemName: store.presentation.symbol)
                 .foregroundStyle(store.presentation.warns ? Color.orange : Color.primary)
+        }
+    }
+}
+
+/// 「設定…」メニュー項目と ⌘, を自分で用意する。
+/// `CommandGroup(replacing: .appSettings)` なので、位置は macOS の標準どおり
+/// （アプリメニューの中）になる。
+struct SettingsCommand: Commands {
+
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button("設定…") { openWindow(id: SSTPClientApp.settingsWindowID) }
+                .keyboardShortcut(",", modifiers: .command)
         }
     }
 }

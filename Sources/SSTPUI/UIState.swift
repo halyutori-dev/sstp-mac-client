@@ -133,6 +133,69 @@ public enum TunnelUIError: Sendable, Equatable {
     }
 }
 
+// MARK: - 経路の範囲（どこまでがトンネルを通るか）
+
+/// セッションが確立しているときに、**この Mac のどの通信がトンネルを通るか**。
+///
+/// ★ 2026-08-29 に `routed: Bool` から差し替えた。利用者の指摘:
+///   経路を「VPN 内部のみ」にした健全なセッションを、UI は
+///   「セッション確立（未ルーティング）」＋ 警告色 ＋ 破損を示すアイコンで描いていた。
+///   **全通信をトンネルへ通さない構成は、利用者が望んで選ぶ正常な構成**なので、
+///   これは「動いているものを壊れているように見せる」嘘だった。
+///   （逆向きの嘘 —「通っていないのに接続済み」— を塞いだ結果の行き過ぎ。）
+///
+///   真偽値では「すべて」と「10.255.0.0/16 のみ」を区別できない。区別できない型は
+///   区別できない表示しか作れないので、型を変えた。
+public enum RouteScope: Sendable, Equatable {
+    /// 全通信がトンネルを通る（DNS も）。
+    case all
+    /// この範囲宛の通信だけがトンネルを通る。`cidr` は**実際に入っている経路**。
+    case subnet(cidr: String)
+    /// 経路を張っていない（配線の確認用）。トンネルはあるが、どの通信も通らない。
+    ///
+    /// ★ `none` という名前にしてはならない。`RouteScope?` を switch すると
+    ///   `case .none` が **`Optional.none`（= nil）として解決される**ので、
+    ///   「どの通信も通らない」の枝が黙って実行されなくなる（コンパイラの警告で発覚）。
+    ///   名前で衝突を消す。
+    case noRoutes
+
+    /// 範囲が導けなかったときに `subnet` が名乗る文字列。
+    /// **適当な CIDR を捏造しない**ための明示的な値。
+    public static let unknownRange = "範囲不明"
+
+    /// 見出しと詳細に出す語。**必ず範囲が読める**こと。
+    public var label: String {
+        switch self {
+        case .all:              return "すべて"
+        case .subnet(let cidr): return "\(cidr) のみ"
+        case .noRoutes:         return "経路なし"
+        }
+    }
+
+    /// 「この Mac の全通信がトンネルを通る」の唯一の判定。
+    public var carriesAllTraffic: Bool {
+        if case .all = self { return true }
+        return false
+    }
+
+    /// 構成のモード文字列と、拡張が払い出されたアドレスから組む。
+    ///
+    /// * アドレスが未知・不正なら `subnet(cidr: unknownRange)` — 範囲を捏造しない。
+    /// * 未知のモードは `RoutePlan.Mode.resolve` の fail-closed に従い subnet 側
+    ///   （壊れた構成で全通信を吸わない）。
+    public init(mode: String?, assignedAddress: String?) {
+        switch RoutePlan.Mode.resolve(mode) {
+        case .all:
+            self = .all
+        case .none:
+            self = .noRoutes
+        case .vpnSubnet:
+            let cidr = assignedAddress.flatMap(RoutePlan.subnetCIDR(forAssignedAddress:))
+            self = .subnet(cidr: cidr ?? Self.unknownRange)
+        }
+    }
+}
+
 // MARK: - 状態（11 case）
 
 public enum TunnelUIState: Sendable, Equatable {
@@ -151,7 +214,7 @@ public enum TunnelUIState: Sendable, Equatable {
     /// SwiftUI が等価性で差分を取ると無駄な再描画が回り続ける。表示にも使っていない。
     /// 「いつから接続中か」が要るなら `TunnelSnapshot.establishedAtWall` を直接読むこと。
     case sessionEstablished(address: String, dns: [String],
-                            liveness: LivenessBadge, routed: Bool)
+                            liveness: LivenessBadge, scope: RouteScope)
     case reconnecting(attempt: Int, of: Int)
     case disconnecting
     case autoConnectDisabledByLoopGuard
@@ -181,6 +244,11 @@ public struct TunnelSnapshot: Sendable, Equatable {
 
     public enum Phase: Sendable, Equatable {
         case loading
+        /// 接続先が 1 件も保存されていない。**`idle`（未接続）とは別**。
+        /// 未接続として描くと、押しても宛先の無い接続を試すボタンが出る。
+        /// 契約側の `TunnelUIState.notConfigured` は最初からあったが、
+        /// 接続先が定数だった時代は到達する経路が無かった（2026-08-29 に到達可能化）。
+        case notConfigured
         case idle
         case connecting(ConnectingStage)
         case established
@@ -195,8 +263,9 @@ public struct TunnelSnapshot: Sendable, Equatable {
     public var establishedAtWall: Date?
     public var liveness: LivenessSample
     public var lastError: TunnelUIError?
-    /// システムのトラフィックがトンネルを通っているか。NE が無いビルドでは常に false。
-    public var routed: Bool
+    /// この Mac のどの通信がトンネルを通るか。**真偽値では「すべて」と
+    /// 「10.255.0.0/16 のみ」を区別できない**ので、範囲そのものを運ぶ。
+    public var scope: RouteScope
 
     public init(phase: Phase = .loading,
                 address: String? = nil,
@@ -204,14 +273,14 @@ public struct TunnelSnapshot: Sendable, Equatable {
                 establishedAtWall: Date? = nil,
                 liveness: LivenessSample = LivenessSample(),
                 lastError: TunnelUIError? = nil,
-                routed: Bool = false) {
+                scope: RouteScope = .noRoutes) {
         self.phase = phase
         self.address = address
         self.dns = dns
         self.establishedAtWall = establishedAtWall
         self.liveness = liveness
         self.lastError = lastError
-        self.routed = routed
+        self.scope = scope
     }
 }
 
@@ -225,6 +294,7 @@ public enum TunnelUIReducer {
                             now: ContinuousClock.Instant) -> TunnelUIState {
         switch s.phase {
         case .loading:               return .loading
+        case .notConfigured:         return .notConfigured
         case .idle:                  return .off
         case .connecting(let stage): return .connecting(stage: stage)
         case .disconnecting:         return .disconnecting
@@ -245,7 +315,7 @@ public enum TunnelUIReducer {
             return .sessionEstablished(address: s.address ?? "-",
                                        dns: s.dns,
                                        liveness: badge,
-                                       routed: s.routed)
+                                       scope: s.scope)
         }
     }
 }
@@ -278,18 +348,35 @@ public struct TunnelPresentation: Sendable, Equatable {
 
 public enum TunnelCopy {
 
-    /// routed == false のときタイトルに必ず含まれる印。テストがこの文字列で嘘を検出する。
-    public static let unroutedMarker = "未ルーティング"
-
-    /// routed == false のときの説明。トンネルが「ある」ことと「使われている」ことの差を書く。
+    /// セッション確立の見出し。**必ず経路の範囲を含む。**
     ///
-    /// ★ 2026-08-29 に文言を訂正した。以前は「経路を張るには NetworkExtension が
-    ///   必要です」と書いていたが、**NetworkExtension は既に入って動いている**。
-    ///   routed == false の実際の理由は**経路の設定**（既定は VPN 内部レンジのみ）。
-    ///   原因を別のものに帰する文言は、利用者を間違った対処へ誘導する。
-    public static let unroutedExplanation =
-        "SSTP セッションは確立しています。ただし現在の経路設定では、"
-        + "この Mac の通常の通信はトンネルを通りません（経路を「すべて」にすると通ります）。"
+    /// ★ 2026-08-29、利用者の指摘で「セッション確立（未ルーティング）」を廃止した。
+    ///   `未ルーティング` は「VPN 内部のみ」という**正常な構成**を故障のように見せていた。
+    ///   いまは範囲そのものを名乗る:
+    ///     セッション確立（すべて） / セッション確立（10.255.0.0/16 のみ） /
+    ///     セッション確立（経路なし）
+    ///   範囲を書かない見出し（例「接続済み」だけ）は、どこまで守られているかを隠す。
+    public static func establishedTitle(_ scope: RouteScope) -> String {
+        "セッション確立（\(scope.label)）"
+    }
+
+    /// 何が実際に通るのかの説明。範囲ごとに違う事実を書く
+    /// （「経路の設定を見てください」だけでは対処に繋がらない）。
+    ///
+    /// ★ 原因を **NetworkExtension の不在に帰してはならない**。拡張は入って動いている
+    ///   （`systemextensionsctl` が `[activated enabled]`、utun 経由で ping が往復する）。
+    ///   原因を取り違えた文言は、利用者を間違った対処に時間を使わせる。
+    public static func scopeExplanation(_ scope: RouteScope) -> String {
+        switch scope {
+        case .all:
+            return "この Mac の通信はすべてトンネルを通ります（DNS も含む）。"
+        case .subnet(let cidr):
+            return "\(cidr) 宛の通信だけがトンネルを通ります。"
+                 + "その他の通信は今までどおりです（経路を「すべて」にすると全部通ります）。"
+        case .noRoutes:
+            return "経路を張らない設定なので、どの通信もトンネルを通りません（配線の確認用）。"
+        }
+    }
 
     public static func present(_ state: TunnelUIState) -> TunnelPresentation {
         switch state {
@@ -323,20 +410,25 @@ public enum TunnelCopy {
                          symbol: "arrow.triangle.2.circlepath",
                          actionTitle: "中止", actionEnabled: true, warns: false)
 
-        case .sessionEstablished(let address, let dns, let liveness, let routed):
+        case .sessionEstablished(let address, let dns, let liveness, let scope):
             var detail = "アドレス \(address)"
             if !dns.isEmpty { detail += " / DNS \(dns.joined(separator: ", "))" }
             detail += " / \(liveness.rawValue)"
-            if !routed { detail += "\n" + unroutedExplanation }
+            detail += "\n" + scopeExplanation(scope)
             return .init(
-                title: routed ? "接続済み" : "セッション確立（\(unroutedMarker)）",
+                title: establishedTitle(scope),
                 detail: detail,
-                // routed の真偽でアイコンも変える。同じ錠アイコンで両方を描いたら嘘になる。
-                symbol: routed ? "lock.fill" : "lock.trianglebadge.exclamationmark",
+                // ★ all と subnet は**どちらも正常**なので同じ健全なアイコン。
+                //   none だけ違う。何も通らないのに同じ錠で描いたら嘘になる。
+                symbol: scope == RouteScope.noRoutes
+                    ? "lock.trianglebadge.exclamationmark" : "lock.fill",
                 actionTitle: "切断", actionEnabled: true,
-                // 応答途絶は警告。未ルーティングも警告（動く VPN と誤認させない）。
-                // unknown / unverifiable は警告にしない。
-                warns: liveness == .noResponse || !routed)
+                // ★ 警告する理由は 2 つだけ:
+                //   * 応答途絶（死活オラクルが黙った）
+                //   * 経路なし（トンネルはあるが、どの通信も通らない）
+                //   **「VPN 内部のみ」は警告しない** — 利用者が選ぶ正常な構成であり、
+                //   ここを警告にしていたのが利用者が報告した欠陥そのもの。
+                warns: liveness == .noResponse || scope == RouteScope.noRoutes)
 
         case .reconnecting(let attempt, let total):
             return .init(title: "再接続中", detail: "\(attempt) 回目 / 最大 \(total) 回",

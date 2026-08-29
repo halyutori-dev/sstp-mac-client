@@ -51,6 +51,12 @@ public enum ProviderMessage {
         case ping = 2
     }
 
+    // ★ 「いまの状態を問い合わせる」type を一度足したが**削除した**。
+    //   `sendProviderMessage` はこのシステム拡張には届かない（実測: `connecting` でも
+    //   `connected` でも completion は nil で返り、拡張側の `handleAppMessage` の
+    //   ログ行が一度も出ない）。届かない経路を型として残すと、次に読む人が
+    //   「使える経路がある」と誤解する。動く経路は `ProviderStatusFile`。
+
     /// 資格情報メッセージを組む。`secret` は呼び出し側の所有物で、ここでは複製しない。
     public static func encodeCredential(username: String, secret: [UInt8]) throws -> [UInt8] {
         let user = Array(username.utf8)
@@ -99,6 +105,7 @@ public enum ProviderMessage {
         guard declared == bytes.count else {
             throw ProviderMessageError.lengthMismatch(declared: declared, actual: bytes.count)
         }
+        // 秘密を含まない type は、ここで確定して返す（下の非空検査に掛けない）。
         if kind == .ping {
             return Decoded(kind: .ping, username: "", secret: [])
         }
