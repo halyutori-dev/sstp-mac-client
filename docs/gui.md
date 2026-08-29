@@ -193,3 +193,30 @@ sudo security delete-generic-password -s com.ratrun.sstpclient.vpn /Library/Keyc
 
 どれも取れなければ**認証へ進まずに失敗する**。「資格情報が無い」を「認証不要」に
 読み替えない（fail-closed）。
+
+### 実測で判明: `security add-generic-password` では argv を避けられない
+
+`-w` は **必ず次のトークンを値として食う**。実測:
+
+```
+security add-generic-password -a probe -s SVC -w -U -A <keychain>
+→ 保存された長さ: 2      （"-U" が値になった）
+```
+
+対話プロンプトにするには `-w` を最後に置く必要があるが、System キーチェーンの指定は
+位置引数で最後なので**両立しない**（後ろに置くと Usage エラー）。
+`-w "$PW"` と書けば動くが、パスワードが argv に出る（`ps` と履歴）。
+
+⇒ 専用の管理ツール `sstpcred` を用意した。端末からエコーなしで読み、
+Security API で System キーチェーンへ直接書く。argv にもファイルにも履歴にも出さない。
+
+```
+swift build -c release --product sstpcred
+sudo .build/release/sstpcred --install --user test    # パスワードは対話で聞かれる
+sudo .build/release/sstpcred --verify  --user test    # 存在と長さだけ表示
+sudo .build/release/sstpcred --remove  --user test
+.build/release/sstpcred --selftest                   # API 経路の自己検査（root 不要）
+```
+
+`--install` は 4 バイト未満を**拒否する**（"-U" のような取り違えを黙って保存しないため）。
+保存後に読み戻して長さの一致まで確認する（「保存できた」と「読み戻せる」は別）。

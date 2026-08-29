@@ -282,8 +282,11 @@ done
 MACOS_ENTRIES=$(find "$APP/Contents/MacOS" -type f | wc -l | tr -d ' ')
 [ "$MACOS_ENTRIES" = "1" ] && ok "Contents/MacOS holds exactly one file" \
                            || bad "Contents/MacOS holds $MACOS_ENTRIES files (expected 1)"
-STRAY=$(find "$APP" -name '*sstpctl*' -print | wc -l | tr -d ' ')
-[ "$STRAY" = "0" ] && ok "no sstpctl anywhere in the bundle" || bad "$STRAY sstpctl artefact(s)"
+# 開発用 CLI と管理ツールは製品バンドルに入れない。
+for TOOL in sstpctl sstpcred; do
+  STRAY=$(find "$APP" -name "*$TOOL*" -print | wc -l | tr -d ' ')
+  [ "$STRAY" = "0" ] && ok "no $TOOL anywhere in the bundle" || bad "$STRAY $TOOL artefact(s)"
+done
 
 if [ "$MODE" = "devid" ]; then
   [ -f "$APP/Contents/embedded.provisionprofile" ] && ok "app に embedded.provisionprofile あり" \

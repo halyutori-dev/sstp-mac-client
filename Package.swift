@@ -12,6 +12,9 @@ let package = Package(
         .library(name: "SSTPUI", type: .static, targets: ["SSTPUI"]),
         // 開発専用の CLI ハーネス。製品バンドルには入れない（W3-1 の pin で強制）。
         .executable(name: "sstpctl", targets: ["sstpctl"]),
+        // System キーチェーンに拡張用の資格情報を置く管理ツール。root で実行する。
+        // 製品バンドルには入れない（sstpctl と同じ扱い）。
+        .executable(name: "sstpcred", targets: ["sstpcred"]),
         // GUI 本体。`scripts/build-app.sh` が .app バンドルに包む。
         .executable(name: "SSTPApp", targets: ["SSTPApp"]),
         // NetworkExtension のシステム拡張。バンドルへ入れる際に
@@ -24,6 +27,8 @@ let package = Package(
                 swiftSettings: [.swiftLanguageMode(.v6)]),
         .executableTarget(name: "sstpctl", dependencies: ["SSTPCore"],
                           swiftSettings: [.swiftLanguageMode(.v6)]),
+        .executableTarget(name: "sstpcred",
+                          swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "SSTPApp", dependencies: ["SSTPCore", "SSTPUI"],
                           swiftSettings: [.swiftLanguageMode(.v6)]),
         // SSTPCore に依存する。プロトコルのロジックは v6 の SSTPCore 側に置き、
