@@ -24,17 +24,52 @@ protocol ProfileStorage: AnyObject {
     func write(_ data: Data)
 }
 
-/// 本番の保存先。アプリ自身の `UserDefaults`（サンドボックス内のコンテナ）。
-/// 拡張はここを読まない — 拡張が必要な値は `providerConfiguration` で渡す。
+/// 本番の保存先。**App Group コンテナ内のファイル**。
+///
+/// ★ `UserDefaults` は 2 通り試して両方落ちた（2026-08-29 実測）:
+///
+///   1. `UserDefaults.standard` — サンドボックス下なのに cfprefsd がドメインを
+///      コンテナ無しで解決し、`~/Library/Preferences/com.ratrun.sstpclient.plist`
+///      へ書こうとして拒否される。ログにそのまま出る:
+///        CFPrefsPlistSource<…> (Domain: com.ratrun.sstpclient, …,
+///          Container: (null), …): Path not accessible
+///   2. `UserDefaults(suiteName: <App Group>)` — プロセスを跨ぐと消える。
+///
+///   どちらも症状が最悪だった: 書き込みは例外を出さず、**同じプロセス内では読める**
+///   （cfprefsd がプロセス内にキャッシュを持つので、書いた直後の読み戻しも成功する）。
+///   消えるのはプロセスを跨いだときだけ。しかも初回起動で種を 1 件入れる実装なので、
+///   一覧は常に「1 件」に見えて**種が失敗を隠していた**。
+///
+///   ⇒ cfprefsd に頼らず、コンテナ内のファイルへ自分で書く。App Group コンテナは
+///     containermanagerd が明示的に許可している（ログ: "Requestor's signature allows
+///     it to access a TCC-protected group container"）。ファイルなら
+///     書けたかどうかを**自分で確かめられる**。
 @MainActor
-final class UserDefaultsProfileStorage: ProfileStorage {
-    static let key = "connectionProfiles.v1"
-    private let defaults: UserDefaults
+final class GroupContainerFileStorage: ProfileStorage {
 
-    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    static let fileName = "connection-profiles.v1.json"
 
-    func read() -> Data? { defaults.data(forKey: Self.key) }
-    func write(_ data: Data) { defaults.set(data, forKey: Self.key) }
+    private let url: URL?
+
+    init(group: String = ProfileStoreObject.appGroup) {
+        self.url = FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: group)?
+            .appendingPathComponent(Self.fileName)
+    }
+
+    /// 実際の保存先（検証で見たいので公開する）。
+    var path: String { url?.path ?? "(コンテナが取れない)" }
+
+    func read() -> Data? {
+        guard let url else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    /// temp + atomic rename。半分書けたものを次の起動で読まないため。
+    func write(_ data: Data) {
+        guard let url else { return }
+        try? data.write(to: url, options: [.atomic])
+    }
 }
 
 /// 検証用。実データに触れない。
@@ -48,6 +83,10 @@ final class InMemoryProfileStorage: ProfileStorage {
 
 @MainActor
 final class ProfileStoreObject: ObservableObject {
+
+    /// アプリと拡張が共有する App Group。プロファイルの保存先でもある
+    /// （`UserDefaults.standard` はサンドボックスで書けない。上の実測を参照）。
+    static let appGroup = "2U5G544JTD.com.ratrun.sstpclient"
 
     /// 初回起動で入れる 1 件。**この 1 件だけは実測済みの endpoint**
     /// （`scripts/live-session.sh` と同じ）。空の一覧から始めると、
@@ -68,7 +107,7 @@ final class ProfileStoreObject: ObservableObject {
 
     private let storage: ProfileStorage
 
-    init(storage: ProfileStorage = UserDefaultsProfileStorage(),
+    init(storage: ProfileStorage = GroupContainerFileStorage(),
          seedIfEmpty: Bool = true) {
         self.storage = storage
         load(seedIfEmpty: seedIfEmpty)
@@ -91,9 +130,27 @@ final class ProfileStoreObject: ObservableObject {
         persist()
     }
 
+    /// 保存し、**書けたことを読み直して確かめる**。
+    ///
+    /// ★ なぜ読み直すか: `UserDefaults` の書き込みは失敗しても例外を出さず、
+    ///   同じプロセス内では読めてしまう。プロセスを跨いだときだけ消える
+    ///   （実測で踏んだ。原因は `UserDefaults.standard` がサンドボックスで
+    ///   書けないこと）。しかも初回起動の種 1 件が「一覧は 1 件ある」という
+    ///   見た目を作るので、**壊れていても気づけない**。
+    ///   だから書いた直後に読み戻して、バイト列が一致することを確かめる。
+    ///   一致しなければ画面に理由を出す（黙って捨てない）。
     private func persist() {
         do {
-            storage.write(try profileSet.encoded())
+            let encoded = try profileSet.encoded()
+            storage.write(encoded)
+            guard let readBack = storage.read() else {
+                lastError = "接続先を保存できませんでした（書いた直後に読み戻せません）。"
+                return
+            }
+            guard readBack == encoded else {
+                lastError = "接続先の保存が一致しません（保存先が書き込みを受け付けていません）。"
+                return
+            }
             lastError = nil
         } catch {
             lastError = "接続先を保存できませんでした: \(error)"

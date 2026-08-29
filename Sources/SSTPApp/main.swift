@@ -43,6 +43,19 @@ for (flag, action) in [("--ui-connect", "connect"), ("--ui-disconnect", "disconn
     }
 }
 
+// `--profile-add` / `--profile-list` は**製品と同じ ProfileStoreObject** を通して
+// 保存と読み出しを行う。「保存できる」はプロセスを跨いで残ることなので、別プロセスで
+// 読み直せなければ保存できていない。初回起動の種 1 件が失敗を隠すのを防ぐ。
+if CommandLine.arguments.contains("--profile-add") {
+    ProfilePersistenceProbe.run(add: true)   // 内部で exit する
+}
+if CommandLine.arguments.contains("--profile-remove") {
+    ProfilePersistenceProbe.run(add: false)  // 内部で exit する
+}
+if CommandLine.arguments.contains("--profile-list") {
+    ProfilePersistenceProbe.run(add: false)  // 内部で exit する
+}
+
 // `--set-credential` はパスワードを **stdin から**受け取り、アプリのアクセスグループの
 // Keychain に入れ、その永続参照を VPN 構成に載せる。argv にもファイルにも出さない。
 if CommandLine.arguments.contains("--set-credential") {
