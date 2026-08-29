@@ -27,6 +27,16 @@ if CommandLine.arguments.contains("--activate-extension") {
     SystemExtensionActivationProbe.run()   // 内部で exit する
 }
 
+// `--ui-connect` / `--ui-disconnect` / `--ui-status` は **UI が通るのと同じ
+// `TunnelController`** を CLI から叩く。ボタンをクリックできない実装者が、
+// UI の配線そのものを実測するための入口（別経路で検証すると意味が無い）。
+for (flag, action) in [("--ui-connect", "connect"), ("--ui-disconnect", "disconnect"),
+                      ("--ui-status", "status")] {
+    if CommandLine.arguments.contains(flag) {
+        UIConnectProbe.run(action: action)   // 内部で exit する
+    }
+}
+
 // `--set-credential` はパスワードを **stdin から**受け取り、アプリのアクセスグループの
 // Keychain に入れ、その永続参照を VPN 構成に載せる。argv にもファイルにも出さない。
 if CommandLine.arguments.contains("--set-credential") {

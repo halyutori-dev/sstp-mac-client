@@ -429,7 +429,13 @@ step "拡張のバージョン（組んだ版 vs OS に入っている版）"
 BUILT_VER=$(plutil -extract CFBundleShortVersionString raw -o - "$SYSEX/Contents/Info.plist" 2>/dev/null)
 BUILT_BUILD=$(plutil -extract CFBundleVersion raw -o - "$SYSEX/Contents/Info.plist" 2>/dev/null)
 echo "  組んだ版   : $BUILT_VER/$BUILT_BUILD"
-INSTALLED=$(systemextensionsctl list 2>/dev/null | grep -F "$TUNNEL_ID" | head -1)
+# ★ `*` が付いた行が**有効な**版。`head -1` だと uninstall 待ちの古い版を拾い、
+#   「版が異なる」と誤報する（実測で踏んだ: 0.6.0 と 0.1.0 を比べていた）。
+INSTALLED=$(systemextensionsctl list 2>/dev/null | grep -F "$TUNNEL_ID" | grep -E "^\*" | head -1)
+if [ -z "$INSTALLED" ]; then
+  # 有効な版が無い（未インストール、または全て uninstall 待ち）。
+  INSTALLED=""
+fi
 if [ -n "$INSTALLED" ]; then
   INST_VER=$(printf '%s' "$INSTALLED" | sed -nE 's/.*\(([^)]*)\).*/\1/p')
   echo "  OS 側の版  : $INST_VER"

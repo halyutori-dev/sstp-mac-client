@@ -20,7 +20,9 @@ final class SystemExtensionInstaller: NSObject, ObservableObject {
 
     /// 拡張の bundle ID。Info.plist の `SSTPTunnelBundleIdentifier` と**同じ値**を
     /// ソースにも書かずに済むよう、バンドルから読む（2 箇所に書くとドリフトする）。
-    static var tunnelBundleIdentifier: String {
+    /// `nonisolated`: `Bundle.main` の読み取りだけなので隔離の外から呼んで安全。
+    /// デリゲート（nonisolated）から参照するため明示する。
+    nonisolated static var tunnelBundleIdentifier: String {
         Bundle.main.object(forInfoDictionaryKey: "SSTPTunnelBundleIdentifier") as? String
             ?? "com.ratrun.sstpclient.tunnel"
     }
@@ -31,6 +33,9 @@ final class SystemExtensionInstaller: NSObject, ObservableObject {
         /// ★ 送信済みだが、人が System Settings で承認するまで有効にならない。
         case awaitingUserApproval
         case activated(version: String)
+        /// 起動時の問い合わせで**既に入っている**ことが分かった状態。
+        /// 「未インストール」と出したままにすると嘘になる（実測で踏んだ）。
+        case alreadyInstalled(version: String, enabled: Bool)
         case failed(code: String, detail: String)
     }
 
@@ -49,6 +54,18 @@ final class SystemExtensionInstaller: NSObject, ObservableObject {
     /// ので、送信前に自分で判定して理由を先に出す（OS のエラーを待たない）。
     var isInInstallableLocation: Bool {
         Bundle.main.bundleURL.resolvingSymlinksInPath().path.hasPrefix("/Applications/")
+    }
+
+    /// ★ 起動時に**実際に入っているか**を OS に問い合わせる。
+    ///   これをやらないと、拡張がインストール済みでも UI は「未インストール」と
+    ///   表示し続ける（初期値が .idle なので）。表示が実態と食い違うのは嘘。
+    func refreshInstalledState() {
+        let id = Self.tunnelBundleIdentifier
+        let request = OSSystemExtensionRequest.propertiesRequest(
+            forExtensionWithIdentifier: id, queue: .main)
+        request.delegate = self
+        note("インストール状態を問い合わせ: \(id)")
+        OSSystemExtensionManager.shared.submitRequest(request)
     }
 
     func activate() {
@@ -123,6 +140,44 @@ extension SystemExtensionInstaller: OSSystemExtensionRequestDelegate {
             @unknown default:
                 phase = .failed(code: "UNKNOWN_RESULT", detail: "未知の結果: \(result.rawValue)")
                 note("未知の結果: \(result.rawValue)")
+            }
+        }
+    }
+
+    /// `propertiesRequest` の結果。**空配列は「入っていない」**なので、
+    /// 「応答が来た」を「入っている」と読み替えない。
+    nonisolated func request(_ request: OSSystemExtensionRequest,
+                            foundProperties properties: [OSSystemExtensionProperties]) {
+        // 自分の bundle ID のものだけを見る。
+        // ★ `OSSystemExtensionProperties` は非 Sendable なので、隔離を越える前に
+        //   **Sendable な値だけ**を取り出す。オブジェクトを持ち越そうとすると
+        //   Swift 6 がデータ競合として弾く（実測）。
+        let id = Self.tunnelBundleIdentifier
+        // ★ `propertiesRequest` は同じ bundle ID の**staged 版を複数**返す
+        //   （再起動待ちの古い版が残る）。`.first` を取ると古い版を拾い、
+        //   実際は 0.5.0 が有効なのに「無効 0.1.0」と表示する（実測で踏んだ。
+        //   `build-app.sh` の版比較でも同型のバグを踏んだ）。
+        //   ⇒ **有効なもの／承認待ちのものを優先**し、無ければ最後のものを使う。
+        let mine = properties.filter { $0.bundleIdentifier == id }
+        let chosen = mine.first(where: { $0.isEnabled })
+            ?? mine.first(where: { $0.isAwaitingUserApproval })
+            ?? mine.last
+        let found: (version: String, enabled: Bool, awaiting: Bool, total: Int)? =
+            chosen.map {
+                ("\($0.bundleShortVersion)/\($0.bundleVersion)",
+                 $0.isEnabled, $0.isAwaitingUserApproval, mine.count)
+            }
+        MainActor.assumeIsolated {
+            guard let f = found else {
+                note("問い合わせ結果: インストールされていない（properties に該当なし）")
+                return
+            }
+            // 何件返ってきたかも出す。1 件だと思い込むと上の取り違えが再発する。
+            note("問い合わせ結果: \(f.total) 件のうち採用 \(f.version) enabled=\(f.enabled) awaiting=\(f.awaiting)")
+            if f.awaiting {
+                phase = .awaitingUserApproval
+            } else {
+                phase = .alreadyInstalled(version: f.version, enabled: f.enabled)
             }
         }
     }

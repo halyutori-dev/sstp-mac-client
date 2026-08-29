@@ -34,6 +34,13 @@ struct SSTPClientApp: App {
     var body: some Scene {
         WindowGroup(id: Self.mainWindowID) {
             MainWindowView(store: store, coordinator: coordinator, installer: installer)
+                    .task {
+                        // ★ 起動時に実インストール状態を問い合わせる。
+                        //   やらないと入っているのに「未インストール」と表示し続ける。
+                        installer.refreshInstalledState()
+                        coordinator.tunnel.startPolling()
+                        await coordinator.tunnel.pollOnce()
+                    }
         }
         .defaultSize(width: 560, height: 700)
         .windowResizability(.contentMinSize)

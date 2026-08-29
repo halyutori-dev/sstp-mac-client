@@ -127,34 +127,62 @@ struct MainWindowView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            labelled("パスワード") {
-                Picker("", selection: $coordinator.passwordSource) {
-                    ForEach(PasswordSourceChoice.allCases) { choice in
-                        Text(choice.label).tag(choice)
-                    }
+            // ★ 経路の広さ。`all` は全通信をトンネルへ通し DNS も奪う。
+            //   既定は VPN 内部レンジのみ（データプレーンに不具合があっても
+            //   通常の通信が死なない）。
+            labelled("経路") {
+                Picker("", selection: $coordinator.routesMode) {
+                    Text("VPN 内部のみ").tag("vpn-subnet")
+                    Text("すべて").tag("all")
+                    Text("張らない").tag("none")
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 220)
+                .frame(width: 280)
             }
-            switch coordinator.passwordSource {
-            case .keychain:
-                Text("login Keychain の項目（service=\(DefaultEndpoint.keychainService) / "
-                     + "account=\(coordinator.username)）から読みます。"
-                     + "初回は macOS の承認ダイアログが 1 度出ます。")
+            Text(routeExplanation)
+                .font(.footnote)
+                .foregroundStyle(coordinator.routesMode == "all" ? .orange : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider().padding(.vertical, 6)
+
+            // ★ パスワードはこのアプリでは扱えない。実測で確定した制約:
+            //   システム拡張は root (euid=0) で動くので **System キーチェーン**を読み、
+            //   アプリはサンドボックス下の非 root なのでそこに書けない。
+            //   だから「入力欄を出して受け取る」のは嘘になる。手順を出す。
+            VStack(alignment: .leading, spacing: 6) {
+                Label("資格情報は System キーチェーンに置きます（一度だけ）",
+                      systemImage: "key.fill")
+                    .font(.footnote.weight(.medium))
+                Text("システム拡張は root で動くため、この App（サンドボックス下の非 root）"
+                     + "からは書き込めません。ターミナルで次を 1 度実行してください。"
+                     + "パスワードは対話で聞かれ、argv にも履歴にも残りません。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            case .typed:
-                labelled("　") {
-                    // 入力値はこのフィールドとこのプロセスのメモリにしか存在しない。
-                    // 保存しない・ログに出さない・接続後は空へ戻す。
-                    SecureField("パスワード（保存しません）", text: $coordinator.typedPassword)
-                }
+                Text("sudo build/sstpcred --install --user \(coordinator.username)")
+                    .font(.system(.footnote, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.06)))
             }
         }
         .disabled(coordinator.isBusy)
         .textFieldStyle(.roundedBorder)
+    }
+
+    private var routeExplanation: String {
+        switch coordinator.routesMode {
+        case "all":
+            return "⚠️ この Mac の通信すべてがトンネルを通り、DNS もトンネル側になります。"
+        case "none":
+            return "経路を張りません。トンネルは上がりますが通信は通りません（配線の確認用）。"
+        default:
+            return "VPN 内部レンジ（払い出しアドレスの /16）だけがトンネルを通ります。"
+                 + "通常の通信は今までどおりです。"
+        }
     }
 
     private func labelled<Content: View>(_ title: String,
@@ -229,6 +257,10 @@ struct MainWindowView: View {
         case .activated:
             Label("有効", systemImage: "checkmark.seal.fill")
                 .font(.caption).foregroundStyle(.green)
+        case .alreadyInstalled(let version, let enabled):
+            Label(enabled ? "有効 \(version)" : "無効 \(version)",
+                  systemImage: enabled ? "checkmark.seal.fill" : "pause.circle")
+                .font(.caption).foregroundStyle(enabled ? .green : .orange)
         case .failed(let code, _):
             Label(code, systemImage: "xmark.octagon.fill")
                 .font(.caption).foregroundStyle(.red)

@@ -284,18 +284,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         ipv4.excludedRoutes = []
         settings.ipv4Settings = ipv4
         settings.mtu = NSNumber(value: 1400)
-        // ★ DNS は**この段では設定しない**。
+        // ★ DNS は**経路の広さと連動させる**。実測で両方向の失敗を踏んだ。
         //
-        //   実測で踏んだ誤り: `NEDNSSettings.matchDomains = [""]` を「何にも一致しない」
-        //   つもりで書いたが、**空文字はすべてのドメインに一致する**（= 全 DNS を
-        //   トンネルへ送る）が正しい意味だった。逆だった。
-        //   結果 `scutil --dns` のリゾルバ #1 がトンネル側 (10.255.170.254) になり、
-        //   データプレーンが無いので問い合わせは届かず、接続中は名前解決が劣化していた。
+        //   誤り 1: `matchDomains = [""]` を「何にも一致しない」つもりで書いた。
+        //     **空文字はすべてのドメインに一致する**（= 全 DNS をトンネルへ送る）が正解。
+        //     データプレーンが無い段でこれをやったので、接続中の名前解決が劣化した。
         //
-        //   DNS を奪うのは**トンネルが実際にパケットを運べるようになってから**。
-        //   サーバが提示した DNS サーバは記録だけしておく（下のログ）。
-        //   「設定しない」ことを明示するために、あえて空の行を残さない。
-        _ = dns
+        //   誤り 2: それを受けて「DNS は設定しない」に振り切った。すると
+        //     `routes=all` のときに壊れる — 既定経路が utun へ移ると LAN のリゾルバ
+        //     (例 192.168.8.1) に届かなくなる。実測: `ping 8.8.8.8` は 3/3 通るのに
+        //     `curl https://api.ipify.org` は空（名前解決だけが落ちていた）。
+        //
+        //   ⇒ 正しい対応:
+        //     * routes=all        … トンネルの DNS を**使う**（matchDomains=[""] で全ドメイン）
+        //     * routes=vpn-subnet … 設定しない（LAN のリゾルバは生きているので奪わない）
+        //     * routes=none       … 設定しない
+        if mode == "all", !dns.isEmpty {
+            let resolver = NEDNSSettings(servers: dns)
+            resolver.matchDomains = [""]   // 空文字 = 全ドメインに一致
+            settings.dnsSettings = resolver
+        }
 
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
@@ -311,7 +319,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 utun settings applied addr=\(address, privacy: .public) \
                 offered_dns=\(dns.joined(separator: ","), privacy: .public) \
                 routes=\(routeText, privacy: .public) mode=\(self.routesMode ?? "?", privacy: .public) \
-                dns=not-applied
+                dns=\(settings.dnsSettings == nil ? "not-applied" : "applied-all-domains", privacy: .public)
                 """)
             // ★ 経路が入ってから読み取りを始める。先に始めても届く先が無い。
             self.startPacketFlowReadLoop()

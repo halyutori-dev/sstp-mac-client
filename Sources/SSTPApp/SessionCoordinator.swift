@@ -1,10 +1,10 @@
-// SessionCoordinator.swift — 画面と `LiveSessionRunner` の間。MainActor 上に住む。
+// SessionCoordinator.swift — 画面と `TunnelController`（NE トンネル）の間。MainActor 上に住む。
 //
 // 役割:
 //   * ユーザーが編集する接続設定を持つ（host / port / SNI / user / 認証方式 / 秘密の由来）
 //   * 「主アクション」1 つを状態から解釈する（ボタンの**文言**は契約が決める。
 //     ここが決めるのは押されたときの**意味**だけ）
-//   * runner から流れてくる `SessionSignal` を store のミューテータへ写す
+//   * NE の状態を**毎秒読み直して** store のミューテータへ写す（通知に頼らない）
 //   * ラダーのログ行を持つ（store は凍結面なのでログを持たない）
 //
 // ★ store はこのクラスが 1 個だけ持ち、ウインドウとメニューバーの両方がその
@@ -12,6 +12,7 @@
 
 import AppKit
 import Foundation
+@preconcurrency import NetworkExtension
 import SSTPCore
 import SSTPUI
 
@@ -64,6 +65,8 @@ final class SessionCoordinator: ObservableObject {
     /// （MS-CHAPv2 を要求すると `peer_requires_pap_but_mschapv2_was_requested`）。
     @Published var auth: RequestedAuthMethod = .pap
     @Published var passwordSource: PasswordSourceChoice = .keychain
+    /// 経路の広さ。`all` は全通信をトンネルへ（DNS も奪う）。既定は VPN 内部レンジのみ。
+    @Published var routesMode: String = "vpn-subnet"
     /// `SecureField` の入力。接続に使った直後に空へ戻す（画面にも残さない）。
     @Published var typedPassword: String = ""
 
@@ -75,7 +78,11 @@ final class SessionCoordinator: ObservableObject {
     /// 開示シートのトグル。**必ず false から始まる。pre-tick しない。**
     @Published var disclosureToggleIsOn = false
 
-    private let runner = LiveSessionRunner()
+    /// ★ NE トンネルの単一の駆動点。UI と CLI が同じコードを通る
+    ///   （`--ui-connect` がこれを叩くので、CLI での検証が UI の検証になる）。
+    let tunnel = TunnelController()
+    private var statusSync: Task<Void, Never>?
+    private var lastSyncedStatus: NEVPNStatus?
     private var consumer: Task<Void, Never>?
     private var establishedAt: ContinuousClock.Instant?
     private var echoCount = 0
@@ -166,7 +173,9 @@ final class SessionCoordinator: ObservableObject {
     func disconnect() {
         store.beginDisconnecting()
         append("切断します。")
-        Task { await runner.stop() }
+        Task { [weak self] in
+            await self?.tunnel.disconnect()
+        }
     }
 
     /// SNI（= `TLSEndpoint.serverName`）。同意はこの名前に紐づく。
@@ -188,62 +197,94 @@ final class SessionCoordinator: ObservableObject {
             store.failed(.unexpected(detail: "ユーザー名が空です"))
             return
         }
-
-        let credential: CredentialSource
-        switch passwordSource {
-        case .keychain:
-            credential = .keychain(service: DefaultEndpoint.keychainService, account: user)
-        case .typed:
-            guard !typedPassword.isEmpty else {
-                store.failed(.unexpected(detail: "パスワードが入力されていません"))
-                return
-            }
-            credential = .typed(username: user, secret: Array(typedPassword.utf8))
-            typedPassword = ""       // 画面にも残さない
+        // ★ 同意は「PAP で接続してよいか」の人の判断。ここで捨てずに構成へ反映される
+        //   （`TunnelController.connect` が `papConsented` を書く）。
+        //   同意が無いのに PAP で進めてはいけない。
+        if auth == .pap, consent == nil {
+            store.failed(.serverWantsWeakerAuth(method: "PAP"))
+            append("PAP の同意が無いので接続しません。")
+            return
         }
+
+        // ★ パスワードはこのアプリでは扱えない。拡張は root で動くので System
+        //   キーチェーンを読み、アプリはサンドボックス下の非 root なのでそこに書けない。
+        //   導入は一度だけ `sudo build/sstpcred --install --user <name>`。
+        //   だから passwordSource の選択はここでは使わない（UI 側に注意書きを出す）。
+        typedPassword = ""
 
         ladder = []
         establishedAt = nil
         echoCount = 0
         store.beginConnecting(stage: .tls)
         let sniOverride = sni.trimmingCharacters(in: .whitespaces)
-        append("接続開始 \(host):\(portNumber) auth=\(auth.rawValue) "
-               + "secret=\(passwordSource == .keychain ? "keychain" : "入力値")")
+        append("接続開始 \(host):\(portNumber) auth=\(auth.rawValue) routes=\(routesMode)")
+        append("資格情報は System キーチェーン (\(VPNCredentialStore.service)) から拡張が読みます。")
 
-        let (stream, continuation) =
-            AsyncStream<SessionSignal>.makeStream(bufferingPolicy: .bufferingNewest(512))
-        consumer?.cancel()
-        consumer = Task { [weak self] in
-            // MainActor を継承した 1 本の consumer。ここが順序の唯一の担保。
-            for await signal in stream { self?.apply(signal) }
-        }
+        let endpoint = TunnelController.Endpoint(
+            host: host.trimmingCharacters(in: .whitespaces),
+            port: portNumber,
+            sni: sniOverride,
+            username: user,
+            auth: auth,
+            routes: routesMode)
 
-        let config = SessionConfig(host: host.trimmingCharacters(in: .whitespaces),
-                                   port: portNumber,
-                                   sniOverride: sniOverride.isEmpty ? nil : sniOverride,
-                                   auth: auth)
-        Task {
-            await runner.start(config: config, credential: credential,
-                               consent: consent, into: continuation)
+        startStatusSync()
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.tunnel.connect(endpoint)
+                self.append("トンネルの開始を要求しました。状態は毎秒読み直します。")
+            } catch {
+                self.append("FAILED \(error)")
+                self.store.failed(.unexpected(detail: String(describing: error)))
+            }
         }
     }
 
-    // MARK: - runner からの観測を store へ
+    /// NE の状態を毎秒読み直して store に写す。
+    ///
+    /// ★ 通知には頼らない。実測で 2 回外した（manager をローカル変数にして解放された /
+    ///   `object:` に自分の connection を指定したが NE は別インスタンスで通知する）。
+    ///   どちらも「トンネルは動いているのに UI が沈黙する」壊れ方だった。
+    private func startStatusSync() {
+        guard statusSync == nil else { return }
+        tunnel.startPolling()
+        statusSync = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.syncFromTunnel()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
 
-    private func apply(_ signal: SessionSignal) {
-        switch signal {
-        case .ladder(let event):
-            // 文言は凍結面の 1 箇所から。ここで別の書式を作らない。
-            append(SSTPLadder.line(for: event))
-            applyLadder(event)
-        case .failed(let error):
-            append("FAILED \(error.code) \(error.message)")
-            store.failed(error)
-        case .stopped:
-            store.finished()
-            append("未接続に戻りました。")
-        case .note(let text):
-            append(text)
+    private func syncFromTunnel() {
+        let status = tunnel.status
+        defer { lastSyncedStatus = status }
+        // 変化したときだけログに出す（毎秒書くと読めなくなる）。
+        if lastSyncedStatus != status {
+            append("状態: \(tunnel.statusText) routes=\(tunnel.configuredRoutes)")
+        }
+        switch status {
+        case .connecting, .reasserting:
+            store.advance(to: .finalizing)
+        case .connected:
+            if establishedAt == nil { establishedAt = .now }
+            // ★ `routed` は `routes == "all"` のときだけ true。`vpn-subnet` では
+            //   VPN 内部レンジしか通らないので、見出しで「接続済み」と言い切ると
+            //   過大主張になる。詳細行に実際の経路モードが出る。
+            store.established(address: "—（拡張が保持）",
+                              dns: [],
+                              routed: tunnel.isRouted)
+        case .disconnecting:
+            store.beginDisconnecting()
+        case .disconnected:
+            if lastSyncedStatus != nil, lastSyncedStatus != .disconnected {
+                store.finished()
+            }
+        case .invalid:
+            break
+        @unknown default:
+            break
         }
     }
 
