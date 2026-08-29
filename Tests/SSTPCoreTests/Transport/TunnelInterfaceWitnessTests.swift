@@ -166,3 +166,66 @@ extension TunnelInterfaceWitnessTests {
                      "除外すべきものを候補にしている")
     }
 }
+
+// MARK: - 6. ★判定の全体（diff → 基準なし/差分なしのときの代替）
+
+extension TunnelInterfaceWitnessTests {
+
+    /// ★ 実測した欠陥（2026-08-30）:
+    ///   SoftEther は毎回**同じアドレス**（10.255.0.16）を払い出し、macOS は
+    ///   utun 番号を**再利用する**。再接続の直前にまだ古い utun が残っていると、
+    ///   接続後の `(utun10, 10.255.0.16)` が接続前の一覧にも**同じ組で存在**し、
+    ///   「新しく載った」と判定できない → 画面が「範囲不明」になった。
+    ///   （実測: 再接続 drill で `セッション確立（範囲不明 のみ）` と表示された）
+    ///
+    ///   差分が取れないときは、基準が無いときと同じ保守的な代替に落ちる:
+    ///   **自分の MTU を持つ候補がちょうど 1 つならそれ**。
+    func testAReusedInterfaceNameAndAddressStillResolvesThroughTheFallback() {
+        let same = [i("utun10", "10.255.0.16", mtu: 1400)]
+        // 差分だけでは見えない。
+        XCTAssertNil(TunnelInterfaceWitness.newlyAppeared(before: same, after: same,
+                                                          preferringMTU: 1400))
+        // 判定の全体では解決する。
+        XCTAssertEqual(TunnelInterfaceWitness.resolve(before: same, after: same,
+                                                      matchingMTU: 1400)?.address,
+                       "10.255.0.16")
+    }
+
+    /// 差分が取れるときは**差分を優先**する（代替に頼らない）。
+    /// 他の VPN が同じ MTU で上がっていても、差分が一意ならこちらが勝つ。
+    func testTheDiffTakesPrecedenceOverTheFallback() {
+        let before = [i("utun9", "172.16.0.5", mtu: 1400)]
+        let after = before + [i("utun10", "10.255.0.16", mtu: 1400)]
+        // 代替単独では 2 本一致するので決められない。
+        XCTAssertNil(TunnelInterfaceWitness.soleCandidate(in: after, matchingMTU: 1400))
+        // 差分なら一意に決まる。
+        XCTAssertEqual(TunnelInterfaceWitness.resolve(before: before, after: after,
+                                                      matchingMTU: 1400)?.address,
+                       "10.255.0.16")
+    }
+
+    /// 差分も代替も決められないなら nil（**当てにいかない**）。
+    func testWhenNeitherTheDiffNorTheFallbackCanDecideItYieldsNothing() {
+        let same = [i("utun10", "10.255.0.16", mtu: 1400),
+                    i("utun11", "172.16.0.5", mtu: 1400)]
+        XCTAssertNil(TunnelInterfaceWitness.resolve(before: same, after: same,
+                                                    matchingMTU: 1400),
+                     "MTU 一致が 2 本あるのに 1 本を自分のものと断定している")
+    }
+
+    /// 基準が無い場合も同じ入口で扱える。
+    func testResolveWithoutABaselineUsesTheFallback() {
+        let now = [i("lo0", "127.0.0.1", mtu: 16384),
+                   i("utun10", "10.255.0.16", mtu: 1400)]
+        XCTAssertEqual(TunnelInterfaceWitness.resolve(before: nil, after: now,
+                                                      matchingMTU: 1400)?.address,
+                       "10.255.0.16")
+    }
+
+    /// 候補が 1 つも無ければ nil。
+    func testResolveWithNoCandidatesYieldsNothing() {
+        let now = [i("en0", "192.168.8.20", mtu: 1500)]
+        XCTAssertNil(TunnelInterfaceWitness.resolve(before: nil, after: now, matchingMTU: 1400))
+        XCTAssertNil(TunnelInterfaceWitness.resolve(before: [], after: now, matchingMTU: 1400))
+    }
+}

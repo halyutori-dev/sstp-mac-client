@@ -33,24 +33,6 @@ enum ProfilePersistenceProbe {
     static func run(add: Bool) -> Never {
         setvbuf(stdout, nil, _IONBF, 0)
         Task { @MainActor in
-            // ★ まず「UserDefaults そのものが跨プロセスで残るか」を切り分ける。
-            //   ここが残らないなら、原因は ProfileStore のロジックではなく
-            //   保存先（サンドボックス／bundle identifier）の側。
-            say("bundleID=\(Bundle.main.bundleIdentifier ?? "nil")")
-            say("bundlePath=\(Bundle.main.bundlePath)")
-            let canary = UserDefaults.standard.string(forKey: "canary")
-            say("canary(読み)=\(canary ?? "nil")")
-            UserDefaults.standard.set("written", forKey: "canary")
-            say("canary(書き直後)=\(UserDefaults.standard.string(forKey: "canary") ?? "nil")")
-            if let container = FileManager.default
-                .containerURL(forSecurityApplicationGroupIdentifier:
-                                "2U5G544JTD.com.ratrun.sstpclient") {
-                say("groupContainer=\(container.path)")
-            } else {
-                say("groupContainer=nil")
-            }
-            say("home=\(NSHomeDirectory())")
-
             let store = ProfileStoreObject()
             if let error = store.lastError { say("WARN \(error)") }
 
@@ -112,10 +94,14 @@ enum ProfilePersistenceProbe {
                 say(" \(mark) \(p.name) | \(p.destinationLabel) | user=\(p.username)"
                     + " | reconnect=\(p.autoReconnect ? "on" : "off")")
             }
-            // 保存先を印字する（どこに書いたか分からない検証は検証ではない）。
+            // ★ 保存先は**問題があるときだけ**出す。
+            //   毎回出すと、他のスクリプトの出力の中で本題が埋まる
+            //   （実際に埋まった: 診断行が 10 行以上並び、`canary(読み)=nil` が
+            //    失敗のように読めた）。
             let storage = GroupContainerFileStorage()
-            say("保存先=\(storage.path)")
-            say("保存先の実在=\(FileManager.default.fileExists(atPath: storage.path))")
+            if !FileManager.default.fileExists(atPath: storage.path) {
+                say("WARN 保存ファイルが無い: \(storage.path)")
+            }
             exit(0)
         }
         dispatchMain()

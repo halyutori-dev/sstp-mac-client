@@ -142,32 +142,20 @@ final class TunnelController: ObservableObject {
     private func observeAssignedAddress() {
         guard status == .connected else { return }
         let after = TunnelInterfaceWitness.current()
-        guard let before = interfacesBeforeConnect else {
-            // ★ アプリを再起動したがトンネルは上がったまま、という普通の状況。
-            //   差分の基準が無いので、**MTU が一致する候補がちょうど 1 つ**のときだけ
-            //   受け入れる。それ以外は「範囲不明」と言う（当てにいかない）。
-            if let sole = TunnelInterfaceWitness.soleCandidate(
-                in: after, matchingMTU: TunnelInterfaceWitness.tunnelMTU) {
-                assignedAddress = sole.address
-                appliedRoutes = configuredRoutes
-                lastProviderQueryDetail = "基準なし → MTU 一致の唯一の候補 "
-                    + "\(sole.name) addr=\(sole.address)"
-            } else {
-                lastProviderQueryDetail =
-                    "基準なし かつ MTU 一致の候補が 1 つに決まらない（範囲不明）"
-            }
-            return
-        }
-        guard let witness = TunnelInterfaceWitness.newlyAppeared(
-            before: before, after: after,
-            preferringMTU: TunnelInterfaceWitness.tunnelMTU) else {
-            lastProviderQueryDetail = "新しく載った utun を一意に特定できない"
+        // ★ 判定は SSTPCore の 1 箇所に集めてある（差分優先 → 代替）。
+        //   ここで場合分けを書くと、テストできない側に方針が漏れる。
+        guard let witness = TunnelInterfaceWitness.resolve(
+            before: interfacesBeforeConnect, after: after,
+            matchingMTU: TunnelInterfaceWitness.tunnelMTU) else {
+            lastProviderQueryDetail = interfacesBeforeConnect == nil
+                ? "基準なし かつ MTU 一致の候補が 1 つに決まらない（範囲不明）"
+                : "新しく載った utun も MTU 一致の唯一の候補も特定できない（範囲不明）"
             return
         }
         assignedAddress = witness.address
         appliedRoutes = configuredRoutes
         lastProviderQueryDetail = "witness \(witness.name) addr=\(witness.address) "
-            + "mtu=\(witness.mtu)"
+            + "mtu=\(witness.mtu) 基準=\(interfacesBeforeConnect == nil ? "なし" : "あり")"
     }
 
     /// 接続を始める**直前**のインターフェース一覧。差分の基準。

@@ -84,6 +84,28 @@ public enum TunnelInterfaceWitness {
         return !i.address.isEmpty
     }
 
+    /// **判定の入口。** 差分を優先し、決められなければ保守的な代替へ落ちる。
+    ///
+    /// ★ なぜ代替へ落ちる必要があるか（実測、2026-08-30）:
+    ///   SoftEther は毎回**同じアドレス**を払い出し、macOS は utun 番号を
+    ///   **再利用する**。再接続の直前にまだ古い utun が残っていると、接続後の
+    ///   `(utun10, 10.255.0.16)` が接続前の一覧にも同じ組で存在し、差分では
+    ///   「新しく載った」と判定できない。画面が「範囲不明」になった。
+    ///
+    /// - Parameter before: 接続開始前の一覧。`nil` は「基準が無い」
+    ///   （アプリを再起動したがトンネルは生きていた等）。
+    public static func resolve(before: [IPv4Interface]?,
+                               after: [IPv4Interface],
+                               matchingMTU mtu: Int) -> IPv4Interface? {
+        if let before,
+           let witness = newlyAppeared(before: before, after: after, preferringMTU: mtu) {
+            return witness
+        }
+        // 差分で決められない（基準が無い / 名前もアドレスも同じで新しく見えない）。
+        // **自分の MTU を持つ候補がちょうど 1 つ**のときだけ受け入れる。
+        return soleCandidate(in: after, matchingMTU: mtu)
+    }
+
     /// 基準（接続開始前の一覧）が無いときの代替。
     ///
     /// ★ いつ起きるか: **アプリを再起動したが、トンネルは上がったまま**のとき
