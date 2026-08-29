@@ -310,6 +310,9 @@ if [ "$MODE" = "devid" ]; then
   if [ "$TIMESTAMP_MODE" = "off" ]; then
     echo
     echo "  ⚠️⚠️  SSTP_TIMESTAMP=off — secure timestamp を付けずに署名します。"
+    echo "        （タイムスタンプ局の到達性は **ポート 80** で確認すること:"
+    echo "          nc -z -G 10 timestamp.apple.com 80 / curl http://timestamp.apple.com/ts01"
+    echo "          443 は閉じているのが普通で、それを見て不達と判断すると誤診する）"
     echo "        このバンドルは **notarize できず配布できません**。"
     echo "        ローカル検証専用。配布する版は必ず timestamp 付きで作り直すこと。"
     SIGN_ARGS=(--force --sign "$IDENTITY" --timestamp=none --options runtime)

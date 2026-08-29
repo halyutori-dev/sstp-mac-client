@@ -240,6 +240,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 readBatches=\(self.readBatches, privacy: .public)
                 """)
             Self.log.error("session 失敗: \(text, privacy: .public)")
+            // ★ アプリに理由を渡す。これが無いと画面は「未接続」に戻るだけで、
+            //   利用者から見ると「押したけど何も起きなかった」になる。
+            //   秘密は載せない（text は sanitize 済みの診断文字列）。
+            ProviderStatusChannel.recordFailure(text, at: Date())
             settle(completionHandler, ProviderStartError.session(text))
             cancelTunnelWithError(error)
         }
@@ -402,6 +406,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         if let error {
             Self.log.error("startTunnel 失敗: \(String(describing: error), privacy: .public)")
+            ProviderStatusChannel.recordFailure(String(describing: error), at: Date())
         } else {
             Self.log.notice("startTunnel completed")
         }

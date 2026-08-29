@@ -76,3 +76,27 @@ profile 側は `packet-tunnel-provider-systemextension` になっていて**不�
 出典:
 - https://developer.apple.com/forums/thread/664126 (DTS: Developer ID + Network Extension は配布可能、不一致が原因)
 - https://developer.apple.com/forums/thread/690345 (Profile doesn't support Network Extensions の実例)
+
+
+## ★ タイムスタンプ局の到達性の確認方法（私が間違えた点）
+
+`codesign --timestamp` が使うのは **RFC 3161 の Time-Stamp Authority** で、
+**NTP ではない**。エンドポイントは `http://timestamp.apple.com/ts01` — **ポート 80 の HTTP**。
+
+私は長時間 `timestamp.apple.com:443` を見て「不達」と判断し、notarize を数時間
+ブロック扱いにしていた。**443 は実際に閉じており、80 は開いていた。**
+
+正しい確認:
+
+```
+nc -z -G 10 timestamp.apple.com 80 && echo REACHABLE || echo BLOCKED
+curl -s -o /dev/null -w '%{http_code}\n' --max-time 15 http://timestamp.apple.com/ts01
+```
+
+`302` が返れば経路は生きている。443 の結果は無関係。
+
+**なぜ Apple の TSA でなければならないか**: notarize は署名に secure timestamp が
+入っていることを要求し、その timestamp を Apple が検証する。`codesign --timestamp=<URL>`
+で別の TSA を指定することは構文上できるが、notary service が受け付けない。
+NTP サーバ（ntp.nict.jp など）は**別のプロトコル**（時刻同期、UDP/123）で、
+署名に入れる timestamp token を発行しない。

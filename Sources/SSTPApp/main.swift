@@ -27,6 +27,12 @@ if CommandLine.arguments.contains("--activate-extension") {
     SystemExtensionActivationProbe.run()   // 内部で exit する
 }
 
+// `--ui-walk` は **UI のボタンを押したのと同じ経路**（SessionCoordinator）を歩き、
+// 画面に出る文言の遷移を印字する。失敗が「未接続」に化けていないかを実測するため。
+if CommandLine.arguments.contains("--ui-walk") {
+    UIWalkProbe.run()   // 内部で exit する
+}
+
 // `--ui-connect` / `--ui-disconnect` / `--ui-status` は **UI が通るのと同じ
 // `TunnelController`** を CLI から叩く。ボタンをクリックできない実装者が、
 // UI の配線そのものを実測するための入口（別経路で検証すると意味が無い）。

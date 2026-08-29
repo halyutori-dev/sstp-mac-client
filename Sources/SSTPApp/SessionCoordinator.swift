@@ -88,6 +88,9 @@ final class SessionCoordinator: ObservableObject {
     let tunnel = TunnelController()
     private var statusSync: Task<Void, Never>?
     private var lastSyncedStatus: NEVPNStatus?
+    /// この試行で一度でも connected に到達したか。
+    /// **到達せずに disconnected へ戻ったら「失敗」**であって「未接続」ではない。
+    private var reachedConnected = false
     private var consumer: Task<Void, Never>?
     private var establishedAt: ContinuousClock.Instant?
     private var echoCount = 0
@@ -196,6 +199,9 @@ final class SessionCoordinator: ObservableObject {
             auth: auth,
             routes: routesMode)
 
+        reachedConnected = false
+        // ★ 前回の理由を消す。消さないと古い失敗が今回の理由として出る。
+        ProviderStatusChannel.clear()
         startStatusSync()
         Task { [weak self] in
             guard let self else { return }
@@ -236,6 +242,7 @@ final class SessionCoordinator: ObservableObject {
         case .connecting, .reasserting:
             store.advance(to: .finalizing)
         case .connected:
+            reachedConnected = true
             if establishedAt == nil { establishedAt = .now }
             // ★ `routed` は `routes == "all"` のときだけ true。`vpn-subnet` では
             //   VPN 内部レンジしか通らないので、見出しで「接続済み」と言い切ると
@@ -246,8 +253,29 @@ final class SessionCoordinator: ObservableObject {
         case .disconnecting:
             store.beginDisconnecting()
         case .disconnected:
-            if lastSyncedStatus != nil, lastSyncedStatus != .disconnected {
+            guard lastSyncedStatus != nil, lastSyncedStatus != .disconnected else { break }
+            if reachedConnected {
+                // 接続していたものが切れた/切った → 未接続へ戻るのが正しい。
                 store.finished()
+                append("未接続に戻りました。")
+            } else {
+                // ★ 一度も connected に到達せずに戻った = **失敗**。
+                //   ここで `finished()`（未接続）にすると、原因も出さずに
+                //   「押したけど何も起きなかった」ように見える。それは黙った失敗。
+                //   理由は拡張のプロセス内にしかないので、読み方を文言で示す。
+                // ★ 理由は拡張のプロセス内にしかないので、共有 App Group 経由で受け取る。
+                //   受け取れなければ**知らないと言う**。適当なエラーコードで埋めると
+                //   誤誘導する（実測: 「サーバ側で SSTP が有効か確認してください」と出た）。
+                if let f = ProviderStatusChannel.lastFailure() {
+                    store.failed(.unexpected(detail: f.reason))
+                    append("接続に失敗しました: \(f.reason)")
+                } else {
+                    store.failed(.unexpected(detail:
+                        "connected に到達せず切断されました。理由は拡張のログにあります"))
+                    append("接続に失敗しました（理由を取得できませんでした）。")
+                    append("拡張側の理由は次で読めます:")
+                    append("  log show --last 5m --predicate 'subsystem == \"com.ratrun.sstpclient.tunnel\"' --style compact")
+                }
             }
         case .invalid:
             break
