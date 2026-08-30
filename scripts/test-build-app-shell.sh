@@ -173,14 +173,21 @@ fi
 EMPTY_PROFILE_DIR="$TMP_ROOT/no-profiles"
 mkdir -p "$EMPTY_PROFILE_DIR" || exit 1
 GATE_SCRATCH="$TMP_ROOT/gate-scratch"
+GATE_OUT_DIR="$TMP_ROOT/gate-out"
+mkdir -p "$GATE_OUT_DIR" || exit 1
+# ★ 実 build/ を汚さないことを、テストの前後で実際に比べて確かめる。
+#   「汚さないつもり」ではなく「汚していない」を観測する。
+REAL_BUILD_BEFORE=$(ls -lR "$REPO/build" 2>/dev/null | shasum | awk '{print $1}')
 
 gate_case() {
   local NAME="$1" EXPECT="$2"; shift 2
   local LOG="$TMP_ROOT/gate-$NAME.log"
   # adhoc などゲート対象外の組み合わせはビルドまで進むので、alarm で切る。
   # 判定に必要な印字はゲート段（ビルドより前）で終わっている。
+  # ★ 出力先を退避する。ここを固定のままにすると build-app.sh が
+  #   **利用者の build/SSTP Client.app を上書きする**（実測で潰した）。
   ( cd "$REPO" && env "$@" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
-      SSTP_SCRATCH_PATH="$GATE_SCRATCH" \
+      SSTP_SCRATCH_PATH="$GATE_SCRATCH" SSTP_OUT_DIR="$GATE_OUT_DIR" \
       perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh ) >"$LOG" 2>&1
   local ACTUAL="unknown"
   if grep -qF 'release gate: 対象（' "$LOG"; then ACTUAL="applied"; fi
@@ -254,6 +261,16 @@ if grep -qF "STALE_SCRATCH_PATTERN=\"$PATTERN_IN_BUILD\"" "$REPO/scripts/test.sh
   echo "PASS test.sh も build-app.sh と同じ検出語を使っている"
 else
   echo "FAIL test.sh の検出語が build-app.sh と食い違っている"
+  FAILED=$((FAILED + 1))
+fi
+
+# ── 副作用の検査: 実 build/ が変わっていないこと ──────────────────────────────
+REAL_BUILD_AFTER=$(ls -lR "$REPO/build" 2>/dev/null | shasum | awk '{print $1}')
+if [ "$REAL_BUILD_BEFORE" = "$REAL_BUILD_AFTER" ]; then
+  echo "PASS 実 build/ を汚していない（テスト前後で一致）"
+else
+  echo "FAIL 実 build/ が変わった。テストが利用者の成果物を上書きしている"
+  echo "     before=$REAL_BUILD_BEFORE after=$REAL_BUILD_AFTER"
   FAILED=$((FAILED + 1))
 fi
 

@@ -34,7 +34,12 @@ TUNNEL_ID="com.ratrun.sstpclient.tunnel" # bundle ID。**実行ファイル名�
 APP_ID="com.ratrun.sstpclient"
 TEAM="2U5G544JTD"
 
-OUT_DIR="$REPO/build"
+# ★ 出力先。`SSTP_OUT_DIR` で退避できる（実測で踏んだ、2026-08-31）。
+#   テストが build-app.sh を実走させる際にここが固定だと、**利用者の署名済み
+#   成果物を上書きする**。実際に scripts/test-build-app-shell.sh の
+#   ゲート範囲テストが build/SSTP Client.app を ad-hoc 署名版で潰した。
+#   検証が本番の成果物を汚してはならない。
+OUT_DIR="${SSTP_OUT_DIR:-$REPO/build}"
 PROBES="${SSTP_PROBES:-0}"
 case "$PROBES" in
   0|1) ;;
