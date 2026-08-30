@@ -1,7 +1,7 @@
 # A6 answered — SoftEther's PPP module and LCP Echo
 
 Read 2026-08-29 from
-`/PATH/TO/sstp-reference-trees/softether-5x`
+`$SSTP_REFERENCE_TREES/softether-5x`
 at commit **`84069c1238bcd53822a930a292560f58266958e6`**, which is the same
 commit as the running local oracle (`docs/local-server.md`). All line numbers
 below are `src/Cedar/Proto_PPP.c` and `src/Cedar/Proto_PPP.h` at that commit.

@@ -53,7 +53,7 @@ struct SSTPClientApp: App {
                         //   クリックできない（Accessibility 権限が無い）。開ける穴が
                         //   無いと**設定画面は一度も見られないまま出荷される**。
                         // 検証用: シートを開いた状態で起動する（クリックできないため）。
-                        if DevSwitches.opensProfileSheet(arguments: arguments) {
+                        if DevSwitches.opensProfileSheet {
                             coordinator.beginAddingProfile()
                             if var draft = coordinator.editingProfile {
                                 draft.name = "社内 VPN"

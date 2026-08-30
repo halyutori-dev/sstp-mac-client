@@ -9,22 +9,34 @@ cleanup() { rm -rf "$TMP_ROOT"; }
 trap cleanup EXIT
 
 FAILED=0
-if grep -qF 'if [ "$MODE" = "devid" ] && [ "$VARIANT" = "distribution" ] && [ "$PROBES" = "0" ]; then' \
+# ★ ここはソース文字列の pin。**ゲートの対象範囲そのものは
+#   scripts/test-build-app-shell.sh が build-app.sh を実際に走らせて確かめる**
+#   （以前はここで条件式を丸ごと grep していたが、条件が正しいかは文字列を見ても
+#   分からないし、条件を直すたびに pin だけを書き換えることになっていた）。
+#   残すのは「差し替え不能であること」「別成果物であること」など、
+#   実行では確かめにくい構造的な性質だけに絞る。
+if grep -qF 'SECURITY_MEASUREMENTS="$REPO/docs/security-measurements.md"' \
    "$REPO/scripts/build-app.sh" \
    && grep -qF 'bash "$RELEASE_SECURITY_GATE" "$SECURITY_MEASUREMENTS"' \
    "$REPO/scripts/build-app.sh" \
+   && ! grep -qE 'SECURITY_MEASUREMENTS="\$\{' "$REPO/scripts/build-app.sh" \
    && ! grep -qF 'SSTP_SECURITY_MEASUREMENTS' "$REPO/scripts/build-app.sh" \
-   && grep -qF 'SWIFT_PROBE_ARGS=(-Xswiftc -DSSTP_PROBES)' "$REPO/scripts/build-app.sh" \
    && grep -qF 'APP="$OUT_DIR/$APP_NAME (probes).app"' "$REPO/scripts/build-app.sh" \
    && grep -qF 'PROBE_MARKER="$OUT_DIR/PROBE-BUILD-DO-NOT-DISTRIBUTE"' "$REPO/scripts/build-app.sh" \
-   && grep -qF 'TIMESTAMP_MODE="off"' "$REPO/scripts/build-app.sh" \
-   && grep -qF 'nm "$BIN_DIR/$EXECUTABLE" > "$NM_RAW"' "$REPO/scripts/build-app.sh" \
-   && grep -qF 'sed -E' "$REPO/scripts/build-app.sh" \
-   && grep -qF '"$NM_RAW" > "$NM_DUMP"' "$REPO/scripts/build-app.sh" \
-   && grep -qF 'if [ "$PROBES" = "1" ]; then' "$REPO/scripts/build-app.sh"; then
-  echo "PASS build-app.sh gates only devid + distribution using the checked-in record"
+   && grep -qF 'nm "$BIN_DIR/$EXECUTABLE" > "$NM_RAW"' "$REPO/scripts/build-app.sh"; then
+  echo "PASS build-app.sh: 測定記録はチェックイン済みの固定パスで、env で差し替えられない"
 else
   echo "FAIL build-app.sh release-gate integration pin"
+  FAILED=$((FAILED + 1))
+fi
+
+# 検出力の自己確認: 「env で差し替え可能な形」を合成入力に注入したら、
+# 上の否定 grep が実際に一致すること（空振りしていないこと）。
+if printf 'SECURITY_MEASUREMENTS="${SSTP_SECURITY_MEASUREMENTS:-x}"\n' \
+   | grep -qE 'SECURITY_MEASUREMENTS="\$\{'; then
+  echo "PASS 差し替え可能な形を検出する検査は合成入力に一致する"
+else
+  echo "FAIL 差し替え検査が空振りしている"
   FAILED=$((FAILED + 1))
 fi
 
@@ -54,6 +66,36 @@ run_case unknown_verdict 2 $'VERDICT: DENIED\nVERDICT: STALE\nRESOLUTION: RESOLV
 run_case decorated_verdict 2 $'VERDICT: READABLE # stale\nRESOLUTION: RESOLVED'
 run_case unknown_resolution 2 $'VERDICT: DENIED\nRESOLUTION: STALE'
 run_case decorated_resolution 2 $'VERDICT: DENIED\nRESOLUTION: RESOLVED # stale'
+
+# ── 行頭が素でない directive（実測で見つけた穴、2026-08-30）─────────────────────
+#   旧実装は `case` が行頭固定だったため、**インデントされた判定行を
+#   カウントも不正判定もせず黙って無視**していた。その結果
+#   「インデントされた READABLE + 行頭に残った古い DENIED」で PASS していた。
+#   ⇒ 通す形（行頭空白を除いた完全一致）だけを列挙し、それ以外で
+#     `VERDICT:` / `RESOLUTION:` を含む行はすべて記録不正として止める。
+run_case indented_verdict          0 $'    VERDICT: DENIED'
+run_case tab_indented_verdict      0 $'\tVERDICT: DENIED'
+run_case indented_plus_stale_pass  2 $'    VERDICT: READABLE\nVERDICT: DENIED'
+run_case indented_resolution       0 $'VERDICT: READABLE\n  RESOLUTION: RESOLVED'
+run_case blockquoted_verdict       2 $'> VERDICT: DENIED'
+run_case heading_verdict           2 $'## VERDICT: DENIED'
+run_case inline_mention_verdict    2 $'旧: VERDICT: READABLE\nVERDICT: DENIED'
+run_case trailing_mention_resolution 2 $'VERDICT: DENIED\nRESOLUTION: RESOLVED\n（旧 RESOLUTION: UNRESOLVED は破棄）'
+run_case fenced_example_verdict    2 $'```\nVERDICT: DENIED\n```\nVERDICT: READABLE\nRESOLUTION: UNRESOLVED'
+
+# ── 実際にチェックインされている記録が、ゲートから見て曖昧でないこと ────────────
+#   doc の散文が `VERDICT:` / `RESOLUTION:` を増やすと記録不正 (rc=2) になる。
+#   「出荷を止めている理由が INCONCLUSIVE であること」を rc で固定して、
+#   記録不正 (2) と判定による停止 (1) の取り違えを防ぐ。
+bash "$GATE" "$REPO/docs/security-measurements.md" >/dev/null 2>&1
+RC=$?
+if [ "$RC" -eq 1 ]; then
+  echo "PASS checked-in record: 判定による停止 (rc=1)。記録自体は曖昧でない"
+else
+  echo "FAIL checked-in record: rc=$RC（1 を期待）。rc=2 なら doc の散文が"
+  echo "     VERDICT:/RESOLUTION: を増やして記録不正になっている"
+  FAILED=$((FAILED + 1))
+fi
 
 [ "$FAILED" -eq 0 ] || exit 1
 echo "R4-1 release gate tests passed"

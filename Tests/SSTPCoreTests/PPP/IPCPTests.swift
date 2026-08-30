@@ -243,12 +243,54 @@ final class IPCPTests: XCTestCase {
     /// the tree that moves or changes them lands here instead of drifting.
     /// The tree lives outside the repo (D11), so its absence is reported, never
     /// silently passed over.
+    /// 参照ツリーの場所。**絶対パスをソースに書かない**
+    /// （コミットすると開発機のユーザー名とディレクトリ構成が履歴に残る。
+    /// このリポジトリの規律でもある）。
+    /// 既定はリポジトリの隣、`SSTP_REFERENCE_TREES` で上書きできる。
+    static var referenceTreesRoot: URL {
+        if let override = ProcessInfo.processInfo.environment["SSTP_REFERENCE_TREES"],
+           !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        // .../Tests/SSTPCoreTests/PPP/IPCPTests.swift → リポジトリ root → その隣
+        return URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()   // PPP/
+            .deletingLastPathComponent()   // SSTPCoreTests/
+            .deletingLastPathComponent()   // Tests/
+            .deletingLastPathComponent()   // repository root
+            .deletingLastPathComponent()   // その親
+            .appendingPathComponent("sstp-reference-trees", isDirectory: true)
+    }
+
+    /// ★ 既定パスが**正しい場所を指していること**を、ツリーの有無に関係なく固定する。
+    ///
+    ///   下の pin はツリーが無いと `XCTSkip` する。だから
+    ///   `deletingLastPathComponent()` の回数を間違えても
+    ///   「ファイルが見つからない ⇒ skip」で緑になり、**壊れたパスが skip に隠れる**
+    ///   （このリポジトリが繰り返し踏んだ「0 件実行の緑」と同じ形）。
+    ///   `repoRoot()` は自分の計算結果を実在確認して大声で落ちる作りなので、それを基準に比べる。
+    func testTheReferenceTreeDefaultPathIsTheRepositorySibling() throws {
+        if let override = ProcessInfo.processInfo.environment["SSTP_REFERENCE_TREES"],
+           !override.isEmpty {
+            throw XCTSkip("SSTP_REFERENCE_TREES で上書きされているため既定パスは検証しない")
+        }
+        let expected = try repoRoot()
+            .deletingLastPathComponent()
+            .appendingPathComponent("sstp-reference-trees", isDirectory: true)
+        XCTAssertEqual(Self.referenceTreesRoot.standardizedFileURL.path,
+                       expected.standardizedFileURL.path,
+                       "既定の参照ツリーパスがリポジトリの隣を指していない"
+                       + "（deletingLastPathComponent の回数を間違えると、下の pin は"
+                       + "「ツリーが無い」として skip し、壊れたパスが隠れる）")
+    }
+
     func testIPCPOptionNumbers_matchTheReferenceHeader() throws {
-        let header = URL(fileURLWithPath:
-            "/PATH/TO/sstp-reference-trees/"
-            + "softether-5x/src/Cedar/Proto_PPP.h")
+        let header = Self.referenceTreesRoot
+            .appendingPathComponent("softether-5x/src/Cedar/Proto_PPP.h")
         guard let text = try? String(contentsOf: header, encoding: .utf8) else {
-            throw XCTSkip("reference tree absent at \(header.path) — see docs/reference-trees.md")
+            throw XCTSkip("reference tree absent at \(header.path)"
+                          + " — SSTP_REFERENCE_TREES で場所を指定できる。"
+                          + " docs/reference-trees.md を参照")
         }
         let expected: [(String, UInt8)] = [
             ("PPP_IPCP_OPTION_IP", IPCPOptionType.ipAddress.rawValue),

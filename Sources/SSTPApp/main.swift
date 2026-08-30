@@ -13,11 +13,19 @@
 
 import Foundation
 
-let arguments = CommandLine.arguments
+// ★ `CommandLine.arguments` を読むのはこのファイルだけ（ProbeSymbolPinTests が固定）。
+//   この global は main.swift のトップレベル変数なので**遅延初期化されない** ⇒
+//   実行ファイルの main を通らない文脈（テストホスト）ではゼロ初期化のまま読まれ、
+//   中身に触ると SIGSEGV になる（実測）。だから**他のファイルから参照させない。**
+//   view / coordinator は `DevSwitches`（遅延初期化される static）越しに見る。
+let commandLineArguments = CommandLine.arguments
+
+// 開発用 UI スイッチへ起動引数を渡す。ここが唯一の受け渡し点。
+DevSwitches.configure(launchArguments: commandLineArguments)
 
 // This is the one diagnostic entry point that remains in a shipped binary.
 // Keep it argc==2 and value-free: it only queries the app's own symbol catalog.
-if arguments.count == 2 && arguments[1] == "--verify-symbols" {
+if commandLineArguments.count == 2 && commandLineArguments[1] == "--verify-symbols" {
     exit(SymbolCatalogCheck.run() ? 0 : 1)
 }
 
@@ -29,17 +37,17 @@ if arguments.count == 2 && arguments[1] == "--verify-symbols" {
 //   * `AWAITING_USER_APPROVAL` に到達 ⇒ entitlement と署名は OS に受理された
 //   * `MISSING_ENTITLEMENT` / `FORBIDDEN_BY_SYSTEM_POLICY` ⇒ 受理されていない
 // つまり **notarize が本当に必要かどうかを、人に notarize を頼む前に切り分けられる。**
-if arguments.contains("--activate-extension") {
+if commandLineArguments.contains("--activate-extension") {
     SystemExtensionActivationProbe.run()   // 内部で exit する
 }
 
 // `--ui-walk` は **UI のボタンを押したのと同じ経路**（SessionCoordinator）を歩き、
 // 画面に出る文言の遷移を印字する。失敗が「未接続」に化けていないかを実測するため。
-if arguments.contains("--ui-walk-selected") {
+if commandLineArguments.contains("--ui-walk-selected") {
     // 保存済みの接続先と選択をそのまま使って歩く（「選んで接続できる」の実測）。
     UIWalkProbe.run(useSavedProfiles: true)   // 内部で exit する
 }
-if arguments.contains("--ui-walk") {
+if commandLineArguments.contains("--ui-walk") {
     UIWalkProbe.run()   // 内部で exit する
 }
 
@@ -48,46 +56,62 @@ if arguments.contains("--ui-walk") {
 // UI の配線そのものを実測するための入口（別経路で検証すると意味が無い）。
 for (flag, action) in [("--ui-connect", "connect"), ("--ui-disconnect", "disconnect"),
                       ("--ui-status", "status")] {
-    if arguments.contains(flag) {
-        UIConnectProbe.run(action: action, arguments: arguments)   // 内部で exit する
+    if commandLineArguments.contains(flag) {
+        UIConnectProbe.run(action: action, arguments: commandLineArguments)   // 内部で exit する
     }
 }
 
 // `--profile-add` / `--profile-list` は**製品と同じ ProfileStoreObject** を通して
 // 保存と読み出しを行う。「保存できる」はプロセスを跨いで残ることなので、別プロセスで
 // 読み直せなければ保存できていない。初回起動の種 1 件が失敗を隠すのを防ぐ。
-if arguments.contains("--profile-add") {
-    ProfilePersistenceProbe.run(add: true, arguments: arguments)   // 内部で exit する
+if commandLineArguments.contains("--profile-add") {
+    ProfilePersistenceProbe.run(add: true, arguments: commandLineArguments)   // 内部で exit する
 }
-if arguments.contains("--profile-set-auto") {
-    ProfilePersistenceProbe.run(add: false, arguments: arguments)  // 内部で exit する
+if commandLineArguments.contains("--profile-set-auto") {
+    ProfilePersistenceProbe.run(add: false, arguments: commandLineArguments)  // 内部で exit する
 }
-if arguments.contains("--profile-select") {
-    ProfilePersistenceProbe.run(add: false, arguments: arguments)  // 内部で exit する
+if commandLineArguments.contains("--profile-select") {
+    ProfilePersistenceProbe.run(add: false, arguments: commandLineArguments)  // 内部で exit する
 }
-if arguments.contains("--profile-remove") {
-    ProfilePersistenceProbe.run(add: false, arguments: arguments)  // 内部で exit する
+if commandLineArguments.contains("--profile-remove") {
+    ProfilePersistenceProbe.run(add: false, arguments: commandLineArguments)  // 内部で exit する
 }
-if arguments.contains("--profile-list") {
-    ProfilePersistenceProbe.run(add: false, arguments: arguments)  // 内部で exit する
+if commandLineArguments.contains("--profile-list") {
+    ProfilePersistenceProbe.run(add: false, arguments: commandLineArguments)  // 内部で exit する
 }
 
 // `--reconnect-drill <mode>` は自動再接続を実測する。
 // mode: recover / cancel / off / userstop（詳細は ReconnectDrillProbe.swift）。
-if arguments.contains("--reconnect-drill") {
-    ReconnectDrillProbe.run(arguments: arguments)   // 内部で exit する
+if commandLineArguments.contains("--reconnect-drill") {
+    ReconnectDrillProbe.run(arguments: commandLineArguments)   // 内部で exit する
 }
 
 // `--set-credential` はパスワードを **stdin から**受け取り、アプリのアクセスグループの
 // Keychain に入れ、その永続参照を VPN 構成に載せる。argv にもファイルにも出さない。
-if arguments.contains("--set-credential") {
-    VPNCredentialCommand.run(arguments: arguments)   // 内部で exit する
+if commandLineArguments.contains("--set-credential") {
+    VPNCredentialCommand.run(arguments: commandLineArguments)   // 内部で exit する
 }
 
 // `--start-tunnel` は VPN 構成を作ってトンネルを開始し、状態遷移と 30 秒の生存を
 // 観測して終わる。N9（macOS 26 で NE プロバイダが SIGKILL される報告）の切り分け用。
-if arguments.contains("--start-tunnel") {
+if commandLineArguments.contains("--start-tunnel") {
     VPNTunnelProbe.run()   // 内部で exit する
+}
+
+#else
+
+// ★ probe 入口はこのビルドに含まれない。黙って GUI を立てると、CLI から呼ぶ
+//   検証スクリプトが **FAIL も出さずに無言でハングする**（実測: 7 フラグすべて
+//   6 秒 alarm で rc=142・出力なし）。だから名指しで拒否して非 0 で終わる。
+//   未知の `--` を一括で拒否してはならない理由は ProbeFlags.swift を参照。
+if let used = commandLineArguments.first(where: { ProbeFlags.all.contains($0) }) {
+    FileHandle.standardError.write(Data("""
+        \(used) はこのビルドに含まれていません（probe 入口は SSTP_PROBES ビルド専用）。
+        検証用の版を作る:
+          SSTP_PROBES=1 ./scripts/build-app.sh
+
+        """.utf8))
+    exit(64)
 }
 
 #endif

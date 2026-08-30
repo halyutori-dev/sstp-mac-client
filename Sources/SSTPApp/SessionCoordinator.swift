@@ -50,7 +50,7 @@ final class SessionCoordinator: ObservableObject {
     /// シートを開いたときに最初に出すページ。検証用の CLI フラグでだけ動く
     /// （実装者は UI をクリックできないので、2 ページ目を目で見る手段が必要）。
     var sheetInitialPage: ProfileEditorSheet.Page {
-        DevSwitches.opensCredentialSheet(arguments: arguments) ? .credential : .form
+        DevSwitches.opensCredentialSheet ? .credential : .form
     }
     /// プロファイルの保存に失敗した理由。**黙って捨てない。**
     @Published var profileError: String?
@@ -159,15 +159,31 @@ final class SessionCoordinator: ObservableObject {
         applyIdleState()
     }
 
+    /// ★ 戻り値を必ず見る。read-only の保存では削除が起きないので、
+    ///   見ないと**起きていない成功を画面へ報告する**（ladder は描画される）。
     func removeSelectedProfile() {
         guard let p = profiles.selected else { return }
-        profiles.remove(id: p.id)
+        guard profiles.remove(id: p.id) else {
+            let why = profiles.lastError ?? "保存が read-only のため変更できません。"
+            profileError = why
+            append("FAILED 接続先を削除できませんでした: \(why)")
+            applyIdleState()
+            return
+        }
+        profileError = nil
         append("接続先を削除しました: \(p.name)")
         applyIdleState()
     }
 
     func select(_ profile: ConnectionProfile) {
-        profiles.select(id: profile.id)
+        guard profiles.select(id: profile.id) else {
+            let why = profiles.lastError ?? "この接続先を選択できません。"
+            profileError = why
+            append("FAILED 接続先を選択できませんでした: \(why)")
+            applyIdleState()
+            return
+        }
+        profileError = nil
         append("接続先を選択: \(profile.name) — \(profile.destinationLabel)")
         applyIdleState()
     }

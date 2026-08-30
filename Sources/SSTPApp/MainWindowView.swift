@@ -65,7 +65,7 @@ struct MainWindowView: View {
         .task {
             // 検証用: 設定画面を開いた状態にする（実装者はクリックできない）。
             // **製品の操作面は増えない**（メニューと主画面のボタンが正規の入口）。
-            if DevSwitches.opensSettings(arguments: arguments) {
+            if DevSwitches.opensSettings {
                 openWindow(id: SSTPClientApp.settingsWindowID)
             }
         }
@@ -154,7 +154,10 @@ struct MainWindowView: View {
             }
             // ★ セッション中は一覧をいじれない。いじれると「接続中の接続先」と
             //   「画面に選ばれている接続先」が食い違い、どちらが真か分からなくなる。
-            .disabled(coordinator.isBusy)
+            //   read-only（保存の一部を読めなかった）ときも同じ理由で塞ぐ:
+            //   押しても書けないので、押せる見た目のままにすると「押しても何も
+            //   起きない画面」になる。保護メッセージは上の Label に出ている。
+            .disabled(coordinator.isBusy || profiles.isReadOnly)
         }
     }
 

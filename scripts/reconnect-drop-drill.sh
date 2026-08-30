@@ -22,10 +22,54 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 PROFILE="${1:-拠点A}"
-APP="/Applications/SSTP Client.app/Contents/MacOS/SSTPApp"
-[ -x "$APP" ] || { echo "FAIL: $APP が無い（先に build-app.sh + /Applications へ設置）"; exit 1; }
+# ★ probe 入口は **SSTP_PROBES ビルドにしか無い**（R4-3）。出荷版は別バンドル名で、
+#   probe 版は `SSTP Client (probes).app` として出力される。既定をそちらにする。
+#   出荷版を指すと probe フラグは素通りして GUI が立ち、**無言でハングする**（実測）。
+APP="${SSTP_DRILL_APP:-/Applications/SSTP Client (probes).app/Contents/MacOS/SSTPApp}"
+[ -x "$APP" ] || {
+  echo "FAIL: $APP が無い"
+  echo "      probe 版を作って設置する:"
+  echo "        SSTP_PROBES=1 ./scripts/build-app.sh"
+  echo "        ditto \"build/SSTP Client (probes).app\" \"/Applications/SSTP Client (probes).app\""
+  echo "      別の場所を使うなら SSTP_DRILL_APP で指定する。"
+  exit 1
+}
 
 say() { printf '%s\n' "$*"; }
+
+# ★ preflight: probe 入口が**本当に応答するか**を、ハングしない入口で先に確かめる。
+#   出荷版を指していると probe フラグは GUI を立てて終了しないので、
+#   ここを置かないと最初のコマンドで無言のまま止まる（実測: 出力ゼロで 70 秒経過）。
+say "==> probe 入口の存在を確認する（応答しなければ出荷版を指している）"
+PREFLIGHT_OUT=$(mktemp /tmp/reconnect-drill-preflight.XXXXXX)
+"$APP" --profile-list > "$PREFLIGHT_OUT" 2>&1 &
+PREFLIGHT_PID=$!
+PREFLIGHT_OK=0
+for _ in $(seq 1 20); do          # 最大 10 秒
+  kill -0 "$PREFLIGHT_PID" 2>/dev/null || { PREFLIGHT_OK=1; break; }
+  sleep 0.5
+done
+if [ "$PREFLIGHT_OK" -ne 1 ]; then
+  kill -9 "$PREFLIGHT_PID" 2>/dev/null
+  wait "$PREFLIGHT_PID" 2>/dev/null
+  say "FAIL: probe 入口が応答しない（10 秒経っても終了しなかった）"
+  say "      $APP は出荷版（SSTP_PROBES=0）と思われる。probe フラグは素通りして"
+  say "      GUI が立ち上がるだけなので、この drill は測定できない。"
+  say "      SSTP_PROBES=1 で作った版を指すこと。"
+  rm -f "$PREFLIGHT_OUT"
+  exit 1
+fi
+wait "$PREFLIGHT_PID" 2>/dev/null
+PREFLIGHT_RC=$?
+if [ "$PREFLIGHT_RC" -ne 0 ]; then
+  say "FAIL: probe 入口 --profile-list が rc=$PREFLIGHT_RC で終了した"
+  sed 's/^/      | /' "$PREFLIGHT_OUT"
+  say "      probe 入口を含む版か確認すること（SSTP_PROBES=1）。"
+  rm -f "$PREFLIGHT_OUT"
+  exit 1
+fi
+rm -f "$PREFLIGHT_OUT"
+say "  PASS probe 入口は応答した"
 
 say "==> 対象プロファイル: $PROFILE に自動再接続を ON にする"
 "$APP" --profile-set-auto "$PROFILE=on" | sed 's/^/  /'

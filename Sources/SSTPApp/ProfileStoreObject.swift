@@ -191,23 +191,33 @@ final class ProfileStoreObject: ObservableObject {
         persist()
     }
 
-    func remove(id: UUID) {
+    /// 削除できたら true。**read-only では何もせず false**。
+    ///
+    /// ★ 戻り値が必要な理由: 呼び出し側（`SessionCoordinator`）が結果を見ずに
+    ///   「接続先を削除しました」と画面へ出していた。read-only では削除が起きないので、
+    ///   **起きていない成功を報告する**形になっていた（ladder は画面に描画される）。
+    @discardableResult
+    func remove(id: UUID) -> Bool {
         guard !isReadOnly else {
             lastError = readOnlyMessage
-            return
+            return false
         }
         profileSet.remove(id: id)
         persist()
+        return true
     }
 
-    /// 選択。実在しない id は `ProfileSet` が拒否する（選択は動かない）。
-    func select(id: UUID) {
+    /// 選択できたら true。実在しない id は `ProfileSet` が拒否し、
+    /// read-only では何もせず、どちらも false を返す（選択は動かない）。
+    @discardableResult
+    func select(id: UUID) -> Bool {
         guard !isReadOnly else {
             lastError = readOnlyMessage
-            return
+            return false
         }
-        guard profileSet.select(id: id) else { return }
+        guard profileSet.select(id: id) else { return false }
         persist()
+        return true
     }
 
     var selected: ConnectionProfile? { profileSet.selected }

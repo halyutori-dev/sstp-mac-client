@@ -97,17 +97,51 @@ echo "  entitlements     : $VARIANT"
 echo "    app    : $(basename "$APP_ENT")"
 echo "    tunnel : $(basename "$TUNNEL_ENT")"
 
+# ★ secure timestamp の実効値をここで決める（署名段より前）。出荷ゲートの対象判定に
+#   使うため。同じ規則を 2 箇所に書くとドリフトするので、変数を後段と共有する。
+#   probe ビルドは配布不能でなければならないので timestamp を強制的に外す。
+TIMESTAMP_MODE="${SSTP_TIMESTAMP:-on}"
+if [ "$PROBES" = "1" ]; then
+  if [ "${SSTP_TIMESTAMP:-}" != "off" ] && [ "$MODE" = "devid" ]; then
+    echo "  ⚠️  SSTP_PROBES=1 forces SSTP_TIMESTAMP=off (probe artifacts are not distributable)."
+  fi
+  TIMESTAMP_MODE="off"
+fi
+
 # Install-time ACL behavior remains warning/continue in sstpcred.  This is a
 # separate release gate: an unresolved READABLE or INCONCLUSIVE M1 result must
-# not become a shipped Developer ID distribution artifact.
-if [ "$MODE" = "devid" ] && [ "$VARIANT" = "distribution" ] && [ "$PROBES" = "0" ]; then
+# not become a shipped Developer ID artifact.
+#
+# ★ 判定は entitlements の変種ではなく「**この成果物が notarize 可能か**」で行う。
+#   以前は `VARIANT = distribution` を条件にしていたため、
+#   `SSTP_ENTITLEMENTS=development SSTP_SIGN=devid` がゲートを素通りして
+#   **Developer ID 署名 + secure timestamp 付き（= notarize 可能）** の成果物を
+#   作れる抜け道が残っていた（監査で実測）。配布可能性は変種ではなく
+#   「devid 署名 × secure timestamp あり × probe でない」で決まる。
+#
+#   `SSTP_TIMESTAMP=off` を選んだ場合はゲートを外すが、その成果物は
+#   **notarize できない**ことを後段の署名検査が実際に確認する（意図と成果物の一致）。
+#   これがローカル検証の逃げ道であり、配布経路にはならない。
+DISTRIBUTABLE=0
+if [ "$MODE" = "devid" ] && [ "$PROBES" = "0" ] && [ "$TIMESTAMP_MODE" != "off" ]; then
+  DISTRIBUTABLE=1
+fi
+if [ "$DISTRIBUTABLE" = "1" ]; then
+  echo "  release gate: 対象（devid 署名 + secure timestamp + 非 probe = notarize 可能）"
   [ -f "$RELEASE_SECURITY_GATE" ] || die "release security gate が無い: $RELEASE_SECURITY_GATE"
   bash "$RELEASE_SECURITY_GATE" "$SECURITY_MEASUREMENTS"
   RC=$?
   [ $RC -eq 0 ] || die "release security gate が出荷を拒否した（rc=${RC}）"
   ok "release security gate: M1 の出荷条件を満たした"
-elif [ "$PROBES" = "1" ] && [ "$MODE" = "devid" ] && [ "$VARIANT" = "distribution" ]; then
-  echo "  ⚠️  probe build: R4-1 release gate is skipped because this artifact is non-distributable"
+else
+  # なぜ対象外かを必ず名指しする（黙ってスキップすると「通った」と読める）。
+  if [ "$MODE" != "devid" ]; then
+    echo "  release gate: 対象外（署名モードが $MODE。Developer ID ではない）"
+  elif [ "$PROBES" = "1" ]; then
+    echo "  release gate: 対象外（probe ビルドは配布不能な別成果物）"
+  else
+    echo "  release gate: 対象外（SSTP_TIMESTAMP=off ⇒ notarize 不可。配布経路ではない）"
+  fi
 fi
 
 PROBE_MARKER="$OUT_DIR/PROBE-BUILD-DO-NOT-DISTRIBUTE"
@@ -256,7 +290,13 @@ if [ "$PROBES" = "1" ]; then
   echo "  Swift probe 定義 : -DSSTP_PROBES"
 fi
 for PROD in "$EXECUTABLE" "$TUNNEL_TARGET"; do
-  swift build -c release --scratch-path "$SCRATCH" "${SWIFT_PROBE_ARGS[@]}" --product "$PROD"
+  # ★ `${A[@]+"${A[@]}"}` でなければならない（実測で踏んだ、2026-08-30）。
+  #   素の `"${A[@]}"` は **bash 3.2 の `set -u` が空配列を unbound variable として
+  #   殺す**。`#!/bin/bash` は macOS では 3.2.57 なので、`SSTP_PROBES=0`（既定の
+  #   出荷版）のビルドが swift build に到達せず死んでいた。しかも死ぬ位置は
+  #   probe シンボルの不在検査より手前で、**その検査が一度も走っていなかった。**
+  #   回帰は scripts/test-build-app-shell.sh が実フラグメントを実行して見張る。
+  swift build -c release --scratch-path "$SCRATCH" ${SWIFT_PROBE_ARGS[@]+"${SWIFT_PROBE_ARGS[@]}"} --product "$PROD"
   RC=$?
   [ $RC -eq 0 ] || die "swift build --product $PROD exited $RC"
   ok "swift build --product $PROD exit 0"
@@ -272,23 +312,34 @@ for B in "$BIN_DIR/$EXECUTABLE" "$BIN_DIR/$TUNNEL_TARGET"; do
 done
 
 # ─────────────────────────────────────────────────────────────────────────
-# WP5/R4-3: read the probe-name declaration from the test target, then inspect
-# the actual executable.  The test-side list is the sole allowlist: shipping
-# and probe builds only differ in the expected direction of this assertion.
-step "probe symbol gate（nm + test-side declaration）"
-PROBE_PIN="$REPO/Tests/SSTPCoreTests/Diagnostics/ProbeSymbolPinTests.swift"
-[ -s "$PROBE_PIN" ] || die "probe type declaration が無い: $PROBE_PIN"
-PROBE_PIN_RANGE="$OUT_DIR/.probe-pin-range"
+# WP5/R4-3: read the probe-name list, then inspect the actual executable.
+# The list is the sole allowlist: shipping and probe builds only differ in the
+# expected direction of this assertion.
+#
+# ★ 一覧は**テキストファイル**から読む（Swift を sed で解釈しない）。
+#   以前は Swift 宣言を `sed -n '/static let probeTypeNames/,/]/p'` で切り出して
+#   いたが、宣言を 1 行に書き直すと範囲が 9 行 → 55 行へ膨らみ（実測）、
+#   散文中の 1 語の文字列リテラルが 1 つ入るだけで偽の probe 名が混じる形だった。
+#   Swift テスト側も同じファイルを読むので、二重管理は生まれない。
+step "probe symbol gate（nm + probe-type-names.txt）"
+PROBE_NAME_LIST="$REPO/Tests/SSTPCoreTests/Diagnostics/probe-type-names.txt"
+[ -s "$PROBE_NAME_LIST" ] || die "probe 型名の一覧が無い/空: $PROBE_NAME_LIST"
 PROBE_NAMES_FILE="$OUT_DIR/.probe-type-names"
-sed -n '/static let probeTypeNames/,/]/p' "$PROBE_PIN" > "$PROBE_PIN_RANGE"
-RC=$?
-[ $RC -eq 0 ] || die "probe type declaration の切り出しに失敗した (rc=$RC)"
-grep -oE '"[A-Za-z][A-Za-z0-9_]*"' "$PROBE_PIN_RANGE" \
-  | sed 's/^"//; s/"$//' > "$PROBE_NAMES_FILE"
+grep -vE '^[[:space:]]*(#|$)' "$PROBE_NAME_LIST" \
+  | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' > "$PROBE_NAMES_FILE"
 RC=${PIPESTATUS[0]}
-[ $RC -eq 0 ] || die "probe type declaration の読み出しに失敗した (rc=$RC)"
-PROBE_TYPE_COUNT=$(wc -l < "$PROBE_NAMES_FILE" | tr -d ' ')
-[ "$PROBE_TYPE_COUNT" -gt 0 ] || die "probe type declaration が空"
+[ $RC -eq 0 ] || die "probe 型名の読み出しに失敗した (rc=$RC)"
+PROBE_TYPE_COUNT=$(grep -c . "$PROBE_NAMES_FILE" | tr -d ' ')
+[ "$PROBE_TYPE_COUNT" -gt 0 ] || die "probe 型名の一覧が空（双方向検査が空振りする）"
+# 名前に使えない文字が混ざっていたら、一覧の読み方が壊れている。
+grep -vE '^[A-Za-z][A-Za-z0-9_]*$' "$PROBE_NAMES_FILE" > "$OUT_DIR/.probe-name-bad"
+if [ -s "$OUT_DIR/.probe-name-bad" ]; then
+  echo "  一覧に型名として不正な行がある:" >&2
+  sed 's/^/    | /' "$OUT_DIR/.probe-name-bad" >&2
+  rm -f "$OUT_DIR/.probe-name-bad"
+  die "probe 型名の一覧が壊れている: $PROBE_NAME_LIST"
+fi
+rm -f "$OUT_DIR/.probe-name-bad"
 ok "test-side probe type declaration: $PROBE_TYPE_COUNT names"
 
 NM_RAW="$OUT_DIR/.nm-$EXECUTABLE.raw"
@@ -330,7 +381,7 @@ while IFS= read -r PROBE_NAME || [ -n "$PROBE_NAME" ]; do
       || die "probe symbol が残っている（shipping build）: $PROBE_NAME ($PROBE_COUNT)"
   fi
 done < "$PROBE_NAMES_FILE"
-rm -f "$PROBE_PIN_RANGE" "$PROBE_NAMES_FILE" "$SYMBOL_CATALOG_COUNT_FILE" \
+rm -f "$PROBE_NAMES_FILE" "$SYMBOL_CATALOG_COUNT_FILE" \
       "$OUT_DIR/.probe-count" "$NM_DUMP" "$NM_RAW"
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -411,16 +462,11 @@ step "codesign（内側 → 外側。順序を逆にすると外側の封が壊�
 #   という状況ではローカル検証を続けられる。
 #   **ただし secure timestamp の無いバンドルは notarize できず配布できない。**
 #   だから既定にせず、選んだときは大声で言う。
-TIMESTAMP_MODE="${SSTP_TIMESTAMP:-on}"
+# ★ `TIMESTAMP_MODE` は**出荷ゲートの手前で決めてある**（同じ規則を 2 箇所に書くと
+#   ドリフトするので、ここでは再代入しない）。probe ビルドの強制 off もそこで済み。
+#   Probe artifacts may be Developer ID signed for an on-device measurement,
+#   but must never be notarizable or mistaken for the shipping app.
 if [ "$MODE" = "devid" ]; then
-  if [ "$PROBES" = "1" ]; then
-    # Probe artifacts may be Developer ID signed for an on-device measurement,
-    # but must never be notarizable or mistaken for the shipping app.
-    if [ "${SSTP_TIMESTAMP:-}" != "off" ]; then
-      echo "  ⚠️  SSTP_PROBES=1 forces SSTP_TIMESTAMP=off (probe artifacts are not distributable)."
-    fi
-    TIMESTAMP_MODE="off"
-  fi
   if [ "$TIMESTAMP_MODE" = "off" ]; then
     echo
     echo "  ⚠️⚠️  SSTP_TIMESTAMP=off — secure timestamp を付けずに署名します。"
@@ -536,6 +582,32 @@ step "SF Symbols catalog check（組み上がったバイナリを実行する�
 RC=$?
 [ $RC -eq 0 ] || die "--verify-symbols exited $RC"
 ok "--verify-symbols exit 0"
+
+# ★ 出荷版が probe フラグを**名指しで拒否する**ことを、実成果物で確かめる。
+#   R4-3 で probe 入口を #if の内側へ移したので、拒否が無いと probe フラグは
+#   素通りして GUI が立ち、CLI から呼ぶ検証スクリプトが**無言でハングする**
+#   （実測: reconnect-drop-drill.sh が出力ゼロで 70 秒経過した）。
+#   拒否は exit 64（EX_USAGE）。GUI が立ってしまうと 10 秒で timeout させて die する。
+if [ "$PROBES" = "0" ]; then
+  "$APP/Contents/MacOS/$EXECUTABLE" --profile-list >"$OUT_DIR/.probe-reject.out" 2>&1 &
+  REJECT_PID=$!
+  REJECT_DONE=0
+  for _ in $(seq 1 20); do
+    kill -0 "$REJECT_PID" 2>/dev/null || { REJECT_DONE=1; break; }
+    sleep 0.5
+  done
+  if [ "$REJECT_DONE" -ne 1 ]; then
+    kill -9 "$REJECT_PID" 2>/dev/null
+    wait "$REJECT_PID" 2>/dev/null
+    rm -f "$OUT_DIR/.probe-reject.out"
+    die "出荷版が probe フラグを拒否せず終了しなかった（GUI が立った = 無言ハング）"
+  fi
+  wait "$REJECT_PID" 2>/dev/null
+  RC=$?
+  rm -f "$OUT_DIR/.probe-reject.out"
+  [ $RC -eq 64 ] && ok "出荷版は probe フラグを拒否した（exit 64）" \
+                 || die "出荷版の probe フラグ拒否が exit $RC（64 を期待）"
+fi
 
 echo
 # ★ 運用上の罠（実測で踏んだ）: システム拡張は**バージョンが同じだと OS が

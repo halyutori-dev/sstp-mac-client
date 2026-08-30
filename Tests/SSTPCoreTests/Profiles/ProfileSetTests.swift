@@ -265,3 +265,78 @@ extension ProfileSetTests {
                       "保存形式に autoReconnect が無い（設定が永続化されない）: \(json)")
     }
 }
+
+// MARK: - 6. ★本番が通る復元経路（decodeTolerant）を、同じ強さで固定する
+
+extension ProfileSetTests {
+
+    /// ★ なぜ必要か（監査で見つけた形、2026-08-30）:
+    ///
+    ///   R4-2 で本番の復元経路は `decodeTolerant` に切り替わった。ところが
+    ///   §5 の昇格テストと §4 の上限テストは **strict な `decode` を呼び続けていた** —
+    ///   つまり `ProfileSet.decode` はテストからしか呼ばれない状態になり、
+    ///   「フィールドを足したときに保存を壊さない」守りが**本番経路から外れていた。**
+    ///
+    ///   `decodeTolerant` の 1 件ごとの昇格が壊れると、旧形式の保存は全件 drop され、
+    ///   read-only になって一覧が空で立ち上がる。それでも §5 は緑のまま通る。
+    ///   ⇒ 本番経路にも同じ期待を置く。
+    func testTheProductionTolerantPathAlsoUpgradesTheLegacyFormat() throws {
+        let result = try ProfileSet.decodeTolerant(Data(Self.legacyPayload.utf8))
+        XCTAssertEqual(result.dropCount, 0,
+                       "旧形式が落とされている（利用者の一覧が空になり read-only になる）")
+        XCTAssertEqual(result.profileSet.profiles.count, 1,
+                       "旧形式の保存が読めていない")
+        XCTAssertEqual(result.profileSet.profiles.first?.name, "旧形式")
+        XCTAssertEqual(result.profileSet.profiles.first?.host, "vpn.example.com")
+        XCTAssertEqual(result.profileSet.profiles.first?.autoReconnect, false,
+                       "旧形式から昇格したプロファイルが自動再接続 ON になっている")
+        XCTAssertEqual(result.profileSet.selectedID, result.profileSet.profiles.first?.id,
+                       "選択が復元されていない")
+    }
+
+    /// 上限も本番経路で拒否すること（raw 配列長で見るので寛容 decode でも回避できない）。
+    func testTheProductionTolerantPathAlsoRefusesTooManyProfiles() throws {
+        var set = ProfileSet()
+        set.profiles = try (0 ... ProfileSet.maxProfiles).map { try profile("P\($0)") }
+        XCTAssertGreaterThan(set.profiles.count, ProfileSet.maxProfiles)
+        XCTAssertThrowsError(try ProfileSet.decodeTolerant(try set.encoded()))
+    }
+
+    /// ★ 同じ入力に対して strict と tolerant が**同じ結果**を返すこと。
+    ///
+    ///   同一ロジックの 2 実装はドリフトする。strict 側は本番から外れたので、
+    ///   ここで機械的に縛る（片方だけ直す変更を赤にする）。
+    ///   壊れた 1 件を含む入力は定義上ふるまいが違うので対象にしない。
+    func testTolerantAndStrictDecodeAgreeOnValidPayloads() throws {
+        var withTwo = ProfileSet()
+        try withTwo.upsert(try profile("A"))
+        try withTwo.upsert(try profile("B", host: "b.example"))
+
+        var withAuto = ProfileSet()
+        try withAuto.upsert(try ConnectionProfile.make(name: "auto", host: "a.example",
+                                                       port: 8443, sni: "sni.example",
+                                                       username: "u", autoReconnect: true))
+
+        var dangling = withTwo
+        dangling.selectedID = UUID()          // 実在しない選択（両方が修復する経路）
+
+        let payloads: [(String, Data)] = [
+            ("legacy", Data(Self.legacyPayload.utf8)),
+            ("empty", try ProfileSet().encoded()),
+            ("two", try withTwo.encoded()),
+            ("autoReconnect", try withAuto.encoded()),
+            ("danglingSelection", try dangling.encoded()),
+        ]
+
+        // 観測床: 対象が実際に 5 通り走っていること（0 件実行の緑を作らない）。
+        XCTAssertEqual(payloads.count, 5)
+
+        for (label, data) in payloads {
+            let strict = try ProfileSet.decode(data)
+            let tolerant = try ProfileSet.decodeTolerant(data)
+            XCTAssertEqual(tolerant.dropCount, 0, "\(label): 妥当な入力で件数が落ちた")
+            XCTAssertEqual(tolerant.profileSet, strict,
+                           "\(label): strict と tolerant の復元結果が食い違う")
+        }
+    }
+}

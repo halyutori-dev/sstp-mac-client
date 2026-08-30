@@ -6,14 +6,22 @@ revisions recorded here.
 
 ## Inventory
 
+
+> **パスの表記について**: 参照ツリーはリポジトリの外に置く。既定の場所は
+> **リポジトリの隣の `sstp-reference-trees/`** で、`SSTP_REFERENCE_TREES` 環境変数で
+> 上書きできる（`Tests/SSTPCoreTests/PPP/IPCPTests.swift` の
+> `referenceTreesRoot` が唯一の解決点）。
+> 以前ここには開発機の絶対パスが直接書かれていたが、コミットするとユーザー名と
+> ディレクトリ構成が履歴に残るので、`$SSTP_REFERENCE_TREES` 表記に統一した。
+
 | Tree | Licence | Location | Pinned revision |
 |---|---|---|---|
 | `kittoku/Open-SSTP-Client` | **MIT** | **in repo**: `third_party/open-sstp-client/` | `5f97511c3afff7dcf76b763882e0e29207ad1a36` |
-| `SoftEtherVPN/SoftEtherVPN` (5.x) | **Apache-2.0** | outside repo: `/PATH/TO/sstp-reference-trees/softether-5x/` | `84069c1238bcd53822a930a292560f58266958e6` |
-| `sstp-client 1.0.20` | **GPL-2.0** | outside repo: `/PATH/TO/sstp-reference-trees/sstp-client-1.0.20/` | no VCS — see digest below |
+| `SoftEtherVPN/SoftEtherVPN` (5.x) | **Apache-2.0** | outside repo: `$SSTP_REFERENCE_TREES/softether-5x/` | `84069c1238bcd53822a930a292560f58266958e6` |
+| `sstp-client 1.0.20` | **GPL-2.0** | outside repo: `$SSTP_REFERENCE_TREES/sstp-client-1.0.20/` | no VCS — see digest below |
 
 The two out-of-repo trees share the parent directory
-`/PATH/TO/sstp-reference-trees/`,
+`$SSTP_REFERENCE_TREES/`,
 which is deliberately a **sibling of the repo, not inside it**, so no build,
 packaging or `swift test` glob can pick them up by accident.
 
@@ -75,7 +83,7 @@ out-of-repo place avoids a later scramble.
   reproduced with:
 
   ```sh
-  find /PATH/TO/sstp-reference-trees/sstp-client-1.0.20 \
+  find $SSTP_REFERENCE_TREES/sstp-client-1.0.20 \
     -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256
   ```
 

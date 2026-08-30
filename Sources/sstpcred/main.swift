@@ -145,6 +145,48 @@ let mode = CommandLine.arguments.dropFirst().first ?? ""
 
 switch mode {
 case "--install":
+    // ★ 保存の前に、この保存先が**何を守れないか**を必ず言う。
+    //
+    //   ここで述べるのは M1 の測定結果ではなく、**設計上つねに真な事実**である:
+    //   項目のキーは (service, account) = (固定の service 文字列, --user の値) で、
+    //   **OS ユーザーの uid も所有者も、接続先ホストも含まない**。
+    //   保存先も System キーチェーンなので、1 台の Mac の複数 OS ユーザーは
+    //   同じ資格情報を共有する。さらに service が固定なので、**同じ username を使う
+    //   別の接続先も同じ 1 件を共有する**。
+    //   単一ユーザー・単一接続先の環境では運用上の制限にならないが、
+    //   配布物の cross-user 境界としては扱えない。
+    //
+    //   ★ ここは一度間違えた: 計画と doc が「account は (host, username) から作られる」
+    //     と書いていたのをそのまま警告文へ写したが、実装に host は入っていない
+    //     （このツールに --host は無く、service は上の定数）。分離を過大に見せる
+    //     誤りだったので、実装を読み直して直した。
+    //     test-sstpcred-warning.sh が host を主張し直さないことを固定する。
+    //
+    //   ★ このツールは測定を行わない。だから「非 root から読めた／読めなかった」を
+    //     ここで主張してはならない（実測していないことを実測したように書かない）。
+    //     判定は docs/security-measurements.md の記録が持ち、未解決の間は
+    //     build-app.sh が notarize 可能な成果物の生成を止める。
+    //     測定に基づく分岐（判定不能なら die、`--allow-unverified-acl`）は WP12 の
+    //     仕事で、M1 が未実測の間は着手できないため未実装。
+    //
+    //   root 権限の確認より**前**に出す。権限不足で失敗する試行でも、
+    //   利用者はこの性質を知っておくべきだから（副作用は無い）。
+    say("""
+        ⚠️  この資格情報は、この Mac の**全 OS ユーザーで共有される**。
+            保存先: \(systemKeychainPath)
+            項目のキーは (service, account) = ("\(service)", --user の値) で、
+            OS ユーザーの uid も所有者も、接続先ホストも含まない。
+            ⇒ 複数ユーザーの Mac では cross-user の境界として扱えない。
+            ⇒ 同じ --user を使う別の接続先も、この 1 件を共有する。
+
+            非 root プロセスがこの秘密を読めるかどうかは、このツールでは
+            確認していない（測定は行わない）。判定と根拠は
+            docs/security-measurements.md を見ること。判定が未解決の間、
+            build-app.sh は notarize 可能な成果物を作らせない。
+
+            保存は続行する（これが唯一の復旧経路なので塞がない）。
+            中止するなら Ctrl-C。
+        """)
     guard geteuid() == 0 else {
         die("root で実行してください: sudo \(CommandLine.arguments[0]) --install --user <name>", 77)
     }

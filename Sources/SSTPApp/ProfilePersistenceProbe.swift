@@ -22,13 +22,23 @@ enum ProfilePersistenceProbe {
         return arguments[i + 1]
     }
 
+    /// 名前で 1 件消した結果。
+    ///
+    /// ★ 3 値にする理由: 「見つからなかった」と「見つかったが read-only で消せなかった」は
+    ///   別の事実である。2 値だと read-only のときに `NOT FOUND` か `REMOVED` の
+    ///   どちらかを嘘として出すことになる（どちらも実際に起きたことではない）。
+    enum RemoveOutcome: String {
+        case removed = "REMOVED"
+        case notFound = "NOT FOUND"
+        case refused = "REFUSED (read-only)"
+    }
+
     /// 名前で 1 件消す。削除が永続化されるかを別プロセスで確かめるため。
     @MainActor
-    static func remove(named name: String, in store: ProfileStoreObject) -> Bool {
+    static func remove(named name: String, in store: ProfileStoreObject) -> RemoveOutcome {
         guard let target = store.profileSet.profiles.first(where: { $0.name == name })
-        else { return false }
-        store.remove(id: target.id)
-        return true
+        else { return .notFound }
+        return store.remove(id: target.id) ? .removed : .refused
     }
 
     static func run(add: Bool, arguments: [String]) -> Never {
@@ -53,7 +63,7 @@ enum ProfilePersistenceProbe {
                 }
             }
             if let name = arg("--profile-remove", in: arguments) {
-                say(remove(named: name, in: store) ? "REMOVED \(name)" : "NOT FOUND \(name)")
+                say("\(remove(named: name, in: store).rawValue) \(name)")
             }
             if add {
                 let name = arg("--profile-add", in: arguments) ?? "PROBE"

@@ -4,18 +4,51 @@
 
 ## System キーチェーン資格情報は OS ユーザー単位の分離ではない
 
-資格情報の account は `(host, username)` から作られ、OS ユーザーの uid や所有者を
-含まない。保存先も `/Library/Keychains/System.keychain` なので、この設計は 1 台の
-Mac 上の複数 OS ユーザーに対して同じ接続資格情報を共有する。単一ユーザー環境では
-運用上の制限にならないが、Developer ID で配布する成果物の cross-user 境界としては
-扱えない。
+資格情報の項目のキーは `(service, account)` で、`service` は**固定文字列**
+（`com.ratrun.sstpclient.vpn`）、`account` は `--user` の値である。
+**OS ユーザーの uid も所有者も、接続先ホストも含まない。**
+保存先も `/Library/Keychains/System.keychain` なので、この設計は 1 台の Mac 上の
+複数 OS ユーザーに対して同じ接続資格情報を共有する。さらに service が固定なので、
+**同じ `--user` を使う別の接続先も同じ 1 件を共有する**（接続先ごとに分かれない）。
+単一ユーザー・単一接続先の環境では運用上の制限にならないが、Developer ID で配布する
+成果物の cross-user 境界としては扱えない。
+
+★ ここは以前 `(host, username)` と書かれていた（計画の記述を引き継いだもの）。
+実装に host は入っておらず、分離を過大に見せる誤りだったので実装を読み直して訂正した。
 
 非 root から秘密が読めるという M1 の測定結果が `READABLE` で未解決、または測定不能の
-`INCONCLUSIVE` の間、`build-app.sh` は `devid` + `distribution` の出荷を停止する。
-出荷を通すのは `DENIED`、または `READABLE` と `RESOLUTION: RESOLVED` の組み合わせだけ。
-`sstpcred --install` は復旧のため警告して続行する。OS ユーザーごとの資格情報分離
-（uid を鍵導出へ加えることを含む）は、root のシステム拡張が対象ユーザーを知る方法を
-確認してから別途設計するため、本変更では実施しない。
+`INCONCLUSIVE` の間、`build-app.sh` は **notarize 可能な成果物の生成を停止する**
+（対象の決め方は下の「出荷ゲートは『notarize 可能な成果物』を対象にする」を参照）。
+出荷を通すのは `DENIED`、または `READABLE` と解決済みマークの組み合わせだけ
+（正確な行形式は `docs/security-measurements.md`）。
+
+`sstpcred --install` は M1 の判定に**関係なく続行する**（復旧経路を塞がないため）。
+保存の前に「この資格情報はこの Mac の全 OS ユーザーで共有される」という**設計上つねに
+真な事実**を警告として出す（実装済み。`scripts/test-sstpcred-warning.sh` が実バイナリで固定）。
+★ 未実装: 測定に基づく分岐（install 時に非 root 可読性を実測し、判定不能なら die、
+`--allow-unverified-acl` で続行）。これは WP12 の仕事で、M1 が未実測の間は着手できない。
+
+OS ユーザーごとの資格情報分離（uid を鍵導出へ加えることを含む）は、root のシステム
+拡張が対象ユーザーを知る方法を確認してから別途設計するため、本変更では実施しない。
+
+## 出荷ゲートは「notarize 可能な成果物」を対象にする
+
+`build-app.sh` の M1 出荷ゲートは、entitlements の変種ではなく
+**その成果物が notarize 可能かどうか**で対象を決める:
+`SSTP_SIGN=devid` かつ `SSTP_PROBES=0` かつ secure timestamp あり。
+
+以前は `SSTP_ENTITLEMENTS=distribution` を条件にしていたため、
+`SSTP_ENTITLEMENTS=development SSTP_SIGN=devid` がゲートを素通りして
+notarize 可能な成果物を作れる抜け道があった（監査で実測）。配布可能性は変種では
+決まらないので、判定条件をそちらへ移した。対象範囲は
+`scripts/test-build-app-shell.sh` が build-app.sh を実際に走らせて 5 通り固定している。
+
+ゲートを外れるのは、成果物が構造的に配布不能な場合だけ:
+
+* `SSTP_PROBES=1` — 別バンドル名になり、secure timestamp が強制的に外れる。
+* `SSTP_TIMESTAMP=off` — notarize できない。ローカル検証専用の逃げ道。
+  署名後の検査が「本当に timestamp が無いこと」を確認するので、意図と成果物が一致する。
+* `adhoc` 署名 — Developer ID 署名ではない。
 
 ## IPv6 はトンネルを通らない（この実装は IPv4 のみ）
 

@@ -44,7 +44,12 @@ let package = Package(
         //   このターゲットは呼び出すだけに保つ。
         .executableTarget(name: "SSTPTunnel", dependencies: ["SSTPCore"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
+        // ★ この 2 本は **#filePath 経由でテストが直接読む**データで、バンドル資源
+        //   ではない。宣言しないと SwiftPM が「unhandled file」警告を出し続け、
+        //   その中に**本当の取りこぼし**が紛れて見えなくなる。だから明示的に除外する。
         .testTarget(name: "SSTPCoreTests", dependencies: ["SSTPCore"],
+                    exclude: ["Auth/Golden/secret-surface.api-golden.txt",
+                              "Diagnostics/probe-type-names.txt"],
                     swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "SSTPUITests", dependencies: ["SSTPUI", "SSTPCore", "SSTPApp"],
                     swiftSettings: [.swiftLanguageMode(.v6)]),

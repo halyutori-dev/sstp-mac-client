@@ -51,7 +51,7 @@ the value of this oracle depends on it being the code we read.
 ### The source we read is the code that runs
 
 The reference checkout at
-`/PATH/TO/sstp-reference-trees/softether-5x`
+`$SSTP_REFERENCE_TREES/softether-5x`
 has `HEAD == 84069c1238bcd53822a930a292560f58266958e6` — **byte-identical to the
 image's revision label**. Every `Proto_*.c` line number cited in this repo
 therefore refers to the code inside the running container, not to some nearby

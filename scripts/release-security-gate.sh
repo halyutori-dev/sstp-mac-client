@@ -26,26 +26,45 @@ RESOLUTION=""
 RESOLUTION_COUNT=0
 INVALID_RECORD=0
 
+LINES_READ=0
+
 while IFS= read -r LINE || [ -n "$LINE" ]; do
-  case "$LINE" in
+  LINES_READ=$((LINES_READ + 1))
+  # ★ 行頭の空白・タブだけを落として判定する（実測で見つけた穴、2026-08-30）。
+  #   旧実装は `case` が行頭固定だったので、**インデントされた判定行を
+  #   カウントも不正判定もせず黙って無視**していた。その結果
+  #   「インデントされた VERDICT: READABLE + 行頭に残った古い VERDICT: DENIED」で
+  #   PASS していた。何も見えなくなる経路を残してはならない。
+  TRIMMED="${LINE#"${LINE%%[![:space:]]*}"}"
+  case "$TRIMMED" in
     "VERDICT: READABLE") VERDICT="READABLE"; VERDICT_COUNT=$((VERDICT_COUNT + 1)) ;;
     "VERDICT: DENIED") VERDICT="DENIED"; VERDICT_COUNT=$((VERDICT_COUNT + 1)) ;;
     "VERDICT: INCONCLUSIVE") VERDICT="INCONCLUSIVE"; VERDICT_COUNT=$((VERDICT_COUNT + 1)) ;;
     "RESOLUTION: RESOLVED") RESOLUTION="RESOLVED"; RESOLUTION_COUNT=$((RESOLUTION_COUNT + 1)) ;;
     "RESOLUTION: UNRESOLVED") RESOLUTION="UNRESOLVED"; RESOLUTION_COUNT=$((RESOLUTION_COUNT + 1)) ;;
-    "VERDICT:"*)
-      echo "release security gate: invalid VERDICT directive: $LINE" >&2
-      INVALID_RECORD=1 ;;
-    "RESOLUTION:"*)
-      echo "release security gate: invalid RESOLUTION directive: $LINE" >&2
-      INVALID_RECORD=1 ;;
+    *)
+      # ★ 通す形は上の 5 つだけ。それ以外の行が `VERDICT:` / `RESOLUTION:` を
+      #   **どこかに含んでいたら記録不正**にする。
+      #   危険な字面を列挙する形（`VERDICT:*` だけを不正にする等）は、
+      #   blockquote・見出し・文中言及のどれか 1 つを見落とすと黙って通す。
+      #   ⇒ 列挙対象を「壊れた書き方」から「通す形」へ移す。
+      #   この規約のため、doc の散文で `VERDICT:` / `RESOLUTION:` を書いてはならない
+      #   （凡例は `VERDICT` = 値 の形で書く。test-release-security-gate.sh が
+      #   チェックイン済み記録に対して rc=1 を固定しており、破ると rc=2 で落ちる）。
+      case "$LINE" in
+        *"VERDICT:"*|*"RESOLUTION:"*)
+          echo "release security gate: invalid directive line: $LINE" >&2
+          INVALID_RECORD=1 ;;
+      esac ;;
   esac
 done < "$MEASUREMENTS"
-READ_RC=$?
-[ "$READ_RC" -eq 0 ] || {
-  echo "release security gate: failed to read measurement record: $MEASUREMENTS" >&2
+
+# 観測ゼロで緑にしない。空ファイルは VERDICT_COUNT=0 でも止まるが、
+# 「読めたが 0 行だった」と「読めなかった」を区別して名指しする。
+if [ "$LINES_READ" -eq 0 ]; then
+  echo "release security gate: measurement record has no lines: $MEASUREMENTS" >&2
   exit 2
-}
+fi
 
 if [ "$VERDICT_COUNT" -ne 1 ]; then
   echo "release security gate: expected exactly one VERDICT line (found $VERDICT_COUNT)" >&2

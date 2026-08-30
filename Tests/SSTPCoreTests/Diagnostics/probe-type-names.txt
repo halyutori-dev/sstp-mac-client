@@ -1,0 +1,17 @@
+# probe 型名の単一の正。1 行 1 名、`#` 始まりと空行は無視。
+#
+# ★ なぜ Swift ではなくテキストか（監査で見つけた脆さ、2026-08-30）:
+#   build-app.sh は以前この一覧を Swift ソースから
+#     sed -n '/static let probeTypeNames/,/]/p'
+#   で切り出していた。宣言を 1 行に書き直すと範囲が 9 行 → 55 行へ膨らみ
+#   （実測）、散文中の 1 語の文字列リテラルが 1 つ入るだけで偽の probe 名が
+#   混じる形だった。シェルに Swift を解釈させると必ずこうなる。
+#   ⇒ 一覧はここに置き、Swift テストとシェルの**両方がこのファイルを読む**。
+#     改名・統合・削除はこのファイルの 1 箇所を直せば両側が追従する。
+UIConnectProbe
+UIWalkProbe
+ProfilePersistenceProbe
+ReconnectDrillProbe
+VPNTunnelProbe
+VPNCredentialCommand
+SystemExtensionActivationProbe
