@@ -224,21 +224,35 @@ M1 が READABLE で確定し、ACL 再設計が無効と分かったので、残
 rm -rf build/swiftpm        # あるいは SSTP_PURGE_STALE_SCRATCH=1 を付ける
 ```
 
+★ もう一つの罠: **拡張の CFBundleVersion を上げないと OS は古いコピーを動かし続ける。**
+   probe を足しても実行されず、「出力が無い」を「読めなかった」と誤読する。
+   build-app.sh は組んだ版と OS 側の版が同一なら**署名より前に失敗する**ので、
+   気づかないまま進むことはない（override は SSTP_ALLOW_SAME_SYSEX_VERSION=1）。
+
 ```
-# 1. probe 版を作る（配布不能な別成果物。timestamp は強制的に外れる）
+# 1. 拡張の版を上げる（コードを変えたなら必須）
+plutil -replace CFBundleVersion -string "<次の番号>" \
+  Resources/SSTPTunnel/Info.plist Resources/SSTPApp/Info.plist
+
+# 2. probe 版を作る（配布不能な別成果物。timestamp は強制的に外れる）
 SSTP_PROBES=1 SSTP_SIGN=devid ./scripts/build-app.sh
 
-# 2. 候補パスへ 0600 root:wheel のマーカーを置く（本番の資格情報には触らない）
+# 3. sstpcred を probe 定義つきで作る
+#    ★ build-app.sh は sstpcred を作らない（製品バンドルに入れない方針なので）。
+#      probe サブコマンドは #if SSTP_PROBES の内側にあるので、定義を付けて作る。
+swift build -c release --scratch-path build/swiftpm -Xswiftc -DSSTP_PROBES --product sstpcred
+
+# 4. 候補パスへ 0600 root:wheel のマーカーを置く（本番の資格情報には触らない）
 sudo ./build/swiftpm/release/sstpcred --probe-credential-paths
 
-# 3. probe 版を /Applications へ置いて拡張を有効化し、接続を 1 回試す
+# 5. probe 版を /Applications へ置いて拡張を有効化し、接続を 1 回試す
 #    （probe 版は別バンドル名なので出荷版と共存できる）
 
-# 4. 拡張のログを読む
+# 6. 拡張のログを読む
 log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' \
   | grep -E 'credential-path probe|startTunnel options'
 
-# 5. マーカーを片付ける
+# 7. マーカーを片付ける
 sudo ./build/swiftpm/release/sstpcred --probe-credential-paths-clean
 ```
 

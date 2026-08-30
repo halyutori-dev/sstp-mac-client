@@ -1,24 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!--
-  Info.plist — システム拡張 `com.ratrun.sstpclient.tunnel.systemextension` 用。
-  `scripts/build-app.sh` が
-  `SSTP Client.app/Contents/Library/SystemExtensions/com.ratrun.sstpclient.tunnel.systemextension/Contents/Info.plist`
-  へコピーする。
-
-  ★ CFBundleExecutable は **bundle ID と同一文字列**でなければならない（一次資料で確認）。
-    ズレると有効化時に拡張が「見つからない」。SwiftPM のターゲット名にドットは使えないので、
-    ターゲットは `SSTPTunnel` で作り、バンドルへ入れるときにこの名前へリネームする。
-
-  ★ CFBundlePackageType は APPL ではなく **SYSX**。
-
-  ★ NEMachServiceName は `<TeamIdentifierPrefix><bundle id>` の形。
-    コンテナアプリと拡張の XPC 経路の名前になる。
-
-  ★ NEProviderClasses の値は Swift のモジュール修飾名。ターゲット名 `SSTPTunnel` が
-    モジュール名になるので `SSTPTunnel.PacketTunnelProvider`。
-    provider 側に `@objc(...)` を付けると実行時名が変わってここと食い違うので、付けない。
--->
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
@@ -36,7 +17,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.15.0</string>
 	<key>CFBundleVersion</key>
-	<string>16</string>
+	<string>17</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSSystemExtensionUsageDescription</key>

@@ -490,6 +490,66 @@ if [ "$MODE" = "devid" ]; then
                                                      || bad "sysex の profile が無い"
 fi
 [ "$FAILED" -eq 0 ] || die "$FAILED artefact assertion(s) failed"
+# ─────────────────────────────────────────────────────────────────────────
+# ★ バージョン検査は**署名より前**に置く（実測で踏んだ、2026-08-31）。
+#   ここは「情報を印字するだけ」ではなく**失敗しうるゲート**になったので、
+#   署名や --verify-symbols に時間を使う前に落とす。末尾に置いていたせいで、
+#   probe を足したのに版を上げず、古い拡張が動く状態のまま最後まで進んでいた。
+
+# ★ 運用上の罠（実測で踏んだ）: システム拡張は**バージョンが同じだと OS が
+#   入れ替えない**。アプリを更新しても、`/Library/SystemExtensions/` に staged された
+#   古いコピーが動き続ける。変更を反映させるには CFBundleVersion を上げて
+#   活性化要求を出し直す必要がある。ここで組んだ版と OS 側の版を並べて示す。
+step "拡張のバージョン（組んだ版 vs OS に入っている版）"
+BUILT_VER=$(plutil -extract CFBundleShortVersionString raw -o - "$SYSEX/Contents/Info.plist" 2>/dev/null)
+BUILT_BUILD=$(plutil -extract CFBundleVersion raw -o - "$SYSEX/Contents/Info.plist" 2>/dev/null)
+echo "  組んだ版   : $BUILT_VER/$BUILT_BUILD"
+# ★ `*` が付いた行が**有効な**版。`head -1` だと uninstall 待ちの古い版を拾い、
+#   「版が異なる」と誤報する（実測で踏んだ: 0.6.0 と 0.1.0 を比べていた）。
+INSTALLED=$(systemextensionsctl list 2>/dev/null | grep -F "$TUNNEL_ID" | grep -E "^\*" | head -1)
+if [ -z "$INSTALLED" ]; then
+  # 有効な版が無い（未インストール、または全て uninstall 待ち）。
+  INSTALLED=""
+fi
+if [ -n "$INSTALLED" ]; then
+  INST_VER=$(printf '%s' "$INSTALLED" | sed -nE 's/.*\(([^)]*)\).*/\1/p')
+  echo "  OS 側の版  : $INST_VER"
+  if [ "$INST_VER" = "$BUILT_VER/$BUILT_BUILD" ]; then
+    # ★ ここは警告ではなく**失敗**にする（実測で踏んだ、2026-08-31）。
+    #   拡張のコードを変えてもバージョンが同じだと OS は古いコピーを動かし続ける。
+    #   probe を足したのに版を上げずに有効化し、**probe が一度も実行されないまま
+    #   「出力が無い」を観測しかけた**。無視できる警告は、測定を黙って無効化する。
+    #   コードを変えていないと分かっているときだけ override する。
+    if [ "${SSTP_ALLOW_SAME_SYSEX_VERSION:-0}" = "1" ]; then
+      echo "  ⚠️  同一バージョン（$BUILT_VER/${BUILT_BUILD}）。"
+      echo "      SSTP_ALLOW_SAME_SYSEX_VERSION=1 なので続行します。"
+      echo "      拡張のコードを変えているなら、OS は古いコピーを動かし続けます。"
+    else
+      echo
+      echo "  組んだ版と OS 側の版が同一です: $BUILT_VER/$BUILT_BUILD"
+      echo
+      echo "  拡張のコードを変えたなら、このまま有効化しても **OS は古いコピーを"
+      echo "  動かし続けます**（--activate-extension も置き換えません）。"
+      echo "  probe を足した場合、probe が一度も実行されないまま「出力が無い」を"
+      echo "  観測することになります。"
+      echo
+      echo "  対処: Resources/SSTPTunnel/Info.plist と Resources/SSTPApp/Info.plist の"
+      echo "        CFBundleVersion を上げてから作り直す:"
+      echo "          plutil -replace CFBundleVersion -string \"$((BUILT_BUILD + 1))\" \\"
+      echo "            Resources/SSTPTunnel/Info.plist Resources/SSTPApp/Info.plist"
+      echo
+      echo "  拡張のコードを変えていないと分かっているなら:"
+      echo "          SSTP_ALLOW_SAME_SYSEX_VERSION=1 <同じコマンド>"
+      echo
+      die "拡張の版が OS 側と同一（測定・検証が古いコードで走る）"
+    fi
+  else
+    echo "  → 版が異なる。--activate-extension で置き換えが走る。"
+  fi
+else
+  echo "  OS 側の版  : 未インストール"
+fi
+
 
 # ─────────────────────────────────────────────────────────────────────────
 step "codesign（内側 → 外側。順序を逆にすると外側の封が壊れる）"
@@ -645,35 +705,6 @@ if [ "$PROBES" = "0" ]; then
   rm -f "$OUT_DIR/.probe-reject.out"
   [ $RC -eq 64 ] && ok "出荷版は probe フラグを拒否した（exit 64）" \
                  || die "出荷版の probe フラグ拒否が exit ${RC}（64 を期待）"
-fi
-
-echo
-# ★ 運用上の罠（実測で踏んだ）: システム拡張は**バージョンが同じだと OS が
-#   入れ替えない**。アプリを更新しても、`/Library/SystemExtensions/` に staged された
-#   古いコピーが動き続ける。変更を反映させるには CFBundleVersion を上げて
-#   活性化要求を出し直す必要がある。ここで組んだ版と OS 側の版を並べて示す。
-step "拡張のバージョン（組んだ版 vs OS に入っている版）"
-BUILT_VER=$(plutil -extract CFBundleShortVersionString raw -o - "$SYSEX/Contents/Info.plist" 2>/dev/null)
-BUILT_BUILD=$(plutil -extract CFBundleVersion raw -o - "$SYSEX/Contents/Info.plist" 2>/dev/null)
-echo "  組んだ版   : $BUILT_VER/$BUILT_BUILD"
-# ★ `*` が付いた行が**有効な**版。`head -1` だと uninstall 待ちの古い版を拾い、
-#   「版が異なる」と誤報する（実測で踏んだ: 0.6.0 と 0.1.0 を比べていた）。
-INSTALLED=$(systemextensionsctl list 2>/dev/null | grep -F "$TUNNEL_ID" | grep -E "^\*" | head -1)
-if [ -z "$INSTALLED" ]; then
-  # 有効な版が無い（未インストール、または全て uninstall 待ち）。
-  INSTALLED=""
-fi
-if [ -n "$INSTALLED" ]; then
-  INST_VER=$(printf '%s' "$INSTALLED" | sed -nE 's/.*\(([^)]*)\).*/\1/p')
-  echo "  OS 側の版  : $INST_VER"
-  if [ "$INST_VER" = "$BUILT_VER/$BUILT_BUILD" ]; then
-    echo "  ⚠️  同一バージョン。拡張のコードを変えたなら CFBundleVersion を上げないと"
-    echo "      OS は古いコピーを動かし続ける（--activate-extension も置き換えない）。"
-  else
-    echo "  → 版が異なる。--activate-extension で置き換えが走る。"
-  fi
-else
-  echo "  OS 側の版  : 未インストール"
 fi
 
 echo "OK  $APP"

@@ -1,18 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!--
-  Info.plist — `scripts/build-app.sh` が `SSTP Client.app/Contents/Info.plist` へコピーする。
-  Package.swift は凍結面なのでリソース宣言はしていない（SwiftPM のバンドルではなく、
-  スクリプトが手で .app を組む）。リポジトリで読めるようにここに置いてある。
-
-  ★ LSUIElement は **明示的に false**。ユーザーの要求は「ウインドウがあり、かつ
-    メニューバーにも居られる」ことなので、これはアクセサリではなく普通のアプリ。
-    true にすると Dock から消えて ⌘Tab にも出なくなる。
--->
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>ja</string>
+	<key>CFBundleDisplayName</key>
+	<string>SSTP Client</string>
 	<key>CFBundleExecutable</key>
 	<string>SSTPApp</string>
 	<key>CFBundleIdentifier</key>
@@ -21,25 +14,23 @@
 	<string>6.0</string>
 	<key>CFBundleName</key>
 	<string>SSTP Client</string>
-	<key>CFBundleDisplayName</key>
-	<string>SSTP Client</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>0.15.0</string>
 	<key>CFBundleVersion</key>
-	<string>16</string>
+	<string>17</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>
 	<false/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
 	<key>NSSystemExtensionUsageDescription</key>
 	<string>VPN 接続を張るために、この App はネットワーク拡張をインストールします。</string>
 	<key>SSTPTunnelBundleIdentifier</key>
 	<string>com.ratrun.sstpclient.tunnel</string>
-	<key>NSPrincipalClass</key>
-	<string>NSApplication</string>
 </dict>
 </plist>
