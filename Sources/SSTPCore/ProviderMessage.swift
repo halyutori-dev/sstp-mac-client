@@ -37,6 +37,13 @@ public enum ProviderMessageError: Error, Equatable, Sendable {
 
 public enum ProviderMessage {
 
+    /// `NETunnelProviderSession.startVPNTunnel(options:)` に載せるときのキー。
+    ///
+    /// ★ ここが**アプリ → 拡張の唯一の運搬路**である（`sendProviderMessage` は
+    ///   実測でこの拡張に届かない。docs/gui.md 潰れた経路 2）。
+    ///   キーはアプリ側と拡張側で一致していなければならないので、**ここが単一の正**。
+    public static let optionsKey = "sstp.credential.v1"
+
     public static let version: UInt8 = 1
     /// ヘッダ長。
     public static let headerCount = 6

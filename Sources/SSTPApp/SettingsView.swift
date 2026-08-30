@@ -11,9 +11,16 @@
 // 主画面には**状態の 1 行だけ**残す（有効かどうかは接続の前提条件なので、
 // 無効なまま接続を押させないために見えている必要がある）。その行からここへ来る。
 
+import SSTPCore
 import SwiftUI
 
 struct SettingsView: View {
+
+    /// いま選ばれている資格情報の経路。変更したら即座に保存して結果を出す。
+    @State private var strategy: CredentialStrategy = CredentialStrategyStore.current
+    @State private var strategyError: String?
+    @State private var strategySaved = false
+
 
     @ObservedObject var installer: SystemExtensionInstaller
 
@@ -63,6 +70,9 @@ struct SettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                Divider().padding(.vertical, 6)
+                credentialStrategySection
+
                 if !installer.log.isEmpty {
                     Text("ログ").font(.subheadline).padding(.top, 4)
                     VStack(alignment: .leading, spacing: 2) {
@@ -106,6 +116,73 @@ struct SettingsView: View {
                  + "一度インストールする必要があります。有効化には macOS の承認が要ります。"
         }
     }
+
+    /// 資格情報の経路の選択。
+    ///
+    /// ★ なぜ画面に出すか: M1 の実測で「System キーチェーンはこの Mac の全 OS
+    ///   ユーザーから読める」ことが確定した。対処案は 2 つあり、**どちらが実機で
+    ///   動くかは probe ビルドでは測れない**（notarize されていない拡張は有効化
+    ///   できない。実測 2026-08-31）。だから両方を出荷版に入れ、ここで切り替えて
+    ///   比べられるようにしてある。
+    @ViewBuilder
+    private var credentialStrategySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("パスワードの保管場所").font(.headline)
+
+            Picker("経路", selection: $strategy) {
+                ForEach(CredentialStrategy.allCases, id: \.self) { s in
+                    Text(s.displayName).tag(s)
+                }
+            }
+            .pickerStyle(.radioGroup)
+            .onChange(of: strategy) { _, newValue in
+                strategySaved = false
+                strategyError = CredentialStrategyStore.save(newValue)
+                if strategyError == nil { strategySaved = true }
+            }
+
+            // 選んだ経路の性質を**そのまま**出す。良く見せない。
+            VStack(alignment: .leading, spacing: 4) {
+                Label(strategy.closesCrossUserBoundary
+                      ? "この Mac の他の OS ユーザーからは読めません"
+                      : "この Mac のすべての OS ユーザーから読めます（実測済み）",
+                      systemImage: strategy.closesCrossUserBoundary
+                      ? "lock.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(strategy.closesCrossUserBoundary ? .green : .orange)
+                Label(strategy.worksWithoutLoggedInUser
+                      ? "サインインしていなくても接続できます"
+                      : "接続にはこの App が動いている必要があります",
+                      systemImage: strategy.worksWithoutLoggedInUser
+                      ? "power" : "person.crop.circle")
+                    .foregroundStyle(.secondary)
+                if strategy == .rootFile {
+                    Label("保存時の暗号化はありません（FileVault が全体を守ります）。"
+                          + "設定はターミナルから: sudo sstpcred --install-file --user <名前>",
+                          systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
+                if strategy == .appSupplied {
+                    Label("パスワードはあなたのログインキーチェーンから読みます。"
+                          + "設定はターミナルから: security add-generic-password "
+                          + "-a <名前> -s sstp-live -w",
+                          systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if let strategyError {
+                Label(strategyError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if strategySaved {
+                Label("保存しました。次の接続から反映されます。", systemImage: "checkmark.circle")
+                    .font(.footnote).foregroundStyle(.green)
+            }
+        }
+    }
+
 }
 
 /// 拡張の状態を 1 行で示すチップ。設定画面と主画面の**両方が同じものを読む**

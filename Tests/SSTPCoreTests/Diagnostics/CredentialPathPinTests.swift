@@ -72,22 +72,43 @@ final class CredentialPathPinTests: XCTestCase {
         }
     }
 
-    /// ★ 拡張の probe が**秘密を出力しない**こと。
-    ///   ログに値が出る形にすると、測定そのものが漏洩経路になる。
-    func testTheExtensionProbeNeverLogsFileContents() throws {
+    /// ★ 案 A の読み手（**出荷版に入る本番コード**）が秘密を出力しないこと。
+    ///
+    ///   以前はここで拡張の probe を見ていたが、その probe は撤去した:
+    ///   `SSTP_PROBES=1` は secure timestamp を外すので notarize できず、
+    ///   notarize されていない拡張は有効化を拒否される（実測 2026-08-31:
+    ///   `FAILED CODE_SIGNATURE_INVALID` / `spctl: rejected source=Unnotarized`）。
+    ///   ⇒ 拡張側の挙動は probe では測れないので、**実装が自分の結果を記録する**形に
+    ///     した。守る価値があるのはそちらなので、pin もそちらへ移した。
+    func testTheRootFileReaderNeverLogsFileContents() throws {
         let src = try String(contentsOf: Self.repositoryRoot
-            .appendingPathComponent("Sources/SSTPTunnel/PacketTunnelProvider.swift"),
+            .appendingPathComponent("Sources/SSTPTunnel/RootFileCredentials.swift"),
                              encoding: .utf8)
-        guard let range = src.range(of: "func probeCredentialFilePaths()") else {
-            return XCTFail("probeCredentialFilePaths が見つからない")
+        // 観測床: 走査対象が本物であること。
+        XCTAssertTrue(src.contains("enum RootFileCredentials"),
+                      "読み手の実装を読めていない（pin が空振りする）")
+
+        let code = src.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line -> String in
+                guard let r = line.range(of: "//") else { return String(line) }
+                return String(line[line.startIndex..<r.lowerBound])
+            }
+            .joined(separator: "\n")
+
+        // 読んだバイト列をログや文字列補間へ載せていないこと。
+        for forbidden in ["\\(bytes)", "\\(buffer)", "\\(secret)", "bytes, privacy",
+                          "secret, privacy", "buffer, privacy"] {
+            XCTAssertFalse(code.contains(forbidden),
+                           "秘密をログ/補間に載せている: \(forbidden)")
         }
-        let body = String(src[range.lowerBound...].prefix(2000))
-        // 読んだバイトをログへ載せていないこと。
-        XCTAssertFalse(body.contains("byte, privacy"), "読んだバイトをログに出している")
-        XCTAssertFalse(body.contains("\\(byte)"), "読んだバイトを文字列補間している")
-        // 観測床: 実際に読んでいること（読まない probe は何も測らない）。
-        XCTAssertTrue(body.contains("read(fd"), "1 バイトも読んでいない（測定になっていない）")
-        XCTAssertTrue(body.contains("errno"), "errno を記録していない（原因が分からない）")
+        // 観測床: 実際に読み、権限を確かめ、errno を記録していること。
+        XCTAssertTrue(code.contains("read(fd"), "1 バイトも読んでいない")
+        XCTAssertTrue(code.contains("stat("), "権限を確かめていない（注入経路になる）")
+        XCTAssertTrue(code.contains("0o600"), "0600 を要求していない")
+        XCTAssertTrue(code.contains("errno"), "errno を記録していない（原因が分からない）")
+        // 読み取りバッファをゼロ消去していること。
+        XCTAssertTrue(code.contains("for i in buffer.indices { buffer[i] = 0 }"),
+                      "読み取りバッファをゼロ消去していない")
     }
 
     private static var repositoryRoot: URL {

@@ -717,6 +717,18 @@ echo "    署名: $MODE / entitlements: $VARIANT"
 echo
 if [ "$PROBES" = "1" ]; then
   echo "⚠️ これは probe 検証ビルドです。配布・notarize・常用インストールは禁止です。"
+  echo
+  echo "  ★ この版では **システム拡張を有効化できません**（実測 2026-08-31）:"
+  echo "       REPLACING 0.15.0 -> 0.15.0"
+  echo "       FAILED CODE_SIGNATURE_INVALID"
+  echo "     SSTP_PROBES=1 は secure timestamp を外すので notarize できず、"
+  echo "     notarize されていない拡張は有効化を拒否されます"
+  echo "     （spctl: rejected source=Unnotarized Developer ID）。"
+  echo "     systemextensionsctl developer は SIP 有効下では使えません。"
+  echo
+  echo "  ⇒ **拡張側の挙動は probe ビルドでは測れません。** アプリ側の probe"
+  echo "     （--ui-*, --profile-*）は動きますが、拡張のコードを測るなら"
+  echo "     出荷版（notarize 済み）に入る形で実装してください。"
   echo "  probe 版を /Applications に置いている場合は、まず撤去してください:"
   echo "       rm -rf \"/Applications/$APP_NAME.app\""
   echo "  出荷版を作り直して復帰する手順:"

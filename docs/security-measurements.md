@@ -162,7 +162,53 @@ R4-1 は「READABLE なら **ACL を再設計**して解決する」を対処と
 実際はアプリが `startVPNTunnel()` をオプションなしで呼んでいるためである。
 案 C はこの記述だけを根拠に閉じてはならない。
 
-## M2 — 対処案 A / C の可否（未測定。足場は実装済み）
+## M2 — 対処案 A / C を**両方とも出荷版に実装した**（比較は実機で行う）
+
+★ 方針転換（2026-08-31）: probe ビルドで測る計画は**原理的に成立しない**と判明した。
+`SSTP_PROBES=1` は secure timestamp を外すので notarize できず、notarize されていない
+システム拡張は有効化を拒否される（実測: `FAILED CODE_SIGNATURE_INVALID` /
+`spctl: rejected source=Unnotarized Developer ID`）。`systemextensionsctl developer` は
+SIP 有効下では使えない。⇒ **拡張側の挙動は probe ビルドでは一度も測れない。**
+
+そこで**両案を出荷版に実装し、設定 1 つで切り替えて比べる**形にした。
+「測定」と「実装」が同じコードになるので、測るために別物を作る必要がない。
+
+### 実装したもの
+
+| 要素 | 場所 | 役割 |
+|---|---|---|
+| 経路の型 | `SSTPCore/CredentialStrategy.swift` | `systemKeychain` / `rootFile` / `appSupplied`。**未知の値は fail-closed 側へ倒す**（漏れる経路を既定にしない） |
+| 経路の受け渡し | `providerConfiguration[credentialStrategy]` | アプリ → 拡張で**実測で届く唯一の経路**（`sendProviderMessage` は届かない） |
+| 経路の永続化 | `SSTPApp/CredentialStrategyStore.swift` | App Group のファイル + 読み戻し確認（`UserDefaults` は跨プロセスで消える実測があるので使わない） |
+| 切替 UI | `SSTPApp/SettingsView.swift` | 選んだ経路の性質（cross-user を閉じるか / ログイン不在で動くか）を**そのまま**表示する |
+| 案 A の書き手 | `sstpcred --install-file` | 0600 root:wheel で**作成時から**閉じる。temp + atomic rename。**読み戻して検証** |
+| 案 A の読み手 | `SSTPTunnel/RootFileCredentials.swift` | 候補を順に試し、**どのパスで読めたかを記録**。権限が 0600 root でないファイルは使わない（注入経路になる） |
+| ファイル形式 | `SSTPCore/CredentialFileRecord.swift` | `ProviderMessage` の framing を再利用（上限・非空検査・username 照合を共有） |
+| 案 C の運搬 | `TunnelController` → `startVPNTunnel(options:)` | `ProviderMessage.optionsKey` に framing 済みバイト列。秘密は `String` に載せない |
+| 案 C の受け | `PacketTunnelProvider.startTunnel(options:)` | 既にある `inbox` へ入れる（受け皿は元からあり、動く transport が無かっただけ） |
+
+### 比べ方（実機）
+
+出荷版（notarize 済み）を 1 つ作れば、設定画面の「パスワードの保管場所」で切り替えて
+両方試せる。拡張はどちらを使ったか・成功したか・失敗した理由をログに残す:
+
+```
+log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' \
+  | grep -E '資格情報'
+```
+
+* 案 A: `資格情報ファイルの試行: <path> OK | <path> unreadable(errno=1) | …`
+  ⇒ `OK` が付いたパスが sysex の sandbox が通す置き場。全部 errno なら案 A は不成立。
+* 案 C: `options から資格情報を受け取った user.len=… secret.len=…`
+  ⇒ これが出れば `startVPNTunnel(options:)` は sysex に届く。出なければ案 C は不成立。
+
+### 正直に書く: ゼロ消去の限界
+
+案 C は `startVPNTunnel(options:)` で秘密を渡す。アプリ側は自分が作ったバッファを
+ゼロ消去するが、**XPC を越えて OS が保持した複製は消せない**。消せるのは自分の
+バッファまでで、それ以上は主張しない。
+
+## M2（旧）— 対処案 A / C の可否（probe で測る計画。上記のとおり成立しなかった）
 
 M1 が READABLE で確定し、ACL 再設計が無効と分かったので、残る現実的な案は 2 つ。
 どちらも**未確認の前提が 1 つずつ**あり、それを 1 回のビルドと 1 回の接続で両方測れる

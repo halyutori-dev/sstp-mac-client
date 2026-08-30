@@ -1,0 +1,66 @@
+// CredentialStrategyTests.swift — 資格情報経路の選択が fail-closed であること。
+
+import Foundation
+import XCTest
+@testable import SSTPCore
+
+final class CredentialStrategyTests: XCTestCase {
+
+    func testAllThreeStrategiesExistAndRoundTrip() {
+        XCTAssertEqual(CredentialStrategy.allCases.count, 3)
+        for s in CredentialStrategy.allCases {
+            XCTAssertEqual(CredentialStrategy(rawValue: s.rawValue), s)
+            XCTAssertFalse(s.displayName.isEmpty)
+        }
+    }
+
+    /// ★ 未知の値は**漏れる側へ倒してはならない**。
+    ///   設定の綴り間違いが「全ユーザーから読める経路」へ倒れると、
+    ///   タイプミスが静かに秘密を露出させる。
+    func testUnknownValuesFallClosedNotToTheLeakyPath() {
+        for raw in ["", "systemkeychain", "SYSTEM-KEYCHAIN", "root_file",
+                    "app supplied", "nonsense", "0"] {
+            let got = CredentialStrategy.from(configuration: [
+                CredentialStrategy.configurationKey: raw,
+            ])
+            XCTAssertNotEqual(got, .systemKeychain,
+                              "未知の値 \(raw.debugDescription) が漏れる経路へ倒れた")
+            XCTAssertTrue(got.closesCrossUserBoundary,
+                          "未知の値 \(raw.debugDescription) が境界を閉じない経路へ倒れた")
+        }
+        // キーが無い場合も同じ。
+        let missing = CredentialStrategy.from(configuration: [:])
+        XCTAssertNotEqual(missing, .systemKeychain)
+        XCTAssertTrue(missing.closesCrossUserBoundary)
+        // 型違い（String でない）も同じ。
+        let wrongType = CredentialStrategy.from(configuration: [
+            CredentialStrategy.configurationKey: 42,
+        ])
+        XCTAssertNotEqual(wrongType, .systemKeychain)
+    }
+
+    /// 正しい値は素直に通ること（逆方向の観測床。これが無いと「常に fallback」でも上が緑）。
+    func testExplicitValuesAreHonoured() {
+        for s in CredentialStrategy.allCases {
+            let got = CredentialStrategy.from(configuration: [
+                CredentialStrategy.configurationKey: s.rawValue,
+            ])
+            XCTAssertEqual(got, s, "明示した経路が通らない: \(s.rawValue)")
+        }
+        // systemKeychain も**明示すれば**選べる（移行のため）。
+        XCTAssertEqual(CredentialStrategy.from(configuration: [
+            CredentialStrategy.configurationKey: "system-keychain",
+        ]), .systemKeychain)
+    }
+
+    /// M1 の実測結果を型に固定する。System キーチェーンは境界を閉じない。
+    func testTheMeasuredFactAboutTheSystemKeychainIsEncodedInTheType() {
+        XCTAssertFalse(CredentialStrategy.systemKeychain.closesCrossUserBoundary,
+                       "M1 = READABLE の実測と型が食い違っている")
+        XCTAssertTrue(CredentialStrategy.rootFile.closesCrossUserBoundary)
+        XCTAssertTrue(CredentialStrategy.appSupplied.closesCrossUserBoundary)
+        // ログイン不在での成立可否（案の選択に効く事実）。
+        XCTAssertTrue(CredentialStrategy.rootFile.worksWithoutLoggedInUser)
+        XCTAssertFalse(CredentialStrategy.appSupplied.worksWithoutLoggedInUser)
+    }
+}

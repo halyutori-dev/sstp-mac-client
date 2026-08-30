@@ -68,6 +68,15 @@ final class TunnelController: ObservableObject {
     /// **アプリを再起動してもトンネルが生きていれば読める**（自動再接続の判断に使う）。
     @Published private(set) var configuredProfileID: UUID?
     @Published private(set) var lastErrorText: String?
+
+    /// 資格情報をどこから得るか。**既定は漏れない側**。
+    ///
+    /// ★ M1 の実測で `systemKeychain` はこの Mac の全 OS ユーザーから読めることが
+    ///   確定したので、既定にしてはならない。`rootFile` は on-demand 不在でも
+    ///   成立し、`appSupplied` は機械全体で共有される保管場所を使わない。
+    ///   どちらが動くかは実機での比較で決める（両方実装してある）。
+    ///   切り替えは設定画面から行う（`CredentialStrategyStore` が永続化する）。
+    var credentialStrategy: CredentialStrategy { CredentialStrategyStore.current }
     /// 拡張への問い合わせが**どう転んだか**。検証用（届かない理由を推測しないため）。
     @Published private(set) var lastProviderQueryDetail: String?
     /// 失敗理由。**いまは必ず nil**（拡張からアプリへ理由を渡す経路が存在しないことを
@@ -126,6 +135,36 @@ final class TunnelController: ObservableObject {
             observeAssignedAddress()
         } catch {
             lastErrorText = "状態の読み出しに失敗: \(error.localizedDescription)"
+        }
+    }
+
+    /// 案 C で読む login キーチェーンの service 名。
+    ///
+    /// ★ アプリが**利用者として**読める場所。拡張（root）からは読めない
+    ///   （実測 -25300）。それが案 C の要点で、cross-user 境界はここで閉じる。
+    static let loginKeychainService = DefaultEndpoint.keychainService   // "sstp-live"
+
+    /// 案 C の運搬用に資格情報を framing する。
+    ///
+    /// ★ 秘密は `[UInt8]` のまま扱い、`String` に載せない（載せると消去できない）。
+    ///   取得元はアプリの login キーチェーン（`AppKeychainCredentialProvider`）。
+    ///   ここは**利用者として動く**プロセスなので読める（拡張は root なので読めない
+    ///   ＝それが案 C の要点）。
+    ///
+    /// ★ 正直に書く: 返した配列は呼び出し側が defer でゼロ消去するが、
+    ///   `startVPNTunnel(options:)` へ渡した後の**OS 側の複製は消せない**。
+    static func frameCredentialForOptions(username: String) throws -> [UInt8] {
+        let account = username.isEmpty ? DefaultEndpoint.user : username
+        let provider = try AppKeychainCredentialProvider(
+            service: Self.loginKeychainService, account: account)
+        return try provider.withSecret { secret -> [UInt8] in
+            // `SecretBytes` は借用アクセスのみ。ここで作る一時配列は必ず消す。
+            try secret.withBytes { raw -> [UInt8] in
+                var bytes = [UInt8](repeating: 0, count: raw.count)
+                defer { for i in bytes.indices { bytes[i] = 0 } }
+                for i in 0..<raw.count { bytes[i] = raw[i] }
+                return try ProviderMessage.encodeCredential(username: account, secret: bytes)
+            }
         }
     }
 
@@ -207,6 +246,10 @@ final class TunnelController: ObservableObject {
             "auth": "mschapv2",
             "keychainService": VPNCredentialStore.service,
             "routes": endpoint.routes,
+            // ★ 資格情報の経路。**ここが唯一の受け渡し点**
+            //   （sendProviderMessage は実測でこの拡張に届かない）。
+            //   拡張側は未知の値を fail-closed 側へ倒す。
+            CredentialStrategy.configurationKey: credentialStrategy.rawValue,
         ]
         if let id = endpoint.profileID {
             var conf = proto.providerConfiguration ?? [:]
@@ -233,20 +276,32 @@ final class TunnelController: ObservableObject {
         //   「前からあった」側に入り、永久に特定できなくなる。
         interfacesBeforeConnect = TunnelInterfaceWitness.current()
         do {
-#if SSTP_PROBES
-            // ★ 案 C（アプリが接続時に秘密を渡す）の可否を測る。
-            //   ここで渡すのは**非秘密のマーカーだけ**。秘密はまだ載せない
-            //   — 「options が届くか」が未確定のまま秘密を載せる経路を作らない。
-            //   拡張側は `startTunnel options keys=…` を記録する。
-            //   届かないなら案 C は配管ごと不成立で、案 A へ倒す。
-            if let session = manager.connection as? NETunnelProviderSession {
-                try session.startVPNTunnel(options: ["sstp-probe-marker": "1" as NSString])
+            // ★ 案 C: 秘密を接続時に渡す。**機械全体で共有される保管場所を使わない。**
+            //   `sendProviderMessage` は実測でこの拡張に届かないので、
+            //   `startVPNTunnel(options:)` が唯一の運搬路である。
+            //
+            //   ★ 正直に書く: options は XPC を越えて OS が保持するので、
+            //     こちら側で `Data` をゼロ消去しても**渡した先の複製は消せない**。
+            //     消せるのは自分が作ったバッファまで。それ以上は主張しない。
+            if credentialStrategy == .appSupplied,
+               let session = manager.connection as? NETunnelProviderSession {
+                var framed: [UInt8] = []
+                defer { for i in framed.indices { framed[i] = 0 } }
+                do {
+                    framed = try Self.frameCredentialForOptions(username: endpoint.username)
+                } catch {
+                    throw Failure.start("資格情報を用意できなかった: \(error.localizedDescription)")
+                }
+                var payload = Data(framed)
+                defer { payload.resetBytes(in: 0..<payload.count) }
+                try session.startVPNTunnel(options: [
+                    ProviderMessage.optionsKey: payload as NSData,
+                ])
             } else {
                 try manager.connection.startVPNTunnel()
             }
-#else
-            try manager.connection.startVPNTunnel()
-#endif
+        } catch let f as Failure {
+            throw f
         } catch {
             throw Failure.start(error.localizedDescription)
         }

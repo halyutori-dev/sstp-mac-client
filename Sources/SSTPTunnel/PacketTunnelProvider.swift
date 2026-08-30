@@ -55,15 +55,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         startedAt = mark
         let hadOptions = options != nil
         Self.log.notice("startTunnel entered options=\(hadOptions ? "present" : "nil", privacy: .public)")
-        // ★ 案 C（アプリが接続時に秘密を渡す）の可否は「options が本当に届くか」で決まる。
+        // ★ 案 C（アプリが接続時に秘密を渡す）の運搬口。
         //   届いたキー名だけを記録する（**値は出さない** — 秘密が載る経路なので）。
         //   キー名は秘密ではないし、これが無いと「present」の中身が分からない。
         if let keys = options?.keys.sorted(), !keys.isEmpty {
             Self.log.notice("startTunnel options keys=\(keys.joined(separator: ","), privacy: .public)")
         }
-#if SSTP_PROBES
-        Self.probeCredentialFilePaths()
-#endif
+        // 秘密が載っていれば、既にある受け口（inbox）へ入れる。
+        // `sendProviderMessage` は実測でこの拡張に届かないので、options が
+        //   **アプリ → 拡張の唯一の運搬路**である。
+        if let data = options?[ProviderMessage.optionsKey] as? Data {
+            var bytes = [UInt8](data)
+            defer { for i in bytes.indices { bytes[i] = 0 } }
+            do {
+                let decoded = try ProviderMessage.decode(bytes)
+                guard decoded.kind == .credential else {
+                    throw ProviderMessageError.unknownType(decoded.kind.rawValue)
+                }
+                inbox.deliver(InMemoryCredential(username: decoded.username,
+                                                 bytes: decoded.secret))
+                Self.log.notice("""
+                    options から資格情報を受け取った                     user.len=\(decoded.username.count, privacy: .public)                     secret.len=\(decoded.secret.count, privacy: .public)
+                    """)
+            } catch {
+                // ★ 壊れた入力を黙って捨てない。値は出さない。
+                Self.log.error("options の資格情報を解釈できない（\(String(describing: error), privacy: .public)）")
+            }
+        }
 
         // ── 構成の読み出し ──────────────────────────────────────────────
         guard let proto = protocolConfiguration as? NETunnelProviderProtocol else {
@@ -153,17 +171,49 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         //    動くのでアプリが login キーチェーンに置いた項目は解決できない（実測）。
         // 2) 読めなければアプリから XPC 経路で届くのを待つ。
         var credentials: (any CredentialProvider)?
-        // 0) ★本筋: System キーチェーン。拡張は root なのでここが読める。
-        //    アプリが動いていなくても読めるので on-demand / 再接続でも成立する。
-        if !username.isEmpty {
-            let svc = (conf["keychainService"] as? String) ?? "com.ratrun.sstpclient.vpn"
-            let candidate = SystemKeychainCredentials(username: username, service: svc)
-            do {
-                let len = try candidate.withSecret { s in s.count }
-                Self.log.notice("System キーチェーンから読めた secret.len=\(len, privacy: .public)")
-                credentials = candidate
-            } catch {
-                Self.log.notice("System キーチェーンから読めなかった（\(String(describing: error), privacy: .public)）")
+
+        // ── 経路の選択 ────────────────────────────────────────────────────
+        // ★ M1 の実測: System キーチェーンに置いた秘密は**この Mac の全 OS ユーザーから
+        //   読める**（標準ユーザーでも exit 0。ACL の形を変えても閉じない）。
+        //   だから経路を選べるようにし、既定を漏れない側へ倒す。
+        //   選択は `providerConfiguration` で運ぶ（実測で届く唯一の経路）。
+        //   未知の値は fail-closed 側へ倒る（CredentialStrategy 参照）。
+        let strategy = CredentialStrategy.from(configuration: conf)
+        Self.log.notice("""
+            資格情報の経路=\(strategy.rawValue, privacy: .public)             cross-user を閉じる=\(strategy.closesCrossUserBoundary, privacy: .public)
+            """)
+
+        switch strategy {
+        case .rootFile:
+            // 案 A: root 専用 0600 ファイル。候補を順に試し、どれで読めたかを記録する。
+            //   「root なら読める」は成り立たない（sysex は root でも sandbox の中）。
+            let outcome = RootFileCredentials.resolve(expectedUsername: username, log: Self.log)
+            Self.log.notice("""
+                資格情報ファイルの試行: \(outcome.attempts.joined(separator: " | "), privacy: .public)
+                """)
+            if let cred = outcome.credential {
+                credentials = cred
+            }
+
+        case .appSupplied:
+            // 案 C: options で既に inbox へ入っているはず。下の待ち受けが拾う。
+            //   ここでは何もしない（`startTunnel` の入口で deliver 済み）。
+            Self.log.notice("資格情報はアプリから受け取る（options 経由）")
+
+        case .systemKeychain:
+            // 移行のための後方互換。**この経路は漏れる**（実測済み）。
+            if !username.isEmpty {
+                let svc = (conf["keychainService"] as? String) ?? "com.ratrun.sstpclient.vpn"
+                let candidate = SystemKeychainCredentials(username: username, service: svc)
+                do {
+                    let len = try candidate.withSecret { s in s.count }
+                    Self.log.notice("""
+                        ⚠️ System キーチェーンから読めた secret.len=\(len, privacy: .public)                         — この経路はこの Mac の全 OS ユーザーから読めます（M1 = READABLE）
+                        """)
+                    credentials = candidate
+                } catch {
+                    Self.log.notice("System キーチェーンから読めなかった（\(String(describing: error), privacy: .public)）")
+                }
             }
         }
         // 1) 予備: アプリのアクセスグループへの永続参照（appex ならこちらが通る）。
@@ -501,36 +551,3 @@ enum ProviderStartError: Error, CustomStringConvertible {
         }
     }
 }
-
-#if SSTP_PROBES
-extension PacketTunnelProvider {
-
-    /// 案 A（root 専用ファイル）の可否を測る。**どのパスなら sysex の sandbox が
-    /// 読ませるか**は実測でしか決まらない（root であることと sandbox は別の話）。
-    ///
-    /// 書き手は `sudo sstpcred --probe-credential-paths`。ここは読むだけ。
-    /// 記録するのは path / 成否 / errno だけで、**中身は 1 バイトも出さない**。
-    static func probeCredentialFilePaths() {
-        log.notice("credential-path probe: 候補 \(CredentialFilePaths.probePaths.count, privacy: .public) 件を読む")
-        for path in CredentialFilePaths.probePaths {
-            let fd = open(path, O_RDONLY)
-            if fd < 0 {
-                let e = errno
-                log.notice("""
-                    credential-path probe: path=\(path, privacy: .public)                     open=FAIL errno=\(e, privacy: .public)                     (\(String(cString: strerror(e)), privacy: .public))
-                    """)
-                continue
-            }
-            var byte: UInt8 = 0
-            let n = read(fd, &byte, 1)
-            let readErrno = n < 0 ? errno : 0
-            close(fd)
-            // 読めたバイト数だけを出す。値は出さない。
-            log.notice("""
-                credential-path probe: path=\(path, privacy: .public)                 open=OK read=\(n, privacy: .public) errno=\(readErrno, privacy: .public)
-                """)
-        }
-        log.notice("credential-path probe: 完了（read=1 のパスが案 A の置き場になる）")
-    }
-}
-#endif

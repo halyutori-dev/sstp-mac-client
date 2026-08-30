@@ -234,6 +234,132 @@ case "--probe-credential-paths-clean":
     exit(0)
 #endif
 
+case "--install-file":
+    // 案 A の書き手。**System キーチェーンではなく root 専用 0600 ファイル**へ置く。
+    //
+    // ★ なぜ別サブコマンドにするか: `--install` は System キーチェーンへ書く既存経路で、
+    //   M1 の実測でそこは**全 OS ユーザーから読める**と分かっている。両方を同じ
+    //   コマンドにすると「どちらに置いたか」が曖昧になる。置き場所は明示させる。
+    //
+    // ★ 規律: 0600 で**作った時点から**閉じる（後で chmod すると隙ができる）。
+    //   temp + atomic rename。書いたら**読み戻して**同じ資格情報が取れることを確かめる
+    //   （「書けた」と「読める」は別。このリポジトリで何度も踏んだ形）。
+    guard geteuid() == 0 else {
+        die("root で実行してください: sudo \(CommandLine.arguments[0]) --install-file --user <name>", 77)
+    }
+    guard let account = arg("--user"), !account.isEmpty else {
+        die("--user <name> が必要", 64)
+    }
+    say("""
+        ⚠️  この資格情報は **root 専用ファイル**に置きます。
+            置き場所の候補（拡張が読めた最初のものが使われます）:
+        \(CredentialFilePaths.candidateDirectories.map { "              \($0)" }.joined(separator: "\n"))
+            ファイル名: \(CredentialFilePaths.credentialFileName)  mode 0600 uid 0
+
+            非 root からは読めません（POSIX DAC がカーネルで強制します）。
+            ただし**保存時の暗号化はありません**（平文。FileVault が全体を守りますが、
+            バックアップは露出面になります）。docs/limitations.md を参照。
+
+            System キーチェーン（--install）は、この Mac の全 OS ユーザーから
+            読めることが実測で確定しています（docs/security-measurements.md）。
+        """)
+
+    var fileSecret = readSecret(prompt: "SSTP パスワード（表示されません）: ")
+    defer { for i in fileSecret.indices { fileSecret[i] = 0 } }
+    guard !fileSecret.isEmpty else { die("空のパスワードは受け付けない", 65) }
+    if fileSecret.count < 4 {
+        die("パスワードが \(fileSecret.count) バイトしかない。取り違えの可能性が高いので保存しない。", 65)
+    }
+
+    var record: [UInt8]
+    do {
+        record = try CredentialFileRecord.encode(username: account, secret: fileSecret)
+    } catch {
+        die("資格情報を組めなかった: \(error)")
+    }
+    defer { for i in record.indices { record[i] = 0 } }
+
+    var written: [String] = []
+    for dir in CredentialFilePaths.candidateDirectories {
+        let path = "\(dir)/\(CredentialFilePaths.credentialFileName)"
+        do {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            say("  SKIP \(dir): ディレクトリを作れない（\(error.localizedDescription)）")
+            continue
+        }
+        let tmp = path + ".tmp"
+        // 0600 で作る。作成時から閉じる。
+        guard FileManager.default.createFile(atPath: tmp, contents: Data(record),
+                                             attributes: [.posixPermissions: 0o600,
+                                                          .ownerAccountID: 0,
+                                                          .groupOwnerAccountID: 0]) else {
+            say("  SKIP \(path): 一時ファイルを作れない")
+            continue
+        }
+        try? FileManager.default.removeItem(atPath: path)
+        do {
+            try FileManager.default.moveItem(atPath: tmp, toPath: path)
+        } catch {
+            say("  SKIP \(path): rename できない（\(error.localizedDescription)）")
+            try? FileManager.default.removeItem(atPath: tmp)
+            continue
+        }
+        // ★ 読み戻して確かめる。権限も中身も。
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let perm = (attrs?[.posixPermissions] as? NSNumber)?.intValue ?? -1
+        let uid = (attrs?[.ownerAccountID] as? NSNumber)?.intValue ?? -1
+        guard perm == 0o600, uid == 0 else {
+            say("  FAIL \(path): mode=\(String(perm, radix: 8)) uid=\(uid)（0600/0 を期待）")
+            continue
+        }
+        guard var back = FileManager.default.contents(atPath: path).map({ [UInt8]($0) }) else {
+            say("  FAIL \(path): 書いた直後に読み戻せない")
+            continue
+        }
+        defer { for i in back.indices { back[i] = 0 } }
+        do {
+            let (u, s) = try CredentialFileRecord.decode(back, path: path, expectedUsername: account)
+            guard u == account, s.count == fileSecret.count else {
+                say("  FAIL \(path): 読み戻した資格情報が一致しない")
+                continue
+            }
+        } catch {
+            say("  FAIL \(path): 読み戻しの検証に失敗（\(error)）")
+            continue
+        }
+        say("  OK   \(path) mode=600 uid=0 secret.len=\(fileSecret.count)")
+        written.append(path)
+    }
+
+    guard !written.isEmpty else {
+        die("どの候補にも置けなかった。資格情報は保存されていない", 1)
+    }
+    say("")
+    say("置けた候補: \(written.count) / \(CredentialFilePaths.candidateDirectories.count)")
+    say("次: アプリの設定で資格情報の経路を「root 専用ファイル」にして接続する。")
+    say("    拡張は候補を順に試し、どのパスで読めたかをログに残す:")
+    say("      log show --last 5m --predicate 'subsystem == \"com.ratrun.sstpclient.tunnel\"' \\")
+    say("        | grep -E '資格情報'")
+    exit(0)
+
+case "--remove-file":
+    guard geteuid() == 0 else {
+        die("root で実行してください: sudo \(CommandLine.arguments[0]) --remove-file", 77)
+    }
+    var removed = 0
+    for dir in CredentialFilePaths.candidateDirectories {
+        let path = "\(dir)/\(CredentialFilePaths.credentialFileName)"
+        if FileManager.default.fileExists(atPath: path) {
+            try? FileManager.default.removeItem(atPath: path)
+            say("  removed \(path)")
+            removed += 1
+        }
+    }
+    say(removed > 0 ? "資格情報ファイルを削除した（\(removed) 件）" : "資格情報ファイルは無かった")
+    exit(0)
+
 case "--install":
     // ★ 保存の前に、この保存先が**何を守れないか**を必ず言う。
     //
