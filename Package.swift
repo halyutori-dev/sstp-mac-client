@@ -27,7 +27,11 @@ let package = Package(
                 swiftSettings: [.swiftLanguageMode(.v6)]),
         .executableTarget(name: "sstpctl", dependencies: ["SSTPCore"],
                           swiftSettings: [.swiftLanguageMode(.v6)]),
-        .executableTarget(name: "sstpcred",
+        // ★ SSTPCore 依存を足した理由: 資格情報ファイルの候補パスと App Group の
+        //   識別子を**単一の正**（SSTPCore.CredentialFilePaths / AppGroup）から取るため。
+        //   書き手（このツール）と読み手（拡張）が別々にパスを持つと、書いた場所と
+        //   読む場所が食い違って「資格情報が無い」に見える壊れ方をする。
+        .executableTarget(name: "sstpcred", dependencies: ["SSTPCore"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "SSTPApp", dependencies: ["SSTPCore", "SSTPUI"],
                           swiftSettings: [.swiftLanguageMode(.v6)]),

@@ -94,7 +94,11 @@ final class ProfileStoreObject: ObservableObject {
 
     /// アプリと拡張が共有する App Group。プロファイルの保存先でもある
     /// （`UserDefaults.standard` はサンドボックスで書けない。上の実測を参照）。
-    static let appGroup = "2U5G544JTD.com.ratrun.sstpclient"
+    ///
+    /// ★ 値の宣言は `SSTPCore.AppGroup.identifier` が単一の正。ここは別名にすぎない。
+    ///   以前はこの行がリテラルを持っており、拡張側（Info.plist の NEMachServiceName）
+    ///   と sstpcred 側にも同じ文字列が散っていた。文字列の多重ミラーはドリフトする。
+    static let appGroup = AppGroup.identifier
 
     /// 初回起動で入れる 1 件。**この 1 件だけは実測済みの endpoint**
     /// （`scripts/live-session.sh` と同じ）。空の一覧から始めると、

@@ -233,7 +233,20 @@ final class TunnelController: ObservableObject {
         //   「前からあった」側に入り、永久に特定できなくなる。
         interfacesBeforeConnect = TunnelInterfaceWitness.current()
         do {
+#if SSTP_PROBES
+            // ★ 案 C（アプリが接続時に秘密を渡す）の可否を測る。
+            //   ここで渡すのは**非秘密のマーカーだけ**。秘密はまだ載せない
+            //   — 「options が届くか」が未確定のまま秘密を載せる経路を作らない。
+            //   拡張側は `startTunnel options keys=…` を記録する。
+            //   届かないなら案 C は配管ごと不成立で、案 A へ倒す。
+            if let session = manager.connection as? NETunnelProviderSession {
+                try session.startVPNTunnel(options: ["sstp-probe-marker": "1" as NSString])
+            } else {
+                try manager.connection.startVPNTunnel()
+            }
+#else
             try manager.connection.startVPNTunnel()
+#endif
         } catch {
             throw Failure.start(error.localizedDescription)
         }

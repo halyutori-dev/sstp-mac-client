@@ -13,6 +13,7 @@
 //   Keychain へ渡した直後にゼロで潰す。
 
 import Foundation
+import SSTPCore
 import Security
 
 enum VPNCredentialStoreError: Error, CustomStringConvertible {
@@ -31,7 +32,11 @@ enum VPNCredentialStore {
 
     /// アプリと拡張が共有するアクセスグループ。entitlements の
     /// `keychain-access-groups` と一致していなければならない。
-    static let accessGroup = "2U5G544JTD.com.ratrun.sstpclient"
+    ///
+    /// ★ 値の宣言は `SSTPCore.AppGroup.identifier` が単一の正。
+    ///   以前はここがリテラルを持っており、`ProfileStoreObject.appGroup` と
+    ///   `CredentialFilePaths` にも同じ文字列が散っていた（pin が検出した）。
+    static let accessGroup = AppGroup.identifier
     /// 項目のサービス名。login keychain の `sstp-live` とは**別物**（あちらは
     /// アクセスグループを持たないので拡張から読めない）。
     static let service = "com.ratrun.sstpclient.vpn"

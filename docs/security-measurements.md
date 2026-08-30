@@ -162,6 +162,103 @@ R4-1 は「READABLE なら **ACL を再設計**して解決する」を対処と
 実際はアプリが `startVPNTunnel()` をオプションなしで呼んでいるためである。
 案 C はこの記述だけを根拠に閉じてはならない。
 
+## M2 — 対処案 A / C の可否（未測定。足場は実装済み）
+
+M1 が READABLE で確定し、ACL 再設計が無効と分かったので、残る現実的な案は 2 つ。
+どちらも**未確認の前提が 1 つずつ**あり、それを 1 回のビルドと 1 回の接続で両方測れる
+ようにした。**推測で採用を決めない。**
+
+### B と D は一次資料で落ちた（再検討しない）
+
+* **B（data-protection キーチェーン）は不可。** Apple DTS の回答:
+  「System extensions are effectively `launchd` daemons and, as such, the System
+  keychain is the default option. Your code is failing because you're trying to use
+  the data protection keychain (`kSecUseDataProtectionKeychain`), which is only
+  available to code running in a user context.」
+  別の開発者が実測で `errSecNotAvailable` を得ている。
+  出典: <https://developer.apple.com/forums/thread/721674>、Apple TN3137。
+  ⇒ アプリと拡張が `keychain-access-groups` を持っていても、**読み手である拡張が
+  そのキーチェーンを使えない**ので意味がない。
+* **D（証明書認証で秘密をなくす）は当面不可。** このサーバの SSTP 認証は PAP と
+  MS-CHAPv2 だけで、EAP 分岐が無い。実測 LCP（`docs/live-results.md`）:
+  PAP 提案 → Nak → MS-CHAPv2 で確定。PPP の認証方式はサーバが提案するので
+  クライアント単独では変えられない。サーバ側が EAP を持つようになれば最善手に戻る。
+
+### M2-1 — 拡張の sandbox は root 専用ファイルを読めるか（案 A の前提）
+
+「root なら任意のパスを読める」は**成り立たない**。システム拡張は root でも sandbox の
+中に居る。実測済みの境界:
+
+* 拡張自身の `UserDefaults` の実体は `/var/root/Library/Group Containers/<group>/…`
+  になる（`docs/gui.md` 潰れた経路 3）
+* root であっても**利用者の** group container へ書くと EPERM
+  （同 潰れた経路 4）— POSIX ではなく sysex の sandbox が止めている
+
+候補は `SSTPCore.CredentialFilePaths.candidateDirectories`（**書き手と読み手が同じ
+宣言を読む**。別々に持つと、書いた場所と読む場所が食い違って「資格情報が無い」に
+見える壊れ方をする）:
+
+1. `/var/root/Library/Group Containers/2U5G544JTD.com.ratrun.sstpclient` — 第 1 候補
+2. `/Library/Application Support/com.ratrun.sstpclient`
+3. `/var/db/com.ratrun.sstpclient`
+
+### M2-2 — `startVPNTunnel(options:)` は sysex に届くか（案 C の前提）
+
+拡張には**既に「アプリからの受け取りを待つ」実装がある**
+（`PacketTunnelProvider` の `inbox.wait(until:)`、最大 20 秒）。動く transport が
+無いだけである。`sendProviderMessage` は実測で届かない（`docs/gui.md` 潰れた経路 2）。
+`NETunnelProviderSession.startVPNTunnel(options:)` は**一度も試していない** —
+アプリが `startVPNTunnel()` をオプションなしで呼んでいたため。
+
+ここで渡すのは**非秘密のマーカーだけ**。「届くか」が未確定のまま秘密を載せる経路は
+作らない。
+
+### 測定の手順（1 回のビルド + 1 回の接続で両方測れる）
+
+```
+# 1. probe 版を作る（配布不能な別成果物。timestamp は強制的に外れる）
+SSTP_PROBES=1 SSTP_SIGN=devid ./scripts/build-app.sh
+
+# 2. 候補パスへ 0600 root:wheel のマーカーを置く（本番の資格情報には触らない）
+sudo ./build/swiftpm/release/sstpcred --probe-credential-paths
+
+# 3. probe 版を /Applications へ置いて拡張を有効化し、接続を 1 回試す
+#    （probe 版は別バンドル名なので出荷版と共存できる）
+
+# 4. 拡張のログを読む
+log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' \
+  | grep -E 'credential-path probe|startTunnel options'
+
+# 5. マーカーを片付ける
+sudo ./build/swiftpm/release/sstpcred --probe-credential-paths-clean
+```
+
+読み取り方:
+
+| ログ | 意味 |
+|---|---|
+| `credential-path probe: path=… open=OK read=1` | そのパスは**案 A の置き場になる** |
+| すべて `open=FAIL errno=1`（EPERM） | 案 A は置き場が無い ⇒ 案 C か、root XPC helper へ |
+| `startTunnel options keys=sstp-probe-marker` | **案 C の配管が成立**する |
+| `options=nil` のまま | 案 C は配管ごと不成立 ⇒ 案 A へ倒す |
+
+### 案 A と案 C の選択（測定後の判断）
+
+| | 読める主体 | OS が強制するか | ログイン不在での VPN | 保存時の暗号化 |
+|---|---|---|---|---|
+| **A** root 専用 0600 ファイル | root のみ | POSIX DAC（カーネル。直接測れる） | 成立する | **失う**（平文。FileVault 依存。バックアップは露出面） |
+| **C** 接続時にアプリが渡す | そのユーザのセッション（+ コード同一性 ACL） | login キーチェーンのユーザ分離 | **不成立** | 保つ |
+
+★ 重要な前提の確認: **この製品は on-demand を意図的に切っている。**
+`TunnelController.swift` に
+「on-demand は入れない。人が明示的に起動したときだけ動く。」とあり
+`isOnDemandEnabled = false`。再接続も完全にアプリ主導（`SessionCoordinator` が
+`ReconnectPolicy` を持ち、拡張側に自律再接続は無い）。
+⇒ **「ログイン不在での VPN」は満たすべき要件ではない。** したがって
+両方の配管が成立するなら **案 C が優先**である（機械全体で共有される秘密を
+置き場所ごと無くせるうえ、保存時の暗号化も保てる）。
+案 A は、案 C の配管が成立しなかった場合の受け皿。
+
 ### 出荷ゲートへの影響
 
 解決するまで出荷ゲートは notarize 可能な成果物の生成を止め続ける。

@@ -55,6 +55,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         startedAt = mark
         let hadOptions = options != nil
         Self.log.notice("startTunnel entered options=\(hadOptions ? "present" : "nil", privacy: .public)")
+        // ★ 案 C（アプリが接続時に秘密を渡す）の可否は「options が本当に届くか」で決まる。
+        //   届いたキー名だけを記録する（**値は出さない** — 秘密が載る経路なので）。
+        //   キー名は秘密ではないし、これが無いと「present」の中身が分からない。
+        if let keys = options?.keys.sorted(), !keys.isEmpty {
+            Self.log.notice("startTunnel options keys=\(keys.joined(separator: ","), privacy: .public)")
+        }
+#if SSTP_PROBES
+        Self.probeCredentialFilePaths()
+#endif
 
         // ── 構成の読み出し ──────────────────────────────────────────────
         guard let proto = protocolConfiguration as? NETunnelProviderProtocol else {
@@ -492,3 +501,36 @@ enum ProviderStartError: Error, CustomStringConvertible {
         }
     }
 }
+
+#if SSTP_PROBES
+extension PacketTunnelProvider {
+
+    /// 案 A（root 専用ファイル）の可否を測る。**どのパスなら sysex の sandbox が
+    /// 読ませるか**は実測でしか決まらない（root であることと sandbox は別の話）。
+    ///
+    /// 書き手は `sudo sstpcred --probe-credential-paths`。ここは読むだけ。
+    /// 記録するのは path / 成否 / errno だけで、**中身は 1 バイトも出さない**。
+    static func probeCredentialFilePaths() {
+        log.notice("credential-path probe: 候補 \(CredentialFilePaths.probePaths.count, privacy: .public) 件を読む")
+        for path in CredentialFilePaths.probePaths {
+            let fd = open(path, O_RDONLY)
+            if fd < 0 {
+                let e = errno
+                log.notice("""
+                    credential-path probe: path=\(path, privacy: .public)                     open=FAIL errno=\(e, privacy: .public)                     (\(String(cString: strerror(e)), privacy: .public))
+                    """)
+                continue
+            }
+            var byte: UInt8 = 0
+            let n = read(fd, &byte, 1)
+            let readErrno = n < 0 ? errno : 0
+            close(fd)
+            // 読めたバイト数だけを出す。値は出さない。
+            log.notice("""
+                credential-path probe: path=\(path, privacy: .public)                 open=OK read=\(n, privacy: .public) errno=\(readErrno, privacy: .public)
+                """)
+        }
+        log.notice("credential-path probe: 完了（read=1 のパスが案 A の置き場になる）")
+    }
+}
+#endif

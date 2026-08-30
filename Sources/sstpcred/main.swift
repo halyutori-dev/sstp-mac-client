@@ -16,6 +16,7 @@
 
 import Foundation
 import Security
+import SSTPCore
 
 let service = "com.ratrun.sstpclient.vpn"
 let systemKeychainPath = "/Library/Keychains/System.keychain"
@@ -152,6 +153,87 @@ func addGenericPassword(keychain: SecKeychain, service: String, account: String,
 let mode = CommandLine.arguments.dropFirst().first ?? ""
 
 switch mode {
+#if SSTP_PROBES
+case "--probe-credential-paths":
+    // 案 A（root 専用ファイル）の可否を測るための書き手。
+    //
+    // ★ 何を測るのか: 「root なら任意のパスへ書ける」は真だが、
+    //   **拡張がそれを読めるか**は別問題である。システム拡張は root でも sandbox の
+    //   中に居り、実測で「root が利用者の group container へ書くと EPERM」
+    //   （docs/gui.md 潰れた経路 4）が確定している。読み手側の可否は
+    //   拡張の probe（PacketTunnelProvider.probeCredentialFilePaths）が記録する。
+    //
+    // ★ 中身は秘密ではない固定バイト 1 個。**本番の資格情報は書かない**し、
+    //   ファイル名も本番とは別（credential-path-probe.bin）。
+    guard geteuid() == 0 else {
+        die("root で実行してください: sudo \(CommandLine.arguments[0]) --probe-credential-paths", 77)
+    }
+    say("候補パスへ 0600 root:wheel のマーカーを置く（中身は 1 バイトの固定値）")
+    var wrote = 0
+    for path in CredentialFilePaths.probePaths {
+        let dir = (path as NSString).deletingLastPathComponent
+        do {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            say("  SKIP dir=\(dir) を作れない: \(error.localizedDescription)")
+            continue
+        }
+        // ★ 0600 で**作った時点から**閉じる（あとで chmod する形にすると、
+        //   その隙に読まれうる）。temp + atomic rename も同じ理由で使う。
+        let tmp = path + ".tmp"
+        FileManager.default.createFile(atPath: tmp, contents: Data([0x41]),
+                                       attributes: [.posixPermissions: 0o600,
+                                                    .ownerAccountID: 0,
+                                                    .groupOwnerAccountID: 0])
+        do {
+            _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path),
+                                                      withItemAt: URL(fileURLWithPath: tmp))
+        } catch {
+            // replaceItemAt は宛先が無いと失敗することがあるので move で代替する。
+            try? FileManager.default.removeItem(atPath: path)
+            do { try FileManager.default.moveItem(atPath: tmp, toPath: path) }
+            catch {
+                say("  FAIL path=\(path): \(error.localizedDescription)")
+                try? FileManager.default.removeItem(atPath: tmp)
+                continue
+            }
+        }
+        // 実際の権限を読み戻して確かめる（「書けた」と「0600 になった」は別）。
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let perm = (attrs?[.posixPermissions] as? NSNumber)?.intValue ?? -1
+        let owner = (attrs?[.ownerAccountID] as? NSNumber)?.intValue ?? -1
+        say("  OK   path=\(path) mode=\(String(perm, radix: 8)) uid=\(owner)")
+        if perm != 0o600 || owner != 0 {
+            say("       ⚠️  期待は mode=600 uid=0。ここが違うと測定の意味が変わる")
+        }
+        wrote += 1
+    }
+    guard wrote > 0 else {
+        die("どの候補にも置けなかった。測定不能", 1)
+    }
+    say("")
+    say("置けた候補: \(wrote) / \(CredentialFilePaths.probePaths.count)")
+    say("次: SSTP_PROBES=1 で作った版で接続を 1 回試し、拡張のログを読む")
+    say("  log show --last 5m --predicate 'subsystem == \"com.ratrun.sstpclient.tunnel\"' \\")
+    say("    | grep -E 'credential-path probe|startTunnel options'")
+    say("後片付け: sudo \(CommandLine.arguments[0]) --probe-credential-paths-clean")
+    exit(0)
+
+case "--probe-credential-paths-clean":
+    guard geteuid() == 0 else {
+        die("root で実行してください: sudo \(CommandLine.arguments[0]) --probe-credential-paths-clean", 77)
+    }
+    for path in CredentialFilePaths.probePaths {
+        if FileManager.default.fileExists(atPath: path) {
+            try? FileManager.default.removeItem(atPath: path)
+            say("  removed \(path)")
+        }
+    }
+    say("マーカーを片付けた")
+    exit(0)
+#endif
+
 case "--install":
     // ★ 保存の前に、この保存先が**何を守れないか**を必ず言う。
     //
