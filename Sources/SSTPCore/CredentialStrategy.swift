@@ -84,11 +84,29 @@ public enum CredentialStrategy: String, Sendable, Codable, CaseIterable {
     ///   読めなければ接続が失敗する方が、黙って漏れるより良い。
     public static let fallbackForUnknownValue: CredentialStrategy = .rootFile
 
+    /// 読み取り結果。`wasExplicit == false` は「設定が無い・壊れていて
+    /// fail-closed 側へ倒れた」を意味する。
+    ///
+    /// ★ 区別が必要な理由: ログに `root-file` とだけ出ると、
+    ///   「設定が root-file だった」のか「設定が壊れていて倒れた」のかが
+    ///   分からない。比較の記録としては別の事実なので、分けて出す。
+    public struct Resolution: Sendable, Equatable {
+        public let strategy: CredentialStrategy
+        public let wasExplicit: Bool
+        public var origin: String { wasExplicit ? "explicit" : "fallback" }
+    }
+
     /// `providerConfiguration` から読む。**未知の値は fail-closed 側へ倒す。**
-    public static func from(configuration: [String: Any]) -> CredentialStrategy {
-        guard let raw = configuration[configurationKey] as? String else {
-            return fallbackForUnknownValue
+    public static func resolve(configuration: [String: Any]) -> Resolution {
+        guard let raw = configuration[configurationKey] as? String,
+              let parsed = CredentialStrategy(rawValue: raw) else {
+            return Resolution(strategy: fallbackForUnknownValue, wasExplicit: false)
         }
-        return CredentialStrategy(rawValue: raw) ?? fallbackForUnknownValue
+        return Resolution(strategy: parsed, wasExplicit: true)
+    }
+
+    /// 経路だけが要るとき。
+    public static func from(configuration: [String: Any]) -> CredentialStrategy {
+        resolve(configuration: configuration).strategy
     }
 }

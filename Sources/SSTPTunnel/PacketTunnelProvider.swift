@@ -178,9 +178,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         //   だから経路を選べるようにし、既定を漏れない側へ倒す。
         //   選択は `providerConfiguration` で運ぶ（実測で届く唯一の経路）。
         //   未知の値は fail-closed 側へ倒る（CredentialStrategy 参照）。
-        let strategy = CredentialStrategy.from(configuration: conf)
+        let resolution = CredentialStrategy.resolve(configuration: conf)
+        let strategy = resolution.strategy
         Self.log.notice("""
-            資格情報の経路=\(strategy.rawValue, privacy: .public)             cross-user を閉じる=\(strategy.closesCrossUserBoundary, privacy: .public)
+            credential strategy=\(strategy.rawValue, privacy: .public) origin=\(resolution.origin, privacy: .public) closesCrossUser=\(strategy.closesCrossUserBoundary, privacy: .public)
             """)
 
         switch strategy {
@@ -216,21 +217,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
         }
-        // 1) 予備: アプリのアクセスグループへの永続参照（appex ならこちらが通る）。
-        if credentials == nil, let ref = passwordReference {
-            let candidate = PersistentRefCredentials(username: username, reference: ref)
-            do {
-                // 読めるかどうかを 1 回確かめる。長さだけ見る（値は残さない）。
-                let len = try candidate.withSecret { s in s.count }
-                Self.log.notice("keychain から資格情報を読めた secret.len=\(len, privacy: .public)")
-                credentials = candidate
-            } catch {
-                Self.log.notice("keychain から読めなかった（\(String(describing: error), privacy: .public)）— アプリからの受け取りを待つ")
-            }
-        }
-        if credentials == nil, !ackOnly {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
-            Self.log.notice("資格情報をアプリから待つ（最大 20 秒）")
+        // ★ 経路間のフォールバックはしない（実測に基づく判断）。
+        //   ある経路が失敗したときに別の経路へ落ちると、(1) 漏れる経路へ戻りうる、
+        //   (2) 「どの経路が動いたか」が曖昧になって比較の記録として使えない。
+        //   失敗は失敗として報告する（「資格情報が無い」を「認証不要」に読み替えない）。
+        //
+        //   `passwordReference` は **sysex では解決できないことが実測済み**
+        //   （root なのでアプリの login キーチェーンが見えない。-25300）。
+        //   appex 用の型としては残すが、この経路では使わない。
+        if credentials == nil, !ackOnly, strategy == .appSupplied {
+            // ★ 待ちは短い。options 経由なら `startTunnel` の入口で**同期的に**
+            //   届いているので、ここで長く待つ意味は無い。20 秒だったのは
+            //   届かない transport（sendProviderMessage）を前提にしていたから。
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            Self.log.notice("資格情報をアプリから待つ（最大 2 秒。options 経由）")
             if let delivered = await inbox.wait(until: deadline) {
                 guard delivered.username == username || username.isEmpty else {
                     Self.log.error("届いた username が構成と一致しない")

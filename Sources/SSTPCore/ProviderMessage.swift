@@ -62,7 +62,14 @@ public enum ProviderMessage {
     //   `sendProviderMessage` はこのシステム拡張には届かない（実測: `connecting` でも
     //   `connected` でも completion は nil で返り、拡張側の `handleAppMessage` の
     //   ログ行が一度も出ない）。届かない経路を型として残すと、次に読む人が
-    //   「使える経路がある」と誤解する。動く経路は `ProviderStatusFile`。
+    //   「使える経路がある」と誤解する。
+    //
+    // ★ 訂正（2026-08-31）: ここには「動く経路は `ProviderStatusFile`」と書いてあったが、
+    //   **`ProviderStatusFile` という型は存在しない**（定義 0 件。コメント内にのみ登場）。
+    //   `docs/gui.md` の実測結論は「拡張 → アプリの報告経路は**存在しない**」で、
+    //   この記述はそれと矛盾していた。次に読む人が実在しない型を探すことになる。
+    //   拡張の観測は unified log で行い、アプリ側は `TunnelInterfaceWitness`（getifaddrs）と
+    //   `NEVPNStatus` のポーリングで独立に観測する。
 
     /// 資格情報メッセージを組む。`secret` は呼び出し側の所有物で、ここでは複製しない。
     public static func encodeCredential(username: String, secret: [UInt8]) throws -> [UInt8] {

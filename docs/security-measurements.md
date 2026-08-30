@@ -202,6 +202,29 @@ log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' \
 * 案 C: `options から資格情報を受け取った user.len=… secret.len=…`
   ⇒ これが出れば `startVPNTunnel(options:)` は sysex に届く。出なければ案 C は不成立。
 
+### Fable の設計レビューで取り込んだ改善（Opus 5 が一次資料で検証したもの）
+
+| 指摘 | 検証 | 対応 |
+|---|---|---|
+| `ProviderStatusFile` は**実在しない**（コメント内の幻） | grep で定義 0 件。`docs/gui.md:222` の実測結論「拡張 → アプリの報告経路は**存在しない**」と矛盾していた | `ProviderMessage.swift` の記述を訂正。報告は unified log で行う |
+| `stat` → `open` は TOCTOU | 正しい。検査と読み出しの間に差し替えられる | `open(O_RDONLY\|O_NOFOLLOW\|O_CLOEXEC)` → `fstat(fd)` の順に変更。symlink 経由のすり替えも塞いだ |
+| 通常ファイル要求が無い | 正しい。FIFO を置かれると read が永久にブロックし「無言で止まる」 | `S_ISREG` を要求 |
+| エラー文に**ファイルの先頭バイト**が載る | 正しい。`badVersion(UInt8)` の付随値はファイルの 1 バイト目。生パスワードを誤って置かれたら漏れる | 付随値を落として **case 名だけ**にした |
+| 経路間フォールバックを残すな | 正しい。(1) 漏れる経路へ戻りうる (2)「どの経路が動いたか」が曖昧になり比較の記録にならない | 死んだ `passwordReference` 経路を削除し、待ち受けを `appSupplied` 限定に。pin で復活を止める |
+| `origin=explicit\|fallback` を出せ | 正しい。「設定がそうだった」と「壊れて倒れた」は別の事実 | `CredentialStrategy.Resolution` を追加し、拡張が両方を記録する |
+| C の待ちが 20 秒は長い | 正しい。options 経由なら `startTunnel` 入口で同期的に届いている | 2 秒へ短縮 |
+
+Fable の推奨のうち**採らなかった**もの:
+
+* **経路を per-profile にする** — 妥当な指摘（案 C は username ごとに項目を持てる）だが、
+  今回の目的は「2 案を比べる」ことなので、設定画面で 1 つ切り替える形にした。
+  案 A のファイルは 1 組の (username, secret) しか持たないため、username が
+  一致しないプロファイルでは**名前付きエラーで失敗する**（黙って別の資格情報を
+  使わない）。この制限は `docs/limitations.md` に書く。
+* **`fetchLastDisconnectError` で拡張 → アプリの報告を作る** — 有望だが sysex での
+  到達性が未確認。今回は unified log を契約とし、`providerFailureReason` は
+  空のままにしておく（「経路が見つかるまでは知らないと言う」既存の姿勢のまま）。
+
 ### 正直に書く: ゼロ消去の限界
 
 案 C は `startVPNTunnel(options:)` で秘密を渡す。アプリ側は自分が作ったバッファを

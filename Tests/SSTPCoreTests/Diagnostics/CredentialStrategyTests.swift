@@ -53,6 +53,34 @@ final class CredentialStrategyTests: XCTestCase {
         ]), .systemKeychain)
     }
 
+    /// ★ `origin` が「設定にあった」と「壊れていて倒れた」を区別すること。
+    ///
+    ///   ログに `root-file` とだけ出ると、設定がそうだったのか、設定が壊れて
+    ///   倒れたのかが分からない。比較の記録としては別の事実なので分ける。
+    func testResolutionDistinguishesExplicitFromFallback() {
+        for s in CredentialStrategy.allCases {
+            let r = CredentialStrategy.resolve(configuration: [
+                CredentialStrategy.configurationKey: s.rawValue,
+            ])
+            XCTAssertEqual(r.strategy, s)
+            XCTAssertTrue(r.wasExplicit, "明示した値が fallback 扱いになっている")
+            XCTAssertEqual(r.origin, "explicit")
+        }
+        for bad in ["", "nonsense", "SYSTEM-KEYCHAIN"] {
+            let r = CredentialStrategy.resolve(configuration: [
+                CredentialStrategy.configurationKey: bad,
+            ])
+            XCTAssertFalse(r.wasExplicit, "未知の値が explicit 扱いになっている: \(bad)")
+            XCTAssertEqual(r.origin, "fallback")
+            XCTAssertTrue(r.strategy.closesCrossUserBoundary,
+                          "fallback が漏れる経路へ倒れた")
+        }
+        // キー無しも fallback。
+        let missing = CredentialStrategy.resolve(configuration: [:])
+        XCTAssertFalse(missing.wasExplicit)
+        XCTAssertEqual(missing.origin, "fallback")
+    }
+
     /// M1 の実測結果を型に固定する。System キーチェーンは境界を閉じない。
     func testTheMeasuredFactAboutTheSystemKeychainIsEncodedInTheType() {
         XCTAssertFalse(CredentialStrategy.systemKeychain.closesCrossUserBoundary,

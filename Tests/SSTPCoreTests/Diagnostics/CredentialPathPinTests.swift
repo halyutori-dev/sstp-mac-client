@@ -111,6 +111,36 @@ final class CredentialPathPinTests: XCTestCase {
                       "読み取りバッファをゼロ消去していない")
     }
 
+    /// ★ 経路間のフォールバックが無いこと。
+    ///
+    ///   ある経路が失敗して別の経路へ落ちると、(1) 漏れる経路（System キーチェーン）へ
+    ///   戻りうる、(2)「どの経路が動いたか」が曖昧になって比較の記録にならない。
+    func testThereIsNoCrossStrategyFallbackInTheExtension() throws {
+        let src = try String(contentsOf: Self.repositoryRoot
+            .appendingPathComponent("Sources/SSTPTunnel/PacketTunnelProvider.swift"),
+                             encoding: .utf8)
+        XCTAssertTrue(src.contains("CredentialStrategy.resolve(configuration:"),
+                      "経路の解決を読めていない（pin が空振りする）")
+
+        let code = src.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line -> String in
+                guard let r = line.range(of: "//") else { return String(line) }
+                return String(line[line.startIndex..<r.lowerBound])
+            }
+            .joined(separator: "\n")
+
+        // 死んだフォールバック経路が復活していないこと。
+        XCTAssertFalse(code.contains("PersistentRefCredentials("),
+                       "sysex で解決できない passwordReference 経路が復活している（実測 -25300）")
+        // System キーチェーンの読み出しは **switch の中だけ**にあること。
+        let systemReads = code.components(separatedBy: "SystemKeychainCredentials(").count - 1
+        XCTAssertEqual(systemReads, 1,
+                       "System キーチェーンの読み出しが複数箇所にある（フォールバックの疑い）")
+        // 待ち受けは appSupplied のときだけ。
+        XCTAssertTrue(code.contains("strategy == .appSupplied"),
+                      "アプリからの待ち受けが経路で限定されていない")
+    }
+
     private static var repositoryRoot: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

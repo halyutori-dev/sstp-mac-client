@@ -57,10 +57,21 @@ enum RootFileCredentials {
     /// 1 つのパスを読む。権限まで確認する。
     static func load(path: String,
                      expectedUsername: String) -> Result<InMemoryCredential, CredentialFileError> {
-        // ── 権限の確認を**読む前**に行う。誰でも書けるファイルは注入経路になる。
+        // ── ★ 検査は **open した fd に対して** 行う（stat してから open すると、
+        //   その間に差し替えられる = TOCTOU）。`O_NOFOLLOW` で symlink 経由の
+        //   すり替えも塞ぐ。`O_CLOEXEC` は子プロセスへ漏らさないため。
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return .failure(.unreadable(path: path, errno: errno)) }
+        defer { close(fd) }
+
         var st = stat()
-        guard stat(path, &st) == 0 else {
+        guard fstat(fd, &st) == 0 else {
             return .failure(.unreadable(path: path, errno: errno))
+        }
+        // ★ 通常ファイルであることを要求する。FIFO を置かれると read が永久に
+        //   ブロックし、接続が「無言で止まる」形になる。
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            return .failure(.notRegularFile(path: path))
         }
         let mode = st.st_mode & 0o777
         let owner = Int(st.st_uid)
@@ -69,10 +80,6 @@ enum RootFileCredentials {
                                               mode: String(mode, radix: 8),
                                               owner: owner))
         }
-
-        let fd = open(path, O_RDONLY)
-        guard fd >= 0 else { return .failure(.unreadable(path: path, errno: errno)) }
-        defer { close(fd) }
 
         // 上限まで読む。上限を超える入力は parse 前に拒否する。
         var buffer = [UInt8](repeating: 0, count: CredentialFileRecord.maxBytes + 1)
@@ -108,7 +115,8 @@ enum RootFileCredentials {
         case .unreadable(_, let errno): return "unreadable(errno=\(errno))"
         case .empty: return "empty"
         case .tooLarge(_, let n): return "tooLarge(\(n)B)"
-        case .malformed: return "malformed"
+        case .notRegularFile: return "notRegularFile"
+        case .malformed(_, let why): return "malformed(\(why))"
         case .usernameMismatch: return "usernameMismatch"
         case .wrongPermissions(_, let mode, let owner): return "badPerms(mode=\(mode),uid=\(owner))"
         }

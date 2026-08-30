@@ -23,6 +23,10 @@ public enum CredentialFileError: Error, CustomStringConvertible, Equatable {
     case unreadable(path: String, errno: Int32)
     case empty(path: String)
     case tooLarge(path: String, bytes: Int)
+    case notRegularFile(path: String)
+    /// ★ `why` は**例外の case 名だけ**。`badVersion(UInt8)` などの付随値は
+    ///   ファイルの先頭バイトそのものなので、生パスワードを誤って置かれた場合に
+    ///   1 バイト漏れる。名前だけに落とす。
     case malformed(path: String, why: String)
     case usernameMismatch(expected: String, found: String)
     case wrongPermissions(path: String, mode: String, owner: Int)
@@ -35,6 +39,8 @@ public enum CredentialFileError: Error, CustomStringConvertible, Equatable {
             return "資格情報ファイルが空: \(p)"
         case .tooLarge(let p, let n):
             return "資格情報ファイルが大きすぎる: \(p) (\(n) バイト)"
+        case .notRegularFile(let p):
+            return "資格情報ファイルが通常ファイルではない: \(p)"
         case .malformed(let p, let why):
             return "資格情報ファイルの形式が不正: \(p) (\(why))"
         case .usernameMismatch(let e, let f):
@@ -70,16 +76,33 @@ public enum CredentialFileRecord {
         do {
             decoded = try ProviderMessage.decode(bytes)
         } catch {
-            // ★ 例外の中身に秘密は入らない（ProviderMessageError は長さと型だけ）。
-            throw CredentialFileError.malformed(path: path, why: "\(error)")
+            // ★ **case 名だけ**を残す。`badVersion(99)` のような付随値は
+            //   ファイルの先頭バイトなので、生パスワードを置かれていたら漏れる。
+            throw CredentialFileError.malformed(path: path, why: Self.caseName(of: error))
         }
         guard decoded.kind == .credential else {
-            throw CredentialFileError.malformed(path: path, why: "type=\(decoded.kind)")
+            // kind は列挙なので値そのものではない（秘密ではない）。
+            throw CredentialFileError.malformed(path: path, why: "wrongKind")
         }
         if !expectedUsername.isEmpty, decoded.username != expectedUsername {
             throw CredentialFileError.usernameMismatch(expected: expectedUsername,
                                                        found: decoded.username)
         }
         return (decoded.username, decoded.secret)
+    }
+
+    /// 付随値を落として case 名だけにする。
+    static func caseName(of error: Error) -> String {
+        guard let e = error as? ProviderMessageError else { return "unknown" }
+        switch e {
+        case .tooShort: return "tooShort"
+        case .badVersion: return "badVersion"
+        case .unknownType: return "unknownType"
+        case .lengthMismatch: return "lengthMismatch"
+        case .tooLarge: return "tooLarge"
+        case .emptyUsername: return "emptyUsername"
+        case .emptySecret: return "emptySecret"
+        case .invalidUTF8: return "invalidUTF8"
+        }
     }
 }
