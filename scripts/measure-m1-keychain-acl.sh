@@ -204,22 +204,68 @@ if [ "${1:-}" = "--acl-variants" ]; then
   id -u "$NONROOT_USER" >/dev/null 2>&1 || {
     echo "ERROR 指定されたユーザーが存在しない: ${NONROOT_USER}" >&2; exit 2; }
 
-  echo "==> ACL の形ごとの非 root 可読性"
+  echo "==> ACL の形 × 読み手 の 2x2 で非 root 可読性を測る"
   echo "    非 root 実行主体: ${NONROOT_USER}"
   echo "    おとり service  : ${DECOY_SERVICE}（本番 ${PROD_SERVICE} には触りません）"
   echo
+  echo "    ★ 読み手を 2 種類にする理由（最初の版はここで交絡していた）:"
+  echo "      security(1) の既定 ACL は**作成したアプリを信頼する**。作成も読み出しも"
+  echo "      /usr/bin/security だと、既定 ACL は「信頼するアプリ」に一致した読み手を"
+  echo "      通すだけで、ACL の効果を切り分けられない。"
+  echo "      ⇒ 別コード同一性の読み手（自前プログラム）を足して比べる。"
+  echo "        攻撃者は自分のプログラムで読むので、そちらが実態に近い。"
+  echo
 
+  VARIANT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/sstp-m1-acl.XXXXXX") || exit 2
   VARIANT_CLEANED=0
   variant_cleanup() {
     [ "$VARIANT_CLEANED" = "1" ] && return
     VARIANT_CLEANED=1
     security delete-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
       "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+    rm -rf "$VARIANT_TMP"
   }
   trap variant_cleanup EXIT INT TERM
 
-  # 1 つの ACL 形について「非 root で読めるか」を返す。
-  #   $1 = 表示名, $2.. = security add-generic-password への追加引数
+  # 別コード同一性の読み手。**秘密値は一切出力しない**（終了コードだけ）。
+  # sstpcred と同じ legacy API（SecKeychainOpen + SecKeychainFindGenericPassword）を
+  # 使うので、本番の読み出し経路の形に寄せてある。
+  PY_READER="$VARIANT_TMP/read_probe.py"
+  cat > "$PY_READER" <<'READER'
+import ctypes, sys
+Sec = ctypes.CDLL('/System/Library/Frameworks/Security.framework/Security')
+kc = ctypes.c_void_p()
+if Sec.SecKeychainOpen(b'/Library/Keychains/System.keychain', ctypes.byref(kc)) != 0:
+    sys.exit(90)          # 90 = keychain を開けなかった（測定不能）
+svc = sys.argv[1].encode(); acct = sys.argv[2].encode()
+Sec.SecKeychainFindGenericPassword.argtypes = [
+    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p,
+    ctypes.c_uint32, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+length = ctypes.c_uint32(0); data = ctypes.c_void_p()
+st = Sec.SecKeychainFindGenericPassword(
+    kc, len(svc), svc, len(acct), acct,
+    ctypes.byref(length), ctypes.byref(data), None)
+# 秘密値も長さも出さない。読めたかどうかだけを終了コードで返す。
+sys.exit(0 if st == 0 else 1)
+READER
+  chmod 755 "$VARIANT_TMP" "$PY_READER"
+
+  # 読み手が動くこと自体を root で先に確かめる（動かない読み手で「読めなかった」は無意味）。
+  PY_USABLE=1
+  python3 - <<'CHECK' >/dev/null 2>&1 || PY_USABLE=0
+import ctypes
+ctypes.CDLL('/System/Library/Frameworks/Security.framework/Security')
+CHECK
+  if [ "$PY_USABLE" = "1" ]; then
+    echo "    自前読み手: python3 + Security.framework（利用可）"
+  else
+    echo "    ⚠️  自前読み手が使えない。ACL の切り分けはできない（security(1) 側だけ測る）"
+  fi
+  echo
+
+  # $1 = 表示名, $2.. = security add-generic-password への追加引数
+  # 出力: "<security の rc> <自前読み手の rc>"（-1 は測定不能）
   measure_acl_variant() {
     local LABEL="$1"; shift
     security delete-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
@@ -231,57 +277,71 @@ if [ "${1:-}" = "--acl-variants" ]; then
     local ADD_RC=$?
     SECRET=""
     if [ "$ADD_RC" -ne 0 ]; then
-      printf "  %-28s : 設置できず (exit %s) ⇒ 測定不能\n" "$LABEL" "$ADD_RC"
-      security delete-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
-        "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
-      return 2
+      printf "  %-24s : 設置できず (exit %s) ⇒ 測定不能\n" "$LABEL" "$ADD_RC"
+      echo "-1 -1"; return
     fi
-    # 対照: root で読めること（測定器が動いている証拠）
+    # 対照: root の security(1) で読めること
     security find-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" -w \
       "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
-    local R_RC=$?
-    # 本題: 非 root で読めるか
+    local ROOTR=$?
+    # 読み手 1: /usr/bin/security（既定 ACL が信頼する当のアプリ）
     sudo -u "$NONROOT_USER" security find-generic-password \
       -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" -w "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
-    local N_RC=$?
+    local SECR=$?
+    # 読み手 2: 自前プログラム（別コード同一性）
+    local PYR=-1
+    if [ "$PY_USABLE" = "1" ]; then
+      sudo -u "$NONROOT_USER" python3 "$PY_READER" "$DECOY_SERVICE" "$DECOY_ACCOUNT" \
+        >/dev/null 2>&1
+      PYR=$?
+    fi
     security delete-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
       "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
-    if [ "$R_RC" -ne 0 ]; then
-      printf "  %-28s : root でも読めず (exit %s) ⇒ 測定不能\n" "$LABEL" "$R_RC"
-      return 2
+    if [ "$ROOTR" -ne 0 ]; then
+      printf "  %-24s : root でも読めず (exit %s) ⇒ 測定不能\n" "$LABEL" "$ROOTR"
+      echo "-1 -1"; return
     fi
-    if [ "$N_RC" -eq 0 ]; then
-      printf "  %-28s : 非 root で **読めた** (exit 0)\n" "$LABEL"
-      return 0
-    fi
-    printf "  %-28s : 非 root では読めなかった (exit %s)\n" "$LABEL" "$N_RC"
-    return 1
+    local S_TXT N_TXT
+    [ "$SECR" -eq 0 ] && S_TXT="読めた" || S_TXT="読めず(exit ${SECR})"
+    if [ "$PYR" = "-1" ]; then N_TXT="未測定"
+    elif [ "$PYR" -eq 0 ]; then N_TXT="読めた"
+    elif [ "$PYR" -eq 90 ]; then N_TXT="keychain を開けず(測定不能)"
+    else N_TXT="読めず(exit ${PYR})"; fi
+    printf "  %-24s : security(1)=%-14s 自前読み手=%s\n" "$LABEL" "$S_TXT" "$N_TXT"
+    echo "$SECR $PYR"
   }
 
-  measure_acl_variant "-A（本番と同じ形）" -A
-  UNRESTRICTED=$?
-  measure_acl_variant "既定 ACL（-A なし）"
-  DEFAULT_ACL=$?
+  R_UNRESTRICTED=$(measure_acl_variant "-A（本番と同じ形）" -A | tail -1)
+  R_DEFAULT=$(measure_acl_variant "既定 ACL（-A なし）" | tail -1)
+  U_SEC=$(printf '%s' "$R_UNRESTRICTED" | awk '{print $1}')
+  U_PY=$(printf '%s' "$R_UNRESTRICTED" | awk '{print $2}')
+  D_SEC=$(printf '%s' "$R_DEFAULT" | awk '{print $1}')
+  D_PY=$(printf '%s' "$R_DEFAULT" | awk '{print $2}')
 
   variant_cleanup
   echo
   echo "──────────────────────────────────────────────────────────"
-  if [ "$UNRESTRICTED" = "0" ] && [ "$DEFAULT_ACL" = "1" ]; then
-    echo "結論: **ACL が原因**。`-A`（アプリ制限なし）をやめれば非 root から読めなくなる。"
-    echo "      ⇒ ACL 再設計が有効な対処。ただし拡張（root・パスが版ごとに変わる）から"
-    echo "        読めることを同時に満たす必要があるので、そこは別途実測すること。"
-  elif [ "$UNRESTRICTED" = "0" ] && [ "$DEFAULT_ACL" = "0" ]; then
-    echo "結論: **ACL では閉じられない**。既定 ACL でも非 root から読めた。"
+  if [ "$U_PY" = "-1" ] || [ "$D_PY" = "-1" ]; then
+    echo "結論: 自前読み手で測れていないので、**ACL の効果は切り分けられていない**。"
+    echo "      security(1) だけの比較は交絡する（既定 ACL は security(1) を信頼する）。"
+  elif [ "$U_PY" = "0" ] && [ "$D_PY" = "0" ]; then
+    echo "結論: **ACL では閉じられない**。別コード同一性の読み手でも、"
+    echo "      -A の有無に関係なく非 root から読めた。"
     echo "      ⇒ ACL 再設計は対処にならない。System キーチェーンに置く設計自体を"
-    echo "        変える必要がある（例: root 所有 0600 のファイル、"
+    echo "        変える必要がある（root 所有 0600 のファイル、"
     echo "        provider configuration 経由の受け渡し等）。"
-  elif [ "$UNRESTRICTED" = "1" ]; then
-    echo "結論: 本番と同じ形でも非 root では読めなかった。M1 の READABLE と矛盾するので、"
-    echo "      測定条件の差（実行主体・keychain の解錠状態等）を先に確定すること。"
+  elif [ "$U_PY" = "0" ] && [ "$D_PY" != "0" ]; then
+    echo "結論: **ACL が効く**。-A をやめれば別コード同一性の読み手からは読めなくなる。"
+    echo "      ⇒ ACL 再設計が対処になりうる。ただし拡張（root・実体パスが版ごとに"
+    echo "        変わる）から読めることを同時に満たす必要があるので、そこは別途実測する。"
   else
-    echo "結論: 測定不能な枝がある。上の exit を見て原因を確定すること。"
+    echo "結論: 想定外の組み合わせ。上の表と exit を見て条件差を確定すること。"
     echo "      「読めなかった＝安全」と読み替えないこと。"
   fi
+  echo
+  echo "参考（機構）: /Library/Keychains/System.keychain は -rw-r--r--（world-readable）だが、"
+  echo "  マスターキー /var/db/SystemKey は -r--------（root のみ）。"
+  echo "  したがってファイルを直接復号はできず、securityd が仲介して可否を決めている。"
   echo "──────────────────────────────────────────────────────────"
   exit 0
 fi
