@@ -215,6 +215,15 @@ M1 が READABLE で確定し、ACL 再設計が無効と分かったので、残
 
 ### 測定の手順（1 回のビルド + 1 回の接続で両方測れる）
 
+★ 先に一度だけ: リポジトリを移動したことがあるなら scratch を捨てる。
+   scratch の module cache に旧絶対パスが残っていると、ソースが正しくても
+   `missing required module 'SwiftShims'` で死ぬ（実測で 2 回踏んだ）。
+   build-app.sh はこのエラーを名指しで検出して対処を出すので、迷わない。
+
+```
+rm -rf build/swiftpm        # あるいは SSTP_PURGE_STALE_SCRATCH=1 を付ける
+```
+
 ```
 # 1. probe 版を作る（配布不能な別成果物。timestamp は強制的に外れる）
 SSTP_PROBES=1 SSTP_SIGN=devid ./scripts/build-app.sh

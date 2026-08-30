@@ -53,6 +53,15 @@ echo "$OUT"
 # 失敗しているのに TESTS_FAILED=0 と報告されうる。実測で確認済み）
 LINE=$(echo "$OUT" | grep -A2 "Test Suite 'All tests'" | grep -E "Executed [0-9]+ tests, with (([0-9]+) tests? skipped and )?[0-9]+ failures?" | tail -1)
 [ -z "$LINE" ] && LINE=$(echo "$OUT" | grep -E "^\s*Executed [0-9]+ tests, with (([0-9]+) tests? skipped and )?[0-9]+ failures?" | tail -1)
+# ★ stale scratch を名指しする。語は build-app.sh と同じ 1 種類
+#   （リポジトリを移動すると module cache に旧絶対パスが残り、ソースが正しくても
+#   `missing required module 'SwiftShims'` で死ぬ。実測で 2 回踏んだ）。
+STALE_SCRATCH_PATTERN="was compiled with module cache path|missing required module"
+if [ $RC -ne 0 ] && echo "$OUT" | grep -qE "$STALE_SCRATCH_PATTERN"; then
+  echo "FAIL: scratch にこのリポジトリの旧パスが残っています（派生物の問題。ソースは無関係）"
+  echo "  対処: rm -rf .build   または   TEST_SCRATCH_PATH=/tmp/sstp-test bash scripts/test.sh"
+  exit 1
+fi
 if [ -z "$LINE" ]; then echo "FAIL: XCTest の実行件数行が見つからない（0 件実行の緑を禁止）"; exit 1; fi
 N=$(echo "$LINE" | sed -E 's/.*Executed ([0-9]+) tests.*/\1/')
 F=$(echo "$LINE" | sed -E 's/.*[^0-9]([0-9]+) failures?.*/\1/')

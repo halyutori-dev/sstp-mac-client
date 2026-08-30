@@ -289,6 +289,27 @@ if [ "$PROBES" = "1" ]; then
   SWIFT_PROBE_ARGS=(-Xswiftc -DSSTP_PROBES)
   echo "  Swift probe 定義 : -DSSTP_PROBES"
 fi
+# ★ stale scratch の検出語。**1 箇所だけで宣言する**（scripts/test.sh も同じ語を使う）。
+#   リポジトリを移動すると scratch の module cache に旧絶対パスが残り、
+#   `missing required module 'SwiftShims'` で死ぬ。ソースは正しいのに死ぬので、
+#   語を知らないと原因に辿り着けない（実測で 2 回踏んだ: .build と build/swiftpm）。
+STALE_SCRATCH_PATTERN="was compiled with module cache path|missing required module"
+
+# stale scratch と判明したときの案内。捨てるのは派生物だけ。
+explain_stale_scratch() {
+  echo
+  echo "  原因: scratch（${SCRATCH}）に**このリポジトリの旧パス**が残っています。"
+  echo "        リポジトリを移動すると module cache の絶対パスが合わなくなり、"
+  echo "        ソースが正しくてもこのエラーで死にます（派生物の問題）。"
+  echo
+  echo "  対処（どちらでも）:"
+  echo "    1) scratch を捨てて作り直す（gitignore 済みの派生物です）:"
+  echo "         rm -rf \"$SCRATCH\""
+  echo "    2) このスクリプトに捨てさせる:"
+  echo "         SSTP_PURGE_STALE_SCRATCH=1 <同じコマンド>"
+  echo
+}
+
 for PROD in "$EXECUTABLE" "$TUNNEL_TARGET"; do
   # ★ `${A[@]+"${A[@]}"}` でなければならない（実測で踏んだ、2026-08-30）。
   #   素の `"${A[@]}"` は **bash 3.2 の `set -u` が空配列を unbound variable として
@@ -296,8 +317,25 @@ for PROD in "$EXECUTABLE" "$TUNNEL_TARGET"; do
   #   出荷版）のビルドが swift build に到達せず死んでいた。しかも死ぬ位置は
   #   probe シンボルの不在検査より手前で、**その検査が一度も走っていなかった。**
   #   回帰は scripts/test-build-app-shell.sh が実フラグメントを実行して見張る。
-  swift build -c release --scratch-path "$SCRATCH" ${SWIFT_PROBE_ARGS[@]+"${SWIFT_PROBE_ARGS[@]}"} --product "$PROD"
-  RC=$?
+  BUILD_LOG="$OUT_DIR/.build-$PROD.log"
+  # ★ 出力は端末へ出しつつ捕まえる。判定は PIPESTATUS[0]（パイプは exit を握り潰す）。
+  swift build -c release --scratch-path "$SCRATCH" ${SWIFT_PROBE_ARGS[@]+"${SWIFT_PROBE_ARGS[@]}"} --product "$PROD" 2>&1 | tee "$BUILD_LOG"
+  RC=${PIPESTATUS[0]}
+  if [ $RC -ne 0 ] && grep -qE "$STALE_SCRATCH_PATTERN" "$BUILD_LOG"; then
+    if [ "${SSTP_PURGE_STALE_SCRATCH:-0}" = "1" ]; then
+      echo
+      echo "  stale scratch を検出。SSTP_PURGE_STALE_SCRATCH=1 なので捨てて再試行します。"
+      rm -rf "$SCRATCH"
+      [ $? -eq 0 ] || die "scratch を捨てられなかった: $SCRATCH"
+      swift build -c release --scratch-path "$SCRATCH" ${SWIFT_PROBE_ARGS[@]+"${SWIFT_PROBE_ARGS[@]}"} --product "$PROD" 2>&1 | tee "$BUILD_LOG"
+      RC=${PIPESTATUS[0]}
+    else
+      explain_stale_scratch
+      rm -f "$BUILD_LOG"
+      die "swift build --product $PROD exited ${RC}（stale scratch）"
+    fi
+  fi
+  rm -f "$BUILD_LOG"
   [ $RC -eq 0 ] || die "swift build --product $PROD exited $RC"
   ok "swift build --product $PROD exit 0"
 done

@@ -66,6 +66,11 @@ run_fragment() {
     set -uo pipefail
     PROBES="$1"
     SCRATCH="$2"
+    # build-app.sh のフラグメントが参照する変数はここで与える。
+    # 足りないと rc=127 で死に、「空配列展開の欠陥」と区別できなくなる
+    #   （実測で踏んだ: OUT_DIR を渡し忘れて 4 件が偽の赤になった）。
+    OUT_DIR="$(dirname "$2")/out"
+    mkdir -p "$OUT_DIR"
     EXECUTABLE="SSTPApp"
     TUNNEL_TARGET="SSTPTunnel"
     die() { echo "die: $*" >&2; exit 9; }
@@ -207,6 +212,50 @@ gate_case devid_probes       skipped SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribut
 gate_case devid_no_timestamp skipped SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 SSTP_TIMESTAMP=off
 # adhoc は Developer ID 署名ではない ⇒ 対象外。
 gate_case adhoc              skipped SSTP_SIGN=adhoc SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0
+
+# ── stale scratch の検出語が、**実際のエラー文**に一致すること ──────────────────
+#
+# ★ 実測した失敗（2026-08-30）: リポジトリを移動したあと、scratch の module cache に
+#   旧絶対パスが残り、ソースが正しいのに
+#     <unknown>:0: error: precompiled file '…/ModuleCache/…/SwiftShims-….pcm' was
+#       compiled with module cache path '…/brainstorming/…', but the path is currently '…'
+#     <unknown>:0: error: missing required module 'SwiftShims'
+#   で死んだ。この語を知らないと原因に辿り着けない（.build と build/swiftpm で 2 回踏んだ）。
+#   ⇒ 検出語が本物のエラー文に一致することを、合成入力で毎回確かめる。
+STALE_REAL_1="<unknown>:0: error: precompiled file '/x/build/swiftpm/arm64-apple-macosx/release/ModuleCache/A/SwiftShims-B.pcm' was compiled with module cache path '/old/path', but the path is currently '/new/path'"
+STALE_REAL_2="<unknown>:0: error: missing required module 'SwiftShims'"
+PATTERN_IN_BUILD=$(grep -oE 'STALE_SCRATCH_PATTERN="[^"]+"' "$BUILD_APP" | head -1 | sed 's/^STALE_SCRATCH_PATTERN="//; s/"$//')
+if [ -z "$PATTERN_IN_BUILD" ]; then
+  echo "FAIL build-app.sh に STALE_SCRATCH_PATTERN が無い"
+  FAILED=$((FAILED + 1))
+else
+  echo "PASS build-app.sh の stale scratch 検出語を読み出せた"
+  for SAMPLE in "$STALE_REAL_1" "$STALE_REAL_2"; do
+    if printf '%s\n' "$SAMPLE" | grep -qE "$PATTERN_IN_BUILD"; then
+      echo "PASS 検出語が実エラー文に一致する: $(printf '%s' "$SAMPLE" | cut -c1-52)…"
+    else
+      echo "FAIL 検出語が実エラー文に一致しない: $(printf '%s' "$SAMPLE" | cut -c1-52)…"
+      FAILED=$((FAILED + 1))
+    fi
+  done
+  # 逆方向の観測床: 普通のビルドエラーで誤爆しないこと。
+  for BENIGN in "error: cannot find 'foo' in scope" \
+                "warning: unused variable 'x'" \
+                "error: use of unresolved identifier"; do
+    if printf '%s\n' "$BENIGN" | grep -qE "$PATTERN_IN_BUILD"; then
+      echo "FAIL 通常のビルドエラーで stale scratch と誤判定する: $BENIGN"
+      FAILED=$((FAILED + 1))
+    fi
+  done
+  echo "PASS 通常のビルドエラーでは誤爆しない"
+fi
+# test.sh 側も同じ語を持っていること（多重ミラーのドリフトを止める）。
+if grep -qF "STALE_SCRATCH_PATTERN=\"$PATTERN_IN_BUILD\"" "$REPO/scripts/test.sh"; then
+  echo "PASS test.sh も build-app.sh と同じ検出語を使っている"
+else
+  echo "FAIL test.sh の検出語が build-app.sh と食い違っている"
+  FAILED=$((FAILED + 1))
+fi
 
 [ "$FAILED" -eq 0 ] || { echo "build-app.sh shell tests: $FAILED 件失敗"; exit 1; }
 echo "build-app.sh shell tests passed"
