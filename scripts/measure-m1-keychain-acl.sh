@@ -251,16 +251,33 @@ sys.exit(0 if st == 0 else 1)
 READER
   chmod 755 "$VARIANT_TMP" "$PY_READER"
 
-  # 読み手が動くこと自体を root で先に確かめる（動かない読み手で「読めなかった」は無意味）。
-  PY_USABLE=1
-  python3 - <<'CHECK' >/dev/null 2>&1 || PY_USABLE=0
-import ctypes
-ctypes.CDLL('/System/Library/Frameworks/Security.framework/Security')
-CHECK
-  if [ "$PY_USABLE" = "1" ]; then
-    echo "    自前読み手: python3 + Security.framework（利用可）"
+  # ★ 自前読み手の**陽性対照**。framework が読めるだけでは足りない。
+  #   壊れた読み手（関数名の誤り等）は python が rc=1 で終わるので
+  #   「読めず」= 「ACL が効く」= **安全に見える方向**へ倒れる。
+  #   だから「root なら確かに読める」ことを先に確かめ、これが立たない限り
+  #   自前読み手の「読めず」を根拠に使わない。
+  PY_USABLE=0
+  security delete-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
+    "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+  PC_SECRET=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
+  security add-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
+    -w "$PC_SECRET" -A "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+  PC_ADD=$?
+  PC_SECRET=""
+  if [ "$PC_ADD" -eq 0 ]; then
+    python3 "$PY_READER" "$DECOY_SERVICE" "$DECOY_ACCOUNT" >/dev/null 2>&1
+    PC_RC=$?
+    [ "$PC_RC" -eq 0 ] && PY_USABLE=1
   else
-    echo "    ⚠️  自前読み手が使えない。ACL の切り分けはできない（security(1) 側だけ測る）"
+    PC_RC="add-failed(${PC_ADD})"
+  fi
+  security delete-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
+    "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+  if [ "$PY_USABLE" = "1" ]; then
+    echo "    自前読み手の陽性対照: root で実際に読めた（exit 0）⇒ 読み手は動いている"
+  else
+    echo "    ⚠️  自前読み手の陽性対照が立たない（${PC_RC}）。"
+    echo "        読み手が壊れている可能性があるので、その「読めず」は根拠にしない。"
   fi
   echo
 
@@ -278,7 +295,7 @@ CHECK
     SECRET=""
     if [ "$ADD_RC" -ne 0 ]; then
       printf "  %-24s : 設置できず (exit %s) ⇒ 測定不能\n" "$LABEL" "$ADD_RC"
-      echo "-1 -1"; return
+      printf -- '-1 -1\n' > "$RESULT_FILE"; return
     fi
     # 対照: root の security(1) で読めること
     security find-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" -w \
@@ -299,7 +316,7 @@ CHECK
       "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
     if [ "$ROOTR" -ne 0 ]; then
       printf "  %-24s : root でも読めず (exit %s) ⇒ 測定不能\n" "$LABEL" "$ROOTR"
-      echo "-1 -1"; return
+      printf -- '-1 -1\n' > "$RESULT_FILE"; return
     fi
     local S_TXT N_TXT
     [ "$SECR" -eq 0 ] && S_TXT="読めた" || S_TXT="読めず(exit ${SECR})"
@@ -308,20 +325,30 @@ CHECK
     elif [ "$PYR" -eq 90 ]; then N_TXT="keychain を開けず(測定不能)"
     else N_TXT="読めず(exit ${PYR})"; fi
     printf "  %-24s : security(1)=%-14s 自前読み手=%s\n" "$LABEL" "$S_TXT" "$N_TXT"
-    echo "$SECR $PYR"
+    # ★ 機械可読値は**ファイルへ**書く。以前は stdout に echo して呼び出し側で
+    #   `$( ... | tail -1 )` で受けたが、それだと上の表（=結論の根拠）が
+    #   コマンド置換に吸われて**画面に出ないまま結論だけ出る**。
+    printf '%s %s\n' "$SECR" "$PYR" > "$RESULT_FILE"
   }
 
-  R_UNRESTRICTED=$(measure_acl_variant "-A（本番と同じ形）" -A | tail -1)
-  R_DEFAULT=$(measure_acl_variant "既定 ACL（-A なし）" | tail -1)
-  U_SEC=$(printf '%s' "$R_UNRESTRICTED" | awk '{print $1}')
-  U_PY=$(printf '%s' "$R_UNRESTRICTED" | awk '{print $2}')
-  D_SEC=$(printf '%s' "$R_DEFAULT" | awk '{print $1}')
-  D_PY=$(printf '%s' "$R_DEFAULT" | awk '{print $2}')
+  RESULT_FILE="$VARIANT_TMP/result"
+  measure_acl_variant "-A（本番と同じ形）" -A
+  read -r U_SEC U_PY < "$RESULT_FILE"
+  measure_acl_variant "既定 ACL（-A なし）"
+  read -r D_SEC D_PY < "$RESULT_FILE"
 
   variant_cleanup
   echo
   echo "──────────────────────────────────────────────────────────"
-  if [ "$U_PY" = "-1" ] || [ "$D_PY" = "-1" ]; then
+  echo "観測値: -A → security(1) rc=${U_SEC} / 自前読み手 rc=${U_PY}"
+  echo "        既定 → security(1) rc=${D_SEC} / 自前読み手 rc=${D_PY}"
+  echo "        （rc=0 が「読めた」。-1 は測定不能）"
+  echo
+  if [ "$PY_USABLE" != "1" ]; then
+    echo "結論: **判定しない**。自前読み手の陽性対照が立っていないので、"
+    echo "      その「読めず」は読み手の故障と区別できない（安全側に誤読する形）。"
+    echo "      読み手を直してから測り直すこと。"
+  elif [ "$U_PY" = "-1" ] || [ "$D_PY" = "-1" ]; then
     echo "結論: 自前読み手で測れていないので、**ACL の効果は切り分けられていない**。"
     echo "      security(1) だけの比較は交絡する（既定 ACL は security(1) を信頼する）。"
   elif [ "$U_PY" = "0" ] && [ "$D_PY" = "0" ]; then
