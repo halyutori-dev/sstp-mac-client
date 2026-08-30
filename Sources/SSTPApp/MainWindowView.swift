@@ -65,7 +65,7 @@ struct MainWindowView: View {
         .task {
             // 検証用: 設定画面を開いた状態にする（実装者はクリックできない）。
             // **製品の操作面は増えない**（メニューと主画面のボタンが正規の入口）。
-            if CommandLine.arguments.contains("--ui-settings") {
+            if DevSwitches.opensSettings(arguments: arguments) {
                 openWindow(id: SSTPClientApp.settingsWindowID)
             }
         }

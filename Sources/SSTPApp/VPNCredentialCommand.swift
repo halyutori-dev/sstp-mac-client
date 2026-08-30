@@ -1,3 +1,5 @@
+#if SSTP_PROBES
+
 // VPNCredentialCommand.swift — `--set-credential`。パスワードを**標準入力から**受け取り、
 // アプリのアクセスグループの Keychain に入れ、その永続参照を VPN 構成に載せる。
 //
@@ -21,13 +23,12 @@ enum VPNCredentialCommand {
 
     private static func say(_ s: String) { print(s); fflush(stdout) }
 
-    static func run() -> Never {
+    static func run(arguments: [String]) -> Never {
         setvbuf(stdout, nil, _IONBF, 0)
-        let args = CommandLine.arguments
 
         func value(_ flag: String) -> String? {
-            guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
-            return args[i + 1]
+            guard let i = arguments.firstIndex(of: flag), i + 1 < arguments.count else { return nil }
+            return arguments[i + 1]
         }
         guard let user = value("--user"), !user.isEmpty else {
             say("FAILED --user が必要"); exit(64)
@@ -109,3 +110,5 @@ enum VPNCredentialCommand {
         dispatchMain()
     }
 }
+
+#endif

@@ -1,3 +1,5 @@
+#if SSTP_PROBES
+
 // UIConnectProbe.swift — `--ui-connect` / `--ui-disconnect` / `--ui-status`。
 //
 // ★ 存在理由: 私（実装者）は UI のボタンをクリックできない。**UI が通るのと同じ
@@ -13,13 +15,12 @@ enum UIConnectProbe {
 
     private static func say(_ s: String) { print(s); fflush(stdout) }
 
-    private static func arg(_ flag: String) -> String? {
-        let a = CommandLine.arguments
-        guard let i = a.firstIndex(of: flag), i + 1 < a.count else { return nil }
-        return a[i + 1]
+    private static func arg(_ flag: String, in arguments: [String]) -> String? {
+        guard let i = arguments.firstIndex(of: flag), i + 1 < arguments.count else { return nil }
+        return arguments[i + 1]
     }
 
-    static func run(action: String) -> Never {
+    static func run(action: String, arguments: [String]) -> Never {
         setvbuf(stdout, nil, _IONBF, 0)
         Task { @MainActor in
             // ★ UI が持つのと同じ型。
@@ -52,12 +53,12 @@ enum UIConnectProbe {
 
             default:
                 let endpoint = TunnelController.Endpoint(
-                    host: arg("--host") ?? "vpn624027891.vpnazure.net",
-                    port: Int(arg("--port") ?? "443") ?? 443,
-                    sni: arg("--sni") ?? "",
-                    username: arg("--user") ?? "test",
+                    host: arg("--host", in: arguments) ?? "vpn624027891.vpnazure.net",
+                    port: Int(arg("--port", in: arguments) ?? "443") ?? 443,
+                    sni: arg("--sni", in: arguments) ?? "",
+                    username: arg("--user", in: arguments) ?? "test",
                     auth: .msChapV2,
-                    routes: arg("--routes") ?? "vpn-subnet")
+                    routes: arg("--routes", in: arguments) ?? "vpn-subnet")
                 say("connect host=\(endpoint.host) user=\(endpoint.username) "
                     + "auth=\(endpoint.auth.rawValue) routes=\(endpoint.routes)")
                 do {
@@ -92,3 +93,5 @@ enum UIConnectProbe {
         dispatchMain()
     }
 }
+
+#endif

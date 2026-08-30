@@ -1,3 +1,5 @@
+#if SSTP_PROBES
+
 // SystemExtensionActivationProbe.swift — GUI を立てずに有効化要求を 1 回出し、
 // **どの段で止まったか**を印字して終わる診断。
 //
@@ -111,3 +113,5 @@ enum SystemExtensionActivationProbe {
         withExtendedLifetime(delegate) { dispatchMain() }
     }
 }
+
+#endif

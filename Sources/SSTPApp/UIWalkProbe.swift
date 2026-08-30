@@ -1,3 +1,5 @@
+#if SSTP_PROBES
+
 // UIWalkProbe.swift — `--ui-walk`。**UI のボタンを押したのと同じ経路**を CLI から歩き、
 // store（画面に出る状態）の遷移を印字する。
 //
@@ -85,3 +87,5 @@ enum UIWalkProbe {
         dispatchMain()
     }
 }
+
+#endif

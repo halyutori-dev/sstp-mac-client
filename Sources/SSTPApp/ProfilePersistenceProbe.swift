@@ -1,3 +1,5 @@
+#if SSTP_PROBES
+
 // ProfilePersistenceProbe.swift — `--profile-add` / `--profile-list`。
 //
 // ★ 存在理由: 「保存できる」は**プロセスを跨いで残る**という意味であって、
@@ -15,10 +17,9 @@ enum ProfilePersistenceProbe {
 
     private static func say(_ s: String) { print(s); fflush(stdout) }
 
-    private static func arg(_ flag: String) -> String? {
-        let a = CommandLine.arguments
-        guard let i = a.firstIndex(of: flag), i + 1 < a.count else { return nil }
-        return a[i + 1]
+    private static func arg(_ flag: String, in arguments: [String]) -> String? {
+        guard let i = arguments.firstIndex(of: flag), i + 1 < arguments.count else { return nil }
+        return arguments[i + 1]
     }
 
     /// 名前で 1 件消す。削除が永続化されるかを別プロセスで確かめるため。
@@ -30,13 +31,13 @@ enum ProfilePersistenceProbe {
         return true
     }
 
-    static func run(add: Bool) -> Never {
+    static func run(add: Bool, arguments: [String]) -> Never {
         setvbuf(stdout, nil, _IONBF, 0)
         Task { @MainActor in
             let store = ProfileStoreObject()
             if let error = store.lastError { say("WARN \(error)") }
 
-            if let spec = arg("--profile-set-auto") {
+            if let spec = arg("--profile-set-auto", in: arguments) {
                 // 形式: "<名前>=on|off"
                 let parts = spec.split(separator: "=", maxSplits: 1).map(String.init)
                 guard parts.count == 2,
@@ -51,18 +52,18 @@ enum ProfilePersistenceProbe {
                     say("FAILED \(error)"); exit(1)
                 }
             }
-            if let name = arg("--profile-remove") {
+            if let name = arg("--profile-remove", in: arguments) {
                 say(remove(named: name, in: store) ? "REMOVED \(name)" : "NOT FOUND \(name)")
             }
             if add {
-                let name = arg("--profile-add") ?? "PROBE"
+                let name = arg("--profile-add", in: arguments) ?? "PROBE"
                 do {
                     let profile = try ConnectionProfile.make(
                         name: name,
-                        host: arg("--host") ?? "probe.example.com",
-                        port: Int(arg("--port") ?? "8443") ?? 8443,
-                        sni: arg("--sni") ?? "",
-                        username: arg("--user") ?? "probeuser")
+                        host: arg("--host", in: arguments) ?? "probe.example.com",
+                        port: Int(arg("--port", in: arguments) ?? "8443") ?? 8443,
+                        sni: arg("--sni", in: arguments) ?? "",
+                        username: arg("--user", in: arguments) ?? "probeuser")
                     try store.save(profile)
                     say("ADDED \(name)")
                 } catch {
@@ -71,7 +72,7 @@ enum ProfilePersistenceProbe {
                 }
             }
 
-            if let name = arg("--profile-select") {
+            if let name = arg("--profile-select", in: arguments) {
                 if let target = store.profileSet.profiles.first(where: { $0.name == name }) {
                     store.select(id: target.id)
                     say(store.profileSet.selectedID == target.id
@@ -107,3 +108,5 @@ enum ProfilePersistenceProbe {
         dispatchMain()
     }
 }
+
+#endif

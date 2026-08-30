@@ -10,6 +10,7 @@
 #   adhoc  … ad-hoc 署名。GUI の見た目確認用。拡張は有効化できない（entitlement が
 #            認可されないため）。profile が無い環境でも通る。
 #   既定は「Developer ID の署名 ID と profile 2 本が揃っていれば devid、無ければ adhoc」。
+#   SSTP_PROBES=1 は検証専用の別出力にし、secure timestamp を付けない。
 #
 # entitlements の変種（SSTP_ENTITLEMENTS で上書き可）:
 #   distribution … `packet-tunnel-provider-systemextension`（Developer ID 配布用。既定）
@@ -34,7 +35,16 @@ APP_ID="com.ratrun.sstpclient"
 TEAM="2U5G544JTD"
 
 OUT_DIR="$REPO/build"
-APP="$OUT_DIR/$APP_NAME.app"
+PROBES="${SSTP_PROBES:-0}"
+case "$PROBES" in
+  0|1) ;;
+  *) echo "SSTP_PROBES must be 0 or 1 (got '$PROBES')"; exit 1 ;;
+esac
+if [ "$PROBES" = "1" ]; then
+  APP="$OUT_DIR/$APP_NAME (probes).app"
+else
+  APP="$OUT_DIR/$APP_NAME.app"
+fi
 SCRATCH="${SSTP_SCRATCH_PATH:-$OUT_DIR/swiftpm}"
 SYSEX_DIR="$APP/Contents/Library/SystemExtensions"
 SYSEX="$SYSEX_DIR/$TUNNEL_ID.systemextension"
@@ -44,6 +54,10 @@ TUNNEL_PLIST_SRC="$REPO/Resources/SSTPTunnel/Info.plist"
 PROFILE_DIR="${SSTP_PROFILE_DIR:-$REPO/tmp}"
 APP_PROFILE="$PROFILE_DIR/SSTPClient_DevID.provisionprofile"
 TUNNEL_PROFILE="$PROFILE_DIR/SSTPClient_Tunnel_DevID.provisionprofile"
+# Deliberately not environment-overridable: a release must be judged by the
+# checked-in record, not by a caller-supplied "resolved" fixture.
+SECURITY_MEASUREMENTS="$REPO/docs/security-measurements.md"
+RELEASE_SECURITY_GATE="$REPO/scripts/release-security-gate.sh"
 
 VARIANT="${SSTP_ENTITLEMENTS:-distribution}"
 case "$VARIANT" in
@@ -82,6 +96,31 @@ echo "  → モード         : $MODE"
 echo "  entitlements     : $VARIANT"
 echo "    app    : $(basename "$APP_ENT")"
 echo "    tunnel : $(basename "$TUNNEL_ENT")"
+
+# Install-time ACL behavior remains warning/continue in sstpcred.  This is a
+# separate release gate: an unresolved READABLE or INCONCLUSIVE M1 result must
+# not become a shipped Developer ID distribution artifact.
+if [ "$MODE" = "devid" ] && [ "$VARIANT" = "distribution" ] && [ "$PROBES" = "0" ]; then
+  [ -f "$RELEASE_SECURITY_GATE" ] || die "release security gate が無い: $RELEASE_SECURITY_GATE"
+  bash "$RELEASE_SECURITY_GATE" "$SECURITY_MEASUREMENTS"
+  RC=$?
+  [ $RC -eq 0 ] || die "release security gate が出荷を拒否した（rc=${RC}）"
+  ok "release security gate: M1 の出荷条件を満たした"
+elif [ "$PROBES" = "1" ] && [ "$MODE" = "devid" ] && [ "$VARIANT" = "distribution" ]; then
+  echo "  ⚠️  probe build: R4-1 release gate is skipped because this artifact is non-distributable"
+fi
+
+PROBE_MARKER="$OUT_DIR/PROBE-BUILD-DO-NOT-DISTRIBUTE"
+if [ "$PROBES" = "1" ]; then
+  mkdir -p "$OUT_DIR"
+  [ $? -eq 0 ] || die "probe marker の出力先を作成できない: $OUT_DIR"
+  printf '%s\n' 'SSTP_PROBES=1 — この成果物は検証専用で、配布してはならない。' > "$PROBE_MARKER"
+  [ $? -eq 0 ] || die "probe build marker を書けない: $PROBE_MARKER"
+  ok "probe marker: $PROBE_MARKER"
+elif [ -e "$PROBE_MARKER" ]; then
+  echo "  ⚠️  probe marker が残っています: $PROBE_MARKER"
+  echo "      probe 版を撤去し、配布版を復帰させたことを確認してください。"
+fi
 
 if [ "$MODE" = "devid" ]; then
   [ "$HAVE_ID" = "1" ]       || die "devid を要求されたが署名 ID '$IDENTITY' が無い"
@@ -211,8 +250,13 @@ done
 
 # ─────────────────────────────────────────────────────────────────────────
 step "swift build -c release（$EXECUTABLE と $TUNNEL_TARGET）"
+SWIFT_PROBE_ARGS=()
+if [ "$PROBES" = "1" ]; then
+  SWIFT_PROBE_ARGS=(-Xswiftc -DSSTP_PROBES)
+  echo "  Swift probe 定義 : -DSSTP_PROBES"
+fi
 for PROD in "$EXECUTABLE" "$TUNNEL_TARGET"; do
-  swift build -c release --scratch-path "$SCRATCH" --product "$PROD"
+  swift build -c release --scratch-path "$SCRATCH" "${SWIFT_PROBE_ARGS[@]}" --product "$PROD"
   RC=$?
   [ $RC -eq 0 ] || die "swift build --product $PROD exited $RC"
   ok "swift build --product $PROD exit 0"
@@ -226,6 +270,68 @@ for B in "$BIN_DIR/$EXECUTABLE" "$BIN_DIR/$TUNNEL_TARGET"; do
   [ -s "$B" ] || die "built binary is empty: $B"
   ok "built: $(basename "$B") ($(wc -c < "$B" | tr -d ' ') bytes)"
 done
+
+# ─────────────────────────────────────────────────────────────────────────
+# WP5/R4-3: read the probe-name declaration from the test target, then inspect
+# the actual executable.  The test-side list is the sole allowlist: shipping
+# and probe builds only differ in the expected direction of this assertion.
+step "probe symbol gate（nm + test-side declaration）"
+PROBE_PIN="$REPO/Tests/SSTPCoreTests/Diagnostics/ProbeSymbolPinTests.swift"
+[ -s "$PROBE_PIN" ] || die "probe type declaration が無い: $PROBE_PIN"
+PROBE_PIN_RANGE="$OUT_DIR/.probe-pin-range"
+PROBE_NAMES_FILE="$OUT_DIR/.probe-type-names"
+sed -n '/static let probeTypeNames/,/]/p' "$PROBE_PIN" > "$PROBE_PIN_RANGE"
+RC=$?
+[ $RC -eq 0 ] || die "probe type declaration の切り出しに失敗した (rc=$RC)"
+grep -oE '"[A-Za-z][A-Za-z0-9_]*"' "$PROBE_PIN_RANGE" \
+  | sed 's/^"//; s/"$//' > "$PROBE_NAMES_FILE"
+RC=${PIPESTATUS[0]}
+[ $RC -eq 0 ] || die "probe type declaration の読み出しに失敗した (rc=$RC)"
+PROBE_TYPE_COUNT=$(wc -l < "$PROBE_NAMES_FILE" | tr -d ' ')
+[ "$PROBE_TYPE_COUNT" -gt 0 ] || die "probe type declaration が空"
+ok "test-side probe type declaration: $PROBE_TYPE_COUNT names"
+
+NM_RAW="$OUT_DIR/.nm-$EXECUTABLE.raw"
+NM_DUMP="$OUT_DIR/.nm-$EXECUTABLE"
+nm "$BIN_DIR/$EXECUTABLE" > "$NM_RAW"
+RC=$?
+[ $RC -eq 0 ] || die "nm が SSTPApp を検査できない (rc=$RC)"
+sed -E '/^[^[:space:]]+\.o:$/d' "$NM_RAW" > "$NM_DUMP"
+RC=$?
+[ $RC -eq 0 ] || die "nm 出力の object divider 除去に失敗した (rc=$RC)"
+NM_LINES=$(wc -l < "$NM_DUMP" | tr -d ' ')
+[ "$NM_LINES" -ge 500 ] \
+  && ok "nm observation floor: $NM_LINES symbols (minimum 500)" \
+  || die "nm observation floor が不足: $NM_LINES symbols (minimum 500)"
+
+SYMBOL_CATALOG_COUNT_FILE="$OUT_DIR/.symbol-catalog-count"
+grep -cF -- "SymbolCatalogCheck" "$NM_DUMP" > "$SYMBOL_CATALOG_COUNT_FILE"
+RC=$?
+[ $RC -eq 0 ] || [ $RC -eq 1 ] || die "SymbolCatalogCheck の nm 検査に失敗した (rc=$RC)"
+SYMBOL_CATALOG_COUNT=$(tr -d ' ' < "$SYMBOL_CATALOG_COUNT_FILE")
+[ "$SYMBOL_CATALOG_COUNT" -ge 1 ] \
+  && ok "nm positive control: SymbolCatalogCheck=$SYMBOL_CATALOG_COUNT" \
+  || die "nm positive control が無い: SymbolCatalogCheck=$SYMBOL_CATALOG_COUNT"
+
+while IFS= read -r PROBE_NAME || [ -n "$PROBE_NAME" ]; do
+  [ -n "$PROBE_NAME" ] || continue
+  PROBE_COUNT_FILE="$OUT_DIR/.probe-count"
+  grep -cF -- "$PROBE_NAME" "$NM_DUMP" > "$PROBE_COUNT_FILE"
+  RC=$?
+  [ $RC -eq 0 ] || [ $RC -eq 1 ] || die "nm の probe 検査に失敗した: $PROBE_NAME (rc=$RC)"
+  PROBE_COUNT=$(tr -d ' ' < "$PROBE_COUNT_FILE")
+  if [ "$PROBES" = "1" ]; then
+    [ "$PROBE_COUNT" -ge 1 ] \
+      && ok "probe symbol present: $PROBE_NAME ($PROBE_COUNT)" \
+      || die "probe symbol が無い（probe build）: $PROBE_NAME"
+  else
+    [ "$PROBE_COUNT" -eq 0 ] \
+      && ok "probe symbol absent: $PROBE_NAME" \
+      || die "probe symbol が残っている（shipping build）: $PROBE_NAME ($PROBE_COUNT)"
+  fi
+done < "$PROBE_NAMES_FILE"
+rm -f "$PROBE_PIN_RANGE" "$PROBE_NAMES_FILE" "$SYMBOL_CATALOG_COUNT_FILE" \
+      "$OUT_DIR/.probe-count" "$NM_DUMP" "$NM_RAW"
 
 # ─────────────────────────────────────────────────────────────────────────
 step "バンドルを組む（拡張を内側に含めてから外側を署名する）"
@@ -307,6 +413,14 @@ step "codesign（内側 → 外側。順序を逆にすると外側の封が壊�
 #   だから既定にせず、選んだときは大声で言う。
 TIMESTAMP_MODE="${SSTP_TIMESTAMP:-on}"
 if [ "$MODE" = "devid" ]; then
+  if [ "$PROBES" = "1" ]; then
+    # Probe artifacts may be Developer ID signed for an on-device measurement,
+    # but must never be notarizable or mistaken for the shipping app.
+    if [ "${SSTP_TIMESTAMP:-}" != "off" ]; then
+      echo "  ⚠️  SSTP_PROBES=1 forces SSTP_TIMESTAMP=off (probe artifacts are not distributable)."
+    fi
+    TIMESTAMP_MODE="off"
+  fi
   if [ "$TIMESTAMP_MODE" = "off" ]; then
     echo
     echo "  ⚠️⚠️  SSTP_TIMESTAMP=off — secure timestamp を付けずに署名します。"
@@ -455,7 +569,16 @@ fi
 echo "OK  $APP"
 echo "    署名: $MODE / entitlements: $VARIANT"
 echo
-if [ "$MODE" = "devid" ]; then
+if [ "$PROBES" = "1" ]; then
+  echo "⚠️ これは probe 検証ビルドです。配布・notarize・常用インストールは禁止です。"
+  echo "  probe 版を /Applications に置いている場合は、まず撤去してください:"
+  echo "       rm -rf \"/Applications/$APP_NAME.app\""
+  echo "  出荷版を作り直して復帰する手順:"
+  echo "       SSTP_PROBES=0 SSTP_SIGN=devid ./scripts/build-app.sh"
+  echo "       ditto \"$OUT_DIR/$APP_NAME.app\" \"/Applications/$APP_NAME.app\""
+  echo "  probe 拡張が動作していないことを確認してから出荷版を有効化してください:"
+  echo "       systemextensionsctl list | grep -F \"$TUNNEL_ID\""
+elif [ "$MODE" = "devid" ]; then
   echo "次の段（システム拡張の有効化）:"
   echo "  1. notarize（SIP 有効なマシンでは必須）:"
   echo "       ditto -c -k --keepParent \"$APP\" \"$OUT_DIR/SSTPClient.zip\""

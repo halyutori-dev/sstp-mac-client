@@ -46,7 +46,7 @@ let package = Package(
                           swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(name: "SSTPCoreTests", dependencies: ["SSTPCore"],
                     swiftSettings: [.swiftLanguageMode(.v6)]),
-        .testTarget(name: "SSTPUITests", dependencies: ["SSTPUI"],
+        .testTarget(name: "SSTPUITests", dependencies: ["SSTPUI", "SSTPCore", "SSTPApp"],
                     swiftSettings: [.swiftLanguageMode(.v6)]),
     ]
 )

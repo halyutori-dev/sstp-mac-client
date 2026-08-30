@@ -1,3 +1,5 @@
+#if SSTP_PROBES
+
 // ReconnectDrillProbe.swift — `--reconnect-drill <mode>`。自動再接続の実測。
 //
 // ★ なぜこの形か（何を測れて、何を測れないか）
@@ -28,10 +30,9 @@ enum ReconnectDrillProbe {
 
     private static func say(_ s: String) { print(s); fflush(stdout) }
 
-    private static func arg(_ flag: String) -> String? {
-        let a = CommandLine.arguments
-        guard let i = a.firstIndex(of: flag), i + 1 < a.count else { return nil }
-        return a[i + 1]
+    private static func arg(_ flag: String, in arguments: [String]) -> String? {
+        guard let i = arguments.firstIndex(of: flag), i + 1 < arguments.count else { return nil }
+        return arguments[i + 1]
     }
 
     /// 状態が変わるまで待ち、変わった題名を返す。timeout なら nil。
@@ -56,9 +57,9 @@ enum ReconnectDrillProbe {
         return false
     }
 
-    static func run() -> Never {
+    static func run(arguments: [String]) -> Never {
         setvbuf(stdout, nil, _IONBF, 0)
-        let mode = arg("--reconnect-drill") ?? "recover"
+        let mode = arg("--reconnect-drill", in: arguments) ?? "recover"
         Task { @MainActor in
             let store = TunnelStore()
             // 保存済みの接続先と選択をそのまま使う（製品と同じ経路）。
@@ -234,3 +235,5 @@ enum ReconnectDrillProbe {
         dispatchMain()
     }
 }
+
+#endif

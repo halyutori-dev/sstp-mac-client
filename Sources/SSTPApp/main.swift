@@ -13,9 +13,15 @@
 
 import Foundation
 
-if CommandLine.arguments.contains("--verify-symbols") {
+let arguments = CommandLine.arguments
+
+// This is the one diagnostic entry point that remains in a shipped binary.
+// Keep it argc==2 and value-free: it only queries the app's own symbol catalog.
+if arguments.count == 2 && arguments[1] == "--verify-symbols" {
     exit(SymbolCatalogCheck.run() ? 0 : 1)
 }
+
+#if SSTP_PROBES
 
 // `--activate-extension` は GUI を立てずにシステム拡張の有効化を要求し、**どの段で
 // 止まったか**を印字して終わる。人の承認ダイアログは必ず挟まるので「成功」までは
@@ -23,17 +29,17 @@ if CommandLine.arguments.contains("--verify-symbols") {
 //   * `AWAITING_USER_APPROVAL` に到達 ⇒ entitlement と署名は OS に受理された
 //   * `MISSING_ENTITLEMENT` / `FORBIDDEN_BY_SYSTEM_POLICY` ⇒ 受理されていない
 // つまり **notarize が本当に必要かどうかを、人に notarize を頼む前に切り分けられる。**
-if CommandLine.arguments.contains("--activate-extension") {
+if arguments.contains("--activate-extension") {
     SystemExtensionActivationProbe.run()   // 内部で exit する
 }
 
 // `--ui-walk` は **UI のボタンを押したのと同じ経路**（SessionCoordinator）を歩き、
 // 画面に出る文言の遷移を印字する。失敗が「未接続」に化けていないかを実測するため。
-if CommandLine.arguments.contains("--ui-walk-selected") {
+if arguments.contains("--ui-walk-selected") {
     // 保存済みの接続先と選択をそのまま使って歩く（「選んで接続できる」の実測）。
     UIWalkProbe.run(useSavedProfiles: true)   // 内部で exit する
 }
-if CommandLine.arguments.contains("--ui-walk") {
+if arguments.contains("--ui-walk") {
     UIWalkProbe.run()   // 内部で exit する
 }
 
@@ -42,46 +48,48 @@ if CommandLine.arguments.contains("--ui-walk") {
 // UI の配線そのものを実測するための入口（別経路で検証すると意味が無い）。
 for (flag, action) in [("--ui-connect", "connect"), ("--ui-disconnect", "disconnect"),
                       ("--ui-status", "status")] {
-    if CommandLine.arguments.contains(flag) {
-        UIConnectProbe.run(action: action)   // 内部で exit する
+    if arguments.contains(flag) {
+        UIConnectProbe.run(action: action, arguments: arguments)   // 内部で exit する
     }
 }
 
 // `--profile-add` / `--profile-list` は**製品と同じ ProfileStoreObject** を通して
 // 保存と読み出しを行う。「保存できる」はプロセスを跨いで残ることなので、別プロセスで
 // 読み直せなければ保存できていない。初回起動の種 1 件が失敗を隠すのを防ぐ。
-if CommandLine.arguments.contains("--profile-add") {
-    ProfilePersistenceProbe.run(add: true)   // 内部で exit する
+if arguments.contains("--profile-add") {
+    ProfilePersistenceProbe.run(add: true, arguments: arguments)   // 内部で exit する
 }
-if CommandLine.arguments.contains("--profile-set-auto") {
-    ProfilePersistenceProbe.run(add: false)  // 内部で exit する
+if arguments.contains("--profile-set-auto") {
+    ProfilePersistenceProbe.run(add: false, arguments: arguments)  // 内部で exit する
 }
-if CommandLine.arguments.contains("--profile-select") {
-    ProfilePersistenceProbe.run(add: false)  // 内部で exit する
+if arguments.contains("--profile-select") {
+    ProfilePersistenceProbe.run(add: false, arguments: arguments)  // 内部で exit する
 }
-if CommandLine.arguments.contains("--profile-remove") {
-    ProfilePersistenceProbe.run(add: false)  // 内部で exit する
+if arguments.contains("--profile-remove") {
+    ProfilePersistenceProbe.run(add: false, arguments: arguments)  // 内部で exit する
 }
-if CommandLine.arguments.contains("--profile-list") {
-    ProfilePersistenceProbe.run(add: false)  // 内部で exit する
+if arguments.contains("--profile-list") {
+    ProfilePersistenceProbe.run(add: false, arguments: arguments)  // 内部で exit する
 }
 
 // `--reconnect-drill <mode>` は自動再接続を実測する。
 // mode: recover / cancel / off / userstop（詳細は ReconnectDrillProbe.swift）。
-if CommandLine.arguments.contains("--reconnect-drill") {
-    ReconnectDrillProbe.run()   // 内部で exit する
+if arguments.contains("--reconnect-drill") {
+    ReconnectDrillProbe.run(arguments: arguments)   // 内部で exit する
 }
 
 // `--set-credential` はパスワードを **stdin から**受け取り、アプリのアクセスグループの
 // Keychain に入れ、その永続参照を VPN 構成に載せる。argv にもファイルにも出さない。
-if CommandLine.arguments.contains("--set-credential") {
-    VPNCredentialCommand.run()   // 内部で exit する
+if arguments.contains("--set-credential") {
+    VPNCredentialCommand.run(arguments: arguments)   // 内部で exit する
 }
 
 // `--start-tunnel` は VPN 構成を作ってトンネルを開始し、状態遷移と 30 秒の生存を
 // 観測して終わる。N9（macOS 26 で NE プロバイダが SIGKILL される報告）の切り分け用。
-if CommandLine.arguments.contains("--start-tunnel") {
+if arguments.contains("--start-tunnel") {
     VPNTunnelProbe.run()   // 内部で exit する
 }
+
+#endif
 
 SSTPClientApp.main()

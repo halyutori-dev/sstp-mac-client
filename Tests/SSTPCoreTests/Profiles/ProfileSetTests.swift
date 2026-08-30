@@ -6,6 +6,7 @@
 //   未接続へ戻る（このリポジトリで何度も踏んだ「黙った失敗」の形）。
 //   だから削除・復元・不正 id のすべての経路で、選択の整合性を固定する。
 
+import Foundation
 import XCTest
 @testable import SSTPCore
 
@@ -146,6 +147,31 @@ final class ProfileSetTests: XCTestCase {
     func testDecodeOfGarbageThrowsRatherThanReturningAnEmptySetSilently() {
         XCTAssertThrowsError(try ProfileSet.decode(Data([0x00, 0x01, 0x02])))
         XCTAssertThrowsError(try ProfileSet.decode(Data()))
+    }
+
+    /// 64 件中 1 件だけが壊れていても、残り 63 件と dropCount を返す。
+    /// 保存側はこの dropCount を見て read-only になり、元のバイト列を上書きしない。
+    func testTolerantDecodeKeepsValidProfilesAndReportsDroppedCount() throws {
+        var set = ProfileSet()
+        for i in 0 ..< ProfileSet.maxProfiles {
+            try set.upsert(try profile("P\(i)"))
+        }
+        let original = try set.encoded()
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: original)
+            as? [String: Any])
+        var profiles = try XCTUnwrap(root["profiles"] as? [Any])
+        // Codable が受理しない 1 件を配列内に置く（他の 63 件はそのまま）。
+        profiles[17] = ["name": "壊れた接続先"]
+        root["profiles"] = profiles
+        let corrupted = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+
+        let beforeDecode = corrupted
+        let result = try ProfileSet.decodeTolerant(corrupted)
+
+        XCTAssertEqual(result.profileSet.profiles.count, 63)
+        XCTAssertEqual(result.dropCount, 1)
+        // decode は入力 Data を変更しない。永続化の抑止は App 側でこの値を使う。
+        XCTAssertEqual(corrupted, beforeDecode)
     }
 
     // MARK: - 4. 件数の上限（parse の前に拒否する）

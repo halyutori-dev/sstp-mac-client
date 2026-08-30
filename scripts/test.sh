@@ -4,6 +4,9 @@
 set -uo pipefail
 FLOOR="${TEST_FLOOR:-22}"
 cd "$(dirname "$0")/.."
+bash scripts/test-release-security-gate.sh
+RC=$?
+[ $RC -eq 0 ] || { echo "FAIL: R4-1 release security gate test が非 0 終了 (rc=$RC)"; exit 1; }
 OUT="$(swift test 2>&1)"; RC=$?
 echo "$OUT"
 # 'All tests' スイートの行に固定する（サブスイートの行を tail -1 で拾うと

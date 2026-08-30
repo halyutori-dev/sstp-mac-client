@@ -1,3 +1,5 @@
+#if SSTP_PROBES
+
 // VPNTunnelProbe.swift — `--start-tunnel`。GUI を立てずに VPN 構成を作り、
 // トンネルを開始して**状態遷移と拡張の生存**を観測して終わる診断。
 //
@@ -266,3 +268,5 @@ enum VPNTunnelProbe {
         }
     }
 }
+
+#endif

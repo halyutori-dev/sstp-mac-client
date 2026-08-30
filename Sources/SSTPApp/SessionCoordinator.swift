@@ -50,7 +50,7 @@ final class SessionCoordinator: ObservableObject {
     /// シートを開いたときに最初に出すページ。検証用の CLI フラグでだけ動く
     /// （実装者は UI をクリックできないので、2 ページ目を目で見る手段が必要）。
     var sheetInitialPage: ProfileEditorSheet.Page {
-        CommandLine.arguments.contains("--ui-sheet-credential") ? .credential : .form
+        DevSwitches.opensCredentialSheet(arguments: arguments) ? .credential : .form
     }
     /// プロファイルの保存に失敗した理由。**黙って捨てない。**
     @Published var profileError: String?

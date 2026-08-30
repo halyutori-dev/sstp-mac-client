@@ -2,6 +2,21 @@
 
 「まだ直していないバグ」は `known-issues.md`。こちらは**当面直さないと決めたもの**。
 
+## System キーチェーン資格情報は OS ユーザー単位の分離ではない
+
+資格情報の account は `(host, username)` から作られ、OS ユーザーの uid や所有者を
+含まない。保存先も `/Library/Keychains/System.keychain` なので、この設計は 1 台の
+Mac 上の複数 OS ユーザーに対して同じ接続資格情報を共有する。単一ユーザー環境では
+運用上の制限にならないが、Developer ID で配布する成果物の cross-user 境界としては
+扱えない。
+
+非 root から秘密が読めるという M1 の測定結果が `READABLE` で未解決、または測定不能の
+`INCONCLUSIVE` の間、`build-app.sh` は `devid` + `distribution` の出荷を停止する。
+出荷を通すのは `DENIED`、または `READABLE` と `RESOLUTION: RESOLVED` の組み合わせだけ。
+`sstpcred --install` は復旧のため警告して続行する。OS ユーザーごとの資格情報分離
+（uid を鍵導出へ加えることを含む）は、root のシステム拡張が対象ユーザーを知る方法を
+確認してから別途設計するため、本変更では実施しない。
+
 ## IPv6 はトンネルを通らない（この実装は IPv4 のみ）
 
 2026-08-30、利用者の判断で「いったん不要。制限として残す」と決定。

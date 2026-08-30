@@ -81,6 +81,14 @@ final class InMemoryProfileStorage: ProfileStorage {
     func write(_ data: Data) { self.data = data }
 }
 
+private enum ProfileStoreError: Error, CustomStringConvertible {
+    case readOnly
+
+    var description: String {
+        "保存された接続先を一部読めなかったため、変更を保存できません。元のファイルを保護しています。"
+    }
+}
+
 @MainActor
 final class ProfileStoreObject: ObservableObject {
 
@@ -104,8 +112,11 @@ final class ProfileStoreObject: ObservableObject {
     @Published private(set) var profileSet = ProfileSet()
     /// 直近の失敗（保存できなかった・復元できなかった）。**黙って捨てない。**
     @Published private(set) var lastError: String?
+    /// 個別プロファイルを落として復元した場合は、元ファイルを上書きしない。
+    @Published private(set) var isReadOnly = false
 
     private let storage: ProfileStorage
+    private var readOnlyMessage = ""
 
     init(storage: ProfileStorage = GroupContainerFileStorage(),
          seedIfEmpty: Bool = true) {
@@ -116,11 +127,20 @@ final class ProfileStoreObject: ObservableObject {
     private func load(seedIfEmpty: Bool) {
         if let data = storage.read() {
             do {
-                profileSet = try ProfileSet.decode(data)
+                let result = try ProfileSet.decodeTolerant(data)
+                profileSet = result.profileSet
+                if result.dropCount > 0 {
+                    isReadOnly = true
+                    readOnlyMessage = "保存された接続先のうち \(result.dropCount) 件を読めませんでした。元のファイルは保護しています。"
+                    lastError = readOnlyMessage
+                    return
+                }
             } catch {
                 // ★ 壊れた保存を黙って空にしない。理由を残し、**上書きもしない**
                 //   （上書きすると復旧の手がかりが消える）。
-                lastError = "保存された接続先を読めませんでした: \(error)"
+                isReadOnly = true
+                readOnlyMessage = "保存された接続先を読めませんでした。元のファイルを保護しています。"
+                lastError = "\(readOnlyMessage): \(error)"
                 profileSet = ProfileSet()
                 return
             }
@@ -140,6 +160,7 @@ final class ProfileStoreObject: ObservableObject {
     ///   だから書いた直後に読み戻して、バイト列が一致することを確かめる。
     ///   一致しなければ画面に理由を出す（黙って捨てない）。
     private func persist() {
+        guard !isReadOnly else { return }
         do {
             let encoded = try profileSet.encoded()
             storage.write(encoded)
@@ -162,17 +183,29 @@ final class ProfileStoreObject: ObservableObject {
     /// 追加または更新。検査を通らない値は `ConnectionProfile.make` の側で弾かれる
     /// ので、ここに届くのは妥当な値だけ。
     func save(_ profile: ConnectionProfile) throws {
+        guard !isReadOnly else {
+            lastError = readOnlyMessage
+            throw ProfileStoreError.readOnly
+        }
         try profileSet.upsert(profile)
         persist()
     }
 
     func remove(id: UUID) {
+        guard !isReadOnly else {
+            lastError = readOnlyMessage
+            return
+        }
         profileSet.remove(id: id)
         persist()
     }
 
     /// 選択。実在しない id は `ProfileSet` が拒否する（選択は動かない）。
     func select(id: UUID) {
+        guard !isReadOnly else {
+            lastError = readOnlyMessage
+            return
+        }
         guard profileSet.select(id: id) else { return }
         persist()
     }

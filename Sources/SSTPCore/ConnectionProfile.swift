@@ -152,6 +152,20 @@ public struct ConnectionProfile: Codable, Sendable, Equatable, Identifiable {
 ///   未接続へ戻る。だから追加・削除・復元のすべての経路でここを閉じる。
 public struct ProfileSet: Codable, Sendable, Equatable {
 
+    /// 個別プロファイルの復元に失敗した件数を、復元できた集合と一緒に返す。
+    ///
+    /// 1 件の破損で全件を失わないための結果型。ただし `dropCount > 0` の
+    /// ときは保存側が read-only になり、欠損を含む元ファイルを上書きしない。
+    public struct DecodeResult: Sendable, Equatable {
+        public let profileSet: ProfileSet
+        public let dropCount: Int
+
+        public init(profileSet: ProfileSet, dropCount: Int) {
+            self.profileSet = profileSet
+            self.dropCount = dropCount
+        }
+    }
+
     /// 件数の上限。保存データは手で編集されうるので parse 側でも拒否する。
     public static let maxProfiles = 64
 
@@ -223,5 +237,63 @@ public struct ProfileSet: Codable, Sendable, Equatable {
         // dangling な選択の修復。ここを通さないと、起動直後に宛先の無い接続を試す。
         if set.selected == nil { set.selectedID = set.profiles.first?.id }
         return set
+    }
+
+    /// 復元できるプロファイルは残し、個別に壊れたものだけを落とす復元経路。
+    ///
+    /// トップレベルの構造（`profiles` が無い、配列でない、件数超過など）は
+    /// 保存全体の破損なので throw する。一方、配列内の 1 件が壊れていても
+    /// 残りは返し、`dropCount` で保存側に通知する。保存側はこの値が 0 でない
+    /// 限り read-only として、元のバイト列を変更しない。
+    public static func decodeTolerant(_ data: Data) throws -> DecodeResult {
+        guard !data.isEmpty else { throw ProfileError.decode("空のデータ") }
+
+        let object: Any
+        do {
+            object = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw ProfileError.decode("\(error)")
+        }
+        guard let root = object as? [String: Any] else {
+            throw ProfileError.decode("保存形式がオブジェクトではありません")
+        }
+        guard let rawProfiles = root["profiles"] as? [Any] else {
+            throw ProfileError.decode("profiles が配列ではありません")
+        }
+        guard rawProfiles.count <= maxProfiles else {
+            throw ProfileError.tooMany(limit: maxProfiles)
+        }
+
+        var profiles: [ConnectionProfile] = []
+        profiles.reserveCapacity(rawProfiles.count)
+        var dropCount = 0
+        for rawProfile in rawProfiles {
+            do {
+                let profileData = try JSONSerialization.data(withJSONObject: rawProfile,
+                                                               options: [.sortedKeys])
+                let profile = try JSONDecoder().decode(ConnectionProfile.self, from: profileData)
+                profiles.append(try profile.revalidated())
+            } catch {
+                dropCount += 1
+            }
+        }
+
+        let selectedID: UUID?
+        switch root["selectedID"] {
+        case nil, is NSNull:
+            selectedID = nil
+        case let value as String:
+            guard let id = UUID(uuidString: value) else {
+                throw ProfileError.decode("selectedID が UUID ではありません")
+            }
+            selectedID = id
+        default:
+            throw ProfileError.decode("selectedID の形式が不正です")
+        }
+
+        var set = ProfileSet(profiles: profiles, selectedID: selectedID)
+        // dangling な選択の修復。ここを通さないと、起動直後に宛先の無い接続を試す。
+        if set.selected == nil { set.selectedID = set.profiles.first?.id }
+        return DecodeResult(profileSet: set, dropCount: dropCount)
     }
 }
