@@ -256,8 +256,11 @@ sudo security add-generic-password -a test -s com.ratrun.sstpclient.vpn -w -U -A
 * `-U` 既存なら更新
 * `-A` ACL を絞らない。**トレードオフ**: 本来は `-T <拡張の実行ファイル>` で絞りたいが、
   拡張の実体パスは `/Library/SystemExtensions/<UUID>/…` で**バージョン更新ごとに変わる**
-  ので、`-T` だと更新のたびに壊れる。項目は root 専用の System キーチェーンにあるので
-  実質的な露出は root に限られる。
+  ので、`-T` だと更新のたびに壊れる。
+  ★ 訂正（2026-08-30）: ここには「項目は root 専用の System キーチェーンにあるので
+  実質的な露出は root に限られる」と書いていたが、**実測で偽と判明した**。
+  非 root プロセスがこの形の項目を読めた（`docs/security-measurements.md`）。
+  出荷ゲートは notarize 可能な成果物の生成を止めている。
 
 削除:
 ```

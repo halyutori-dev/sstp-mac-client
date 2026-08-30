@@ -19,16 +19,76 @@
 標準出力へ出さず、非 root の `security find-generic-password -w` の終了コードだけを
 記録する。root 読み出し成功と不在項目の失敗を対照にして、測定器の故障と区別する。
 
-現在は秘密そのものの読み出しが許可されておらず、結果は未確定である。未確定のまま
-Developer ID / distribution を作ることも許可しない。
+**2026-08-30 に実測した。非 root プロセスが秘密を読めた。**
 
-VERDICT: INCONCLUSIVE
+VERDICT: READABLE
 RESOLUTION: UNRESOLVED
+
+### 実測の条件と結果（2026-08-30）
+
+`scripts/measure-m1-keychain-acl.sh` を `sudo` で実行:
+
+| 項目 | 値 |
+|---|---|
+| 日時 | 2026-08-30 21:55:01 JST |
+| macOS | 26.5.1 (25F80) |
+| おとり service | `com.ratrun.sstpclient.m1probe` |
+| 非 root 実行主体 | `hal-macbookpro-2021`（**管理者ユーザー**） |
+| 対照 1 — 不在項目の読み出し | exit 44（非 0。測定器は失敗を検出できる） |
+| 対照 2 — root での読み出し | exit 0（測定器は動いている） |
+| **本題 — 非 root での読み出し** | **exit 0（読めた）** |
+
+対照が両方成立しているので、この `READABLE` は測定器の故障ではない。
+
+### この結果が意味すること
+
+* 秘密は System キーチェーンにあるが、**root だけの秘密ではない。**
+  非 root プロセスから読める。
+* したがって `makeAnyApplicationAccess`（`-A` 相当のアプリ制限なし ACL）を
+  採用したときの根拠 —「項目は root 専用の System キーチェーンにあるので、
+  実質的な露出は root に限られる」— は**偽である**。その記述は訂正した。
+* 項目のキーは `(固定 service, username)` で uid を含まないので、
+  **この Mac のどの OS ユーザーからでも同じ 1 件に到達できる**。
+
+### 測定していない範囲（重要）
+
+測定した非 root 主体は `SUDO_USER`、つまり**管理者ユーザー**である。
+**標準ユーザー（非管理者）から読めるかは測っていない。** 両者は別の問いで、
+配布物の脅威モデル（VPN 所有者の隣に標準ユーザーが居る構成）で効くのは後者。
+
+また「`-A` が原因なのか」も未測定である。
+
+この 2 つは測れるようにしてある:
+
+```
+# 標準ユーザー（非管理者）から読めるか。この Mac には macports (uid 502, 非管理者) が居る。
+sudo SSTP_M1_AS_USER=macports ./scripts/measure-m1-keychain-acl.sh
+
+# -A（アプリ制限なし。本番と同じ形）が原因なのか、既定 ACL でも読めるのか。
+sudo ./scripts/measure-m1-keychain-acl.sh --acl-variants
+```
+
+後者の結果で対処の道が決まる:
+
+* `-A` で読めて既定 ACL で読めない ⇒ **ACL が原因**。ACL 再設計が有効な対処。
+  ただし「拡張（root、実体パスが版ごとに変わる）から読める」ことを同時に満たす必要が
+  あるので、そこは別途実測する。
+* 両方読める ⇒ **ACL では閉じられない**。System キーチェーンに置く設計自体を変える
+  必要がある（root 所有 0600 のファイル、provider configuration 経由の受け渡し等）。
+
+この切り分けをしないまま「ACL 再設計」に着手すると、効かない対処に時間を使う。
+
+### 出荷ゲートの状態
+
+`READABLE` かつ `RESOLUTION` が解決済みでないので、**notarize 可能な成果物の生成は
+停止する**（`scripts/release-security-gate.sh` が rc=1 を返す）。これは正しい挙動。
+`RESOLVED` を書けるのは、原因を解消して**再測定**した後だけ。
 
 ### 判定値
 
 * `READABLE` — 非 root に秘密が供される。OS ユーザー間の境界を満たさないため、ACL
   を再設計し、実測で解決を確認するまで Developer ID / distribution の出荷を止める。
+  **← 2026-08-30 の実測はこれ。**
 * `DENIED` — この測定条件では非 root に秘密が供されなかった。
 * `INCONCLUSIVE` — 測定器または許可が不足し、結論を出せなかった。
   未確定のため出荷ゲートは停止する。

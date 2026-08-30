@@ -78,8 +78,16 @@ let accountAttrTag = fourCharCode("acct")
 ///
 /// ★ トレードオフ: 本来は拡張の実行ファイルだけを信頼したい。しかし拡張の実体パスは
 ///   `/Library/SystemExtensions/<UUID>/…` で**バージョン更新ごとに変わる**ので、
-///   特定パスを信頼する ACL は更新のたびに壊れる。項目は root 専用の System
-///   キーチェーンにあるので、実質的な露出は root に限られる。
+///   特定パスを信頼する ACL は更新のたびに壊れる。
+///
+/// ★ ここには「項目は root 専用の System キーチェーンにあるので、実質的な露出は
+///   root に限られる」と書いてあった。**2026-08-30 の実測でこれは偽と判明した** —
+///   非 root プロセスがこの形の項目を読めた（docs/security-measurements.md の
+///   VERDICT を参照）。つまりこの ACL を選んだ根拠は成立していない。
+///   キーは (固定 service, username) で uid を含まないので、この Mac の
+///   どの OS ユーザーからでも同じ 1 件に到達できる。
+///   ⇒ 出荷ゲートは notarize 可能な成果物の生成を止めている。
+///     対処（ACL 再設計）が済むまで、この露出は「既知で未解決」である。
 func makeAnyApplicationAccess(label: String) -> SecAccess? {
     var access: SecAccess?
     guard SecAccessCreate(label as CFString, nil, &access) == errSecSuccess,

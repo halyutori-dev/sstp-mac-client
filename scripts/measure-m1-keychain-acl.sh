@@ -25,6 +25,18 @@
 #   sudo ./scripts/measure-m1-keychain-acl.sh          # 実測（root 必須）
 #   ./scripts/measure-m1-keychain-acl.sh --self-check  # 判定表の検査（root 不要・無害）
 #   ./scripts/measure-m1-keychain-acl.sh --dry-run     # 報告経路の空走（root 不要・無害）
+#   sudo SSTP_M1_AS_USER=<name> ./scripts/measure-m1-keychain-acl.sh
+#       # 非 root 側の読み出しを指定ユーザーで行う（既定は $SUDO_USER）。
+#       # ★ 管理者ユーザーで読めることと、**標準ユーザー（非管理者）で読めること**は
+#       #   別の問いである。配布物の脅威モデル（VPN 所有者の隣に標準ユーザーが居る構成）で
+#       #   効くのは後者。非管理者アカウントがあるなら、それを指定して測ること。
+#       #   例: sudo SSTP_M1_AS_USER=macports ./scripts/measure-m1-keychain-acl.sh
+#
+#   sudo ./scripts/measure-m1-keychain-acl.sh --acl-variants
+#       # ACL の形を変えて比べる（root 必須）。
+#       # 「-A（アプリ制限なし。本番と同じ形）だから読めるのか、
+#       #   既定 ACL でも読めるのか」を切り分ける。前者なら ACL 再設計が対処になり、
+#       #   後者なら System キーチェーン自体を使う設計を変えるしかない。
 #
 # ★ なぜ --dry-run が要るか（実測した失敗、2026-08-30）:
 #   報告経路（root が要る側）に `$VAR` + 多バイト文字が入っていて、
@@ -95,7 +107,7 @@ report_result() {
   echo "  日時            : $(date '+%Y-%m-%d %H:%M:%S %Z')"
   echo "  macOS           : $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
   echo "  おとり service  : ${DECOY_SERVICE}"
-  echo "  非 root 実行主体: ${NONROOT_USER}"
+  echo "  非 root 実行主体: ${NONROOT_USER}（${NONROOT_ROLE:-役割不明}）"
   echo "  対照 1 (不在)   : exit ${ABSENT_RC}"
   echo "  対照 2 (root)   : exit ${ROOT_RC}"
   echo "  本題 (非 root)  : exit ${NONROOT_RC}"
@@ -170,6 +182,111 @@ if [ "${1:-}" = "--self-check" ]; then
 fi
 
 # ─────────────────────────────────────────────────────────────────────────
+# ACL の形ごとに「非 root が読めるか」を測る。
+#
+# ★ なぜ必要か: M1 が READABLE だったとき、次の問いは「**何が原因か**」である。
+#   本番は `makeAnyApplicationAccess`（`security -A` と同等のアプリ制限なし ACL）を
+#   使っている。その根拠は「項目は root 専用の System キーチェーンにあるので
+#   実質的な露出は root に限られる」だったが、実測で偽と判明した。
+#   ⇒ `-A` を外せば非 root から読めなくなるなら、ACL 再設計が有効な対処である。
+#     既定 ACL でも読めるなら、ACL では閉じられないので設計自体を変える必要がある。
+#     この切り分けをしないまま「ACL 再設計」に着手すると、効かない対処に時間を使う。
+if [ "${1:-}" = "--acl-variants" ]; then
+  if [ "$(id -u)" != "0" ]; then
+    echo "ERROR root で実行してください: sudo $0 --acl-variants" >&2
+    exit 2
+  fi
+  NONROOT_USER="${SSTP_M1_AS_USER:-${SUDO_USER:-}}"
+  if [ -z "$NONROOT_USER" ] || [ "$NONROOT_USER" = "root" ]; then
+    echo "ERROR 非 root の実行主体が特定できない（SUDO_USER が空か root）。" >&2
+    exit 2
+  fi
+  id -u "$NONROOT_USER" >/dev/null 2>&1 || {
+    echo "ERROR 指定されたユーザーが存在しない: ${NONROOT_USER}" >&2; exit 2; }
+
+  echo "==> ACL の形ごとの非 root 可読性"
+  echo "    非 root 実行主体: ${NONROOT_USER}"
+  echo "    おとり service  : ${DECOY_SERVICE}（本番 ${PROD_SERVICE} には触りません）"
+  echo
+
+  VARIANT_CLEANED=0
+  variant_cleanup() {
+    [ "$VARIANT_CLEANED" = "1" ] && return
+    VARIANT_CLEANED=1
+    security delete-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
+      "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+  }
+  trap variant_cleanup EXIT INT TERM
+
+  # 1 つの ACL 形について「非 root で読めるか」を返す。
+  #   $1 = 表示名, $2.. = security add-generic-password への追加引数
+  measure_acl_variant() {
+    local LABEL="$1"; shift
+    security delete-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
+      "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+    local SECRET
+    SECRET=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
+    security add-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
+      -w "$SECRET" "$@" "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+    local ADD_RC=$?
+    SECRET=""
+    if [ "$ADD_RC" -ne 0 ]; then
+      printf "  %-28s : 設置できず (exit %s) ⇒ 測定不能\n" "$LABEL" "$ADD_RC"
+      security delete-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
+        "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+      return 2
+    fi
+    # 対照: root で読めること（測定器が動いている証拠）
+    security find-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" -w \
+      "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+    local R_RC=$?
+    # 本題: 非 root で読めるか
+    sudo -u "$NONROOT_USER" security find-generic-password \
+      -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" -w "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+    local N_RC=$?
+    security delete-generic-password -s "$DECOY_SERVICE" -a "$DECOY_ACCOUNT" \
+      "$SYSTEM_KEYCHAIN" >/dev/null 2>&1
+    if [ "$R_RC" -ne 0 ]; then
+      printf "  %-28s : root でも読めず (exit %s) ⇒ 測定不能\n" "$LABEL" "$R_RC"
+      return 2
+    fi
+    if [ "$N_RC" -eq 0 ]; then
+      printf "  %-28s : 非 root で **読めた** (exit 0)\n" "$LABEL"
+      return 0
+    fi
+    printf "  %-28s : 非 root では読めなかった (exit %s)\n" "$LABEL" "$N_RC"
+    return 1
+  }
+
+  measure_acl_variant "-A（本番と同じ形）" -A
+  UNRESTRICTED=$?
+  measure_acl_variant "既定 ACL（-A なし）"
+  DEFAULT_ACL=$?
+
+  variant_cleanup
+  echo
+  echo "──────────────────────────────────────────────────────────"
+  if [ "$UNRESTRICTED" = "0" ] && [ "$DEFAULT_ACL" = "1" ]; then
+    echo "結論: **ACL が原因**。`-A`（アプリ制限なし）をやめれば非 root から読めなくなる。"
+    echo "      ⇒ ACL 再設計が有効な対処。ただし拡張（root・パスが版ごとに変わる）から"
+    echo "        読めることを同時に満たす必要があるので、そこは別途実測すること。"
+  elif [ "$UNRESTRICTED" = "0" ] && [ "$DEFAULT_ACL" = "0" ]; then
+    echo "結論: **ACL では閉じられない**。既定 ACL でも非 root から読めた。"
+    echo "      ⇒ ACL 再設計は対処にならない。System キーチェーンに置く設計自体を"
+    echo "        変える必要がある（例: root 所有 0600 のファイル、"
+    echo "        provider configuration 経由の受け渡し等）。"
+  elif [ "$UNRESTRICTED" = "1" ]; then
+    echo "結論: 本番と同じ形でも非 root では読めなかった。M1 の READABLE と矛盾するので、"
+    echo "      測定条件の差（実行主体・keychain の解錠状態等）を先に確定すること。"
+  else
+    echo "結論: 測定不能な枝がある。上の exit を見て原因を確定すること。"
+    echo "      「読めなかった＝安全」と読み替えないこと。"
+  fi
+  echo "──────────────────────────────────────────────────────────"
+  exit 0
+fi
+
+# ─────────────────────────────────────────────────────────────────────────
 # 報告経路の空走。キーチェーンにも root にも触らず、印字だけを通す。
 # 3 つの終了コードを注入して、READABLE / DENIED / INCONCLUSIVE の全枝を歩く。
 if [ "${1:-}" = "--dry-run" ]; then
@@ -177,7 +294,7 @@ if [ "${1:-}" = "--dry-run" ]; then
   for CASE in "0 0 1 READABLE" "0 1 1 DENIED" "1 1 1 INCONCLUSIVE"; do
     set -- $CASE
     ROOT_RC="$1"; NONROOT_RC="$2"; ABSENT_RC="$3"; EXPECT="$4"
-    NONROOT_USER="dryrun"
+    NONROOT_USER="dryrun"; NONROOT_ROLE="dry-run"
     OUT=$(report_result 2>&1)
     RC=$?
     if printf '%s' "$OUT" | grep -qF "VERDICT: ${EXPECT}"; then
@@ -197,6 +314,7 @@ if [ "${1:-}" != "" ]; then
   echo "usage: sudo $0            # 実測" >&2
   echo "       $0 --self-check    # 判定表の検査（root 不要）" >&2
   echo "       $0 --dry-run       # 報告経路の空走（root 不要）" >&2
+  echo "       sudo $0 --acl-variants  # ACL の形ごとの可読性（root 必須）" >&2
   exit 2
 fi
 
@@ -207,11 +325,25 @@ if [ "$(id -u)" != "0" ]; then
   echo "      非 root 側の読み出しは内部で \$SUDO_USER に降格して行います。" >&2
   exit 2
 fi
-NONROOT_USER="${SUDO_USER:-}"
+# 非 root 側の実行主体。既定は sudo を呼んだ本人。
+# SSTP_M1_AS_USER で別ユーザー（標準ユーザー等）を指定できる。
+NONROOT_USER="${SSTP_M1_AS_USER:-${SUDO_USER:-}}"
 if [ -z "$NONROOT_USER" ] || [ "$NONROOT_USER" = "root" ]; then
   echo "ERROR 非 root の実行主体が特定できない（SUDO_USER が空か root）。" >&2
   echo '      sudo 経由で実行してください（su - では測れません）。' >&2
+  echo '      あるいは SSTP_M1_AS_USER=<name> で明示してください。' >&2
   exit 2
+fi
+id -u "$NONROOT_USER" >/dev/null 2>&1 || {
+  echo "ERROR 指定されたユーザーが存在しない: ${NONROOT_USER}" >&2
+  exit 2
+}
+# 管理者かどうかを記録に残す（管理者で読めることと標準ユーザーで読めることは別の問い）。
+if dscl . -read /Groups/admin GroupMembership 2>/dev/null \
+   | tr ' ' '\n' | grep -qx "$NONROOT_USER"; then
+  NONROOT_ROLE="管理者"
+else
+  NONROOT_ROLE="標準ユーザー（非管理者）"
 fi
 
 echo "==> M1 測定: System キーチェーン項目の非 root 可読性"
