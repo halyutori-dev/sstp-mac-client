@@ -136,7 +136,7 @@ if [ "$DISTRIBUTABLE" = "1" ]; then
 else
   # なぜ対象外かを必ず名指しする（黙ってスキップすると「通った」と読める）。
   if [ "$MODE" != "devid" ]; then
-    echo "  release gate: 対象外（署名モードが $MODE。Developer ID ではない）"
+    echo "  release gate: 対象外（署名モードが ${MODE}。Developer ID ではない）"
   elif [ "$PROBES" = "1" ]; then
     echo "  release gate: 対象外（probe ビルドは配布不能な別成果物）"
   else
@@ -199,7 +199,7 @@ PLIST_EXEC=$(plutil -extract CFBundleExecutable raw -o - "$APP_PLIST_SRC")
 
 APP_ID_PLIST=$(plutil -extract CFBundleIdentifier raw -o - "$APP_PLIST_SRC")
 [ "$APP_ID_PLIST" = "$APP_ID" ] && ok "app CFBundleIdentifier = $APP_ID" \
-                               || die "app CFBundleIdentifier が '$APP_ID_PLIST'（期待 $APP_ID）"
+                               || die "app CFBundleIdentifier が '$APP_ID_PLIST'（期待 ${APP_ID}）"
 
 # ★ 最重要: 拡張の実行ファイル名は bundle ID と**同一文字列**でなければならない。
 #   ズレると有効化時に extensionNotFound になる（原因が分かりにくい）。
@@ -207,7 +207,7 @@ TUN_EXEC=$(plutil -extract CFBundleExecutable raw -o - "$TUNNEL_PLIST_SRC")
 TUN_ID=$(plutil -extract CFBundleIdentifier raw -o - "$TUNNEL_PLIST_SRC")
 [ "$TUN_EXEC" = "$TUN_ID" ] && ok "tunnel CFBundleExecutable == CFBundleIdentifier ($TUN_ID)" \
                             || die "tunnel の実行ファイル名 '$TUN_EXEC' が bundle ID '$TUN_ID' と違う"
-[ "$TUN_ID" = "$TUNNEL_ID" ] || die "tunnel CFBundleIdentifier が '$TUN_ID'（期待 $TUNNEL_ID）"
+[ "$TUN_ID" = "$TUNNEL_ID" ] || die "tunnel CFBundleIdentifier が '$TUN_ID'（期待 ${TUNNEL_ID}）"
 
 # ★ 拡張の bundle ID はアプリの bundle ID を接頭辞に持たねばならない。
 case "$TUNNEL_ID" in
@@ -223,7 +223,7 @@ esac
 for P in "$APP_PLIST_SRC" "$TUNNEL_PLIST_SRC"; do
   V=$(plutil -extract NSSystemExtensionUsageDescription raw -o - "$P" 2>/dev/null)
   if [ -n "$V" ]; then ok "NSSystemExtensionUsageDescription あり: $(basename "$(dirname "$P")")"
-  else die "NSSystemExtensionUsageDescription が無い: $P（アプリと拡張の両方に必要）"; fi
+  else die "NSSystemExtensionUsageDescription が無い: ${P}（アプリと拡張の両方に必要）"; fi
 done
 
 TUN_PKG=$(plutil -extract CFBundlePackageType raw -o - "$TUNNEL_PLIST_SRC")
@@ -232,7 +232,7 @@ TUN_PKG=$(plutil -extract CFBundlePackageType raw -o - "$TUNNEL_PLIST_SRC")
 
 NEMACH=$(plutil -extract NetworkExtension.NEMachServiceName raw -o - "$TUNNEL_PLIST_SRC" 2>/dev/null)
 [ "$NEMACH" = "$TEAM.$TUNNEL_ID" ] && ok "NEMachServiceName = $NEMACH" \
-  || die "NEMachServiceName が '$NEMACH'（期待 $TEAM.$TUNNEL_ID）"
+  || die "NEMachServiceName が '$NEMACH'（期待 $TEAM.${TUNNEL_ID}）"
 NECLASS=$(plutil -extract NetworkExtension.NEProviderClasses.com\\.apple\\.networkextension\\.packet-tunnel raw -o - "$TUNNEL_PLIST_SRC" 2>/dev/null)
 # ★ OS が実際に課す関係を pin する（実測で踏んだ）:
 #   「NEMachServiceName キーは com.apple.security.application-groups エンタイトルメントに
@@ -283,7 +283,7 @@ done
 [ "$FAILED" -eq 0 ] || die "$FAILED preflight assertion(s) failed"
 
 # ─────────────────────────────────────────────────────────────────────────
-step "swift build -c release（$EXECUTABLE と $TUNNEL_TARGET）"
+step "swift build -c release（$EXECUTABLE と ${TUNNEL_TARGET}）"
 SWIFT_PROBE_ARGS=()
 if [ "$PROBES" = "1" ]; then
   SWIFT_PROBE_ARGS=(-Xswiftc -DSSTP_PROBES)
@@ -540,7 +540,7 @@ verify_ent() {
     grep -oE "<key>[^<]+</key>" "$dump" | sed 's/<[^>]*>//g' | sed 's/^/  | /'
     return
   fi
-  ok "$label: $nkeys キーを読み出した（観測床 OK / 最低 $MIN_KEYS）"
+  ok "$label: $nkeys キーを読み出した（観測床 OK / 最低 ${MIN_KEYS}）"
   grep -oE "<key>[^<]+</key>" "$dump" | sed 's/<[^>]*>//g' | sed 's/^/  | /' 
   for KEY in "$@"; do
     grep -qF "$KEY" "$dump"
@@ -606,7 +606,7 @@ if [ "$PROBES" = "0" ]; then
   RC=$?
   rm -f "$OUT_DIR/.probe-reject.out"
   [ $RC -eq 64 ] && ok "出荷版は probe フラグを拒否した（exit 64）" \
-                 || die "出荷版の probe フラグ拒否が exit $RC（64 を期待）"
+                 || die "出荷版の probe フラグ拒否が exit ${RC}（64 を期待）"
 fi
 
 echo

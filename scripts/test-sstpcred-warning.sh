@@ -48,7 +48,7 @@ RC=$?
 if [ "$RC" -eq 77 ]; then
   echo "PASS 非 root の --install は 77 で終わる（保存はしていない）"
 else
-  echo "FAIL 非 root の --install が rc=$RC（77 を期待）"
+  echo "FAIL 非 root の --install が rc=${RC}（77 を期待）"
   sed 's/^/     | /' "$OUT" | head -5
   FAILED=$((FAILED + 1))
 fi
@@ -60,9 +60,9 @@ for PHRASE in '全 OS ユーザーで共有される' \
               'docs/security-measurements.md' \
               '保存は続行する'; do
   if grep -qF "$PHRASE" "$OUT"; then
-    echo "PASS 警告に「$PHRASE」が含まれる"
+    echo "PASS 警告に「${PHRASE}」が含まれる"
   else
-    echo "FAIL 警告に「$PHRASE」が無い"
+    echo "FAIL 警告に「${PHRASE}」が無い"
     FAILED=$((FAILED + 1))
   fi
 done
@@ -100,10 +100,10 @@ fi
 #   `(host,` は過大主張の再発防止（キーに host は入らない）。
 for FORBIDDEN in '実測した' '読めることを確認' 'READABLE と判定' '(host,'; do
   if grep -qF "$FORBIDDEN" "$OUT"; then
-    echo "FAIL 警告が未実施の測定を主張している: 「$FORBIDDEN」"
+    echo "FAIL 警告が未実施の測定を主張している: 「${FORBIDDEN}」"
     FAILED=$((FAILED + 1))
   else
-    echo "PASS 警告は未実施の測定を主張していない（「$FORBIDDEN」なし）"
+    echo "PASS 警告は未実施の測定を主張していない（「${FORBIDDEN}」なし）"
   fi
 done
 

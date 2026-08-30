@@ -92,7 +92,7 @@ RC=$?
 if [ "$RC" -eq 1 ]; then
   echo "PASS checked-in record: 判定による停止 (rc=1)。記録自体は曖昧でない"
 else
-  echo "FAIL checked-in record: rc=$RC（1 を期待）。rc=2 なら doc の散文が"
+  echo "FAIL checked-in record: rc=${RC}（1 を期待）。rc=2 なら doc の散文が"
   echo "     VERDICT:/RESOLUTION: を増やして記録不正になっている"
   FAILED=$((FAILED + 1))
 fi

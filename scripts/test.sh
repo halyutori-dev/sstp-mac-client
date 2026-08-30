@@ -25,6 +25,17 @@ RC=$?
 bash scripts/measure-m1-keychain-acl.sh --self-check
 RC=$?
 [ $RC -eq 0 ] || { echo "FAIL: M1 measure self-check が非 0 終了 (rc=$RC)"; exit 1; }
+# 報告経路の空走（root が要る側の印字を root なしで通す）。
+# ここを通していなかったせいで、UTF-8 ロケールでだけ死ぬ行を出荷した。
+bash scripts/measure-m1-keychain-acl.sh --dry-run
+RC=$?
+[ $RC -eq 0 ] || { echo "FAIL: M1 measure dry-run が非 0 終了 (rc=$RC)"; exit 1; }
+# ★ 利用者のロケール（UTF-8）でシェルが死なないこと。
+#   bash 3.2 は UTF-8 で `$VAR` の直後の多バイト文字を変数名に食う。
+#   検証シェルはロケール未設定（C）だったので、この壊れ方を一度も踏まなかった。
+bash scripts/test-shell-locale.sh
+RC=$?
+[ $RC -eq 0 ] || { echo "FAIL: shell locale test が非 0 終了 (rc=$RC)"; exit 1; }
 # ★ `TEST_SCRATCH_PATH` は逃げ道。リポジトリを移動すると `.build` の module cache に
 #   旧絶対パスが残り、素の `swift test` が
 #   `missing required module 'SwiftShims'` で即死する（実測）。

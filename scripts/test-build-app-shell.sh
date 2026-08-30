@@ -148,7 +148,7 @@ SWIFT_STUB_LOG="$TMP_ROOT/decoy.log" PATH="$STUB_DIR:$PATH" "$PROD_SHELL" -c '
 ' _ "$DECOY" >/dev/null 2>&1
 DECOY_RC=$?
 if [ "$DECOY_RC" -ne 0 ]; then
-  echo "PASS decoy: 旧来の \"\${A[@]}\" 形は $PROD_SHELL で実際に死ぬ（rc=$DECOY_RC）"
+  echo "PASS decoy: 旧来の \"\${A[@]}\" 形は $PROD_SHELL で実際に死ぬ（rc=${DECOY_RC}）"
 else
   echo "FAIL decoy: 旧来の形が死なない — この検査は空振りしている"
   echo "     （$PROD_SHELL が空配列展開を許す版に変わった可能性。検査を作り直すこと）"
@@ -183,7 +183,7 @@ gate_case() {
   if [ "$ACTUAL" = "$EXPECT" ]; then
     echo "PASS gate $NAME: $ACTUAL"
   else
-    echo "FAIL gate $NAME: $ACTUAL（期待 $EXPECT）"
+    echo "FAIL gate $NAME: ${ACTUAL}（期待 ${EXPECT}）"
     grep -E 'release gate|BUILD FAILED' "$LOG" | head -3 | sed 's/^/     | /'
     FAILED=$((FAILED + 1))
   fi

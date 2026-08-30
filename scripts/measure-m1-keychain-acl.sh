@@ -24,6 +24,13 @@
 # 使い方:
 #   sudo ./scripts/measure-m1-keychain-acl.sh          # 実測（root 必須）
 #   ./scripts/measure-m1-keychain-acl.sh --self-check  # 判定表の検査（root 不要・無害）
+#   ./scripts/measure-m1-keychain-acl.sh --dry-run     # 報告経路の空走（root 不要・無害）
+#
+# ★ なぜ --dry-run が要るか（実測した失敗、2026-08-30）:
+#   報告経路（root が要る側）に `$VAR` + 多バイト文字が入っていて、
+#   **UTF-8 ロケールでだけ** `unbound variable` で死んだ。--self-check は判定表しか
+#   通らないので、その経路を一度も実行していなかった。
+#   ⇒ root が無くても報告経路を通せる空走モードを置き、テストから毎回走らせる。
 #
 # 終了コード:
 #   0 = 測定できた（VERDICT を印字。DENIED でも READABLE でも 0）
@@ -66,6 +73,55 @@ derive_verdict() {
 }
 
 # ─────────────────────────────────────────────────────────────────────────
+# 報告経路。**本番も --dry-run もこの 1 つの関数を通る**（複製を作らない）。
+# 入力は ROOT_RC / NONROOT_RC / ABSENT_RC / DECOY_SERVICE / NONROOT_USER。
+# 終了コード: 0 = 判定できた、1 = 未確定。
+report_result() {
+  local VERDICT_RAW VERDICT WHY
+  VERDICT_RAW=$(derive_verdict "$ROOT_RC" "$NONROOT_RC" "$ABSENT_RC")
+  VERDICT=$(printf '%s' "$VERDICT_RAW" | awk '{print $1}')
+  WHY=$(printf '%s' "$VERDICT_RAW" | awk '{$1=""; print}' | sed 's/^ *//')
+
+  echo "──────────────────────────────────────────────────────────"
+  echo "docs/security-measurements.md に貼る行（既存の 2 行を**置き換える**）:"
+  echo
+  echo "VERDICT: ${VERDICT}"
+  # RESOLUTION は常に UNRESOLVED を出す。READABLE の解決を主張できるのは、
+  # 原因を直して**再測定**した人だけ（測定スクリプトが勝手に RESOLVED を出してはならない）。
+  # DENIED のときは RESOLUTION は無視されるので、置いておいて害はない。
+  echo "RESOLUTION: UNRESOLVED"
+  echo
+  echo "測定条件（記録の近くに残すこと）:"
+  echo "  日時            : $(date '+%Y-%m-%d %H:%M:%S %Z')"
+  echo "  macOS           : $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+  echo "  おとり service  : ${DECOY_SERVICE}"
+  echo "  非 root 実行主体: ${NONROOT_USER}"
+  echo "  対照 1 (不在)   : exit ${ABSENT_RC}"
+  echo "  対照 2 (root)   : exit ${ROOT_RC}"
+  echo "  本題 (非 root)  : exit ${NONROOT_RC}"
+  [ -n "$WHY" ] && echo "  未確定の理由    : ${WHY}"
+  echo "──────────────────────────────────────────────────────────"
+
+  case "$VERDICT" in
+    READABLE)
+      echo
+      echo "⚠️  非 root が読めた。OS ユーザー間の境界を満たしていない。"
+      echo "    RESOLUTION は UNRESOLVED のまま。出荷ゲートは止まり続ける（正しい）。"
+      echo "    ACL 再設計で解決したうえで、再測定して RESOLVED を付けること。"
+      return 0 ;;
+    DENIED)
+      echo
+      echo "この測定条件では非 root に秘密が供されなかった。"
+      echo "出荷ゲートはこの VERDICT で通る（RESOLUTION は不要）。"
+      return 0 ;;
+    *)
+      echo
+      echo "⚠️  未確定。対照が崩れているので「読めなかった＝安全」と読み替えないこと。"
+      return 1 ;;
+  esac
+}
+
+# ─────────────────────────────────────────────────────────────────────────
 if [ "${1:-}" = "--self-check" ]; then
   # 判定表の検査。キーチェーンには一切触らない。
   FAILED=0
@@ -74,7 +130,7 @@ if [ "${1:-}" = "--self-check" ]; then
     if [ "$got" = "$expect" ]; then
       echo "  PASS derive_verdict($2,$3,$4) = $got"
     else
-      echo "  FAIL derive_verdict($2,$3,$4) = $got（期待 $expect）"; FAILED=$((FAILED + 1))
+      echo "  FAIL derive_verdict($2,$3,$4) = ${got}（期待 ${expect}）"; FAILED=$((FAILED + 1))
     fi
   }
   echo "==> M1 判定表の検査"
@@ -100,7 +156,7 @@ if [ "${1:-}" = "--self-check" ]; then
   if [ "$DECOY_SERVICE" = "$PROD_SERVICE" ]; then
     echo "  FAIL おとりの service が本番と同じ"; FAILED=$((FAILED + 1))
   else
-    echo "  PASS おとりの service は本番と別（$DECOY_SERVICE ≠ $PROD_SERVICE）"
+    echo "  PASS おとりの service は本番と別（$DECOY_SERVICE ≠ ${PROD_SERVICE}）"
   fi
   # 秘密を出力しない規律: `-w` の結果を変数へ入れる書き方が無いこと。
   if grep -nE 'find-generic-password[^|]*-w[^|]*\$\(' "$0" >/dev/null 2>&1; then
@@ -113,9 +169,34 @@ if [ "${1:-}" = "--self-check" ]; then
   exit 0
 fi
 
+# ─────────────────────────────────────────────────────────────────────────
+# 報告経路の空走。キーチェーンにも root にも触らず、印字だけを通す。
+# 3 つの終了コードを注入して、READABLE / DENIED / INCONCLUSIVE の全枝を歩く。
+if [ "${1:-}" = "--dry-run" ]; then
+  DRY_FAILED=0
+  for CASE in "0 0 1 READABLE" "0 1 1 DENIED" "1 1 1 INCONCLUSIVE"; do
+    set -- $CASE
+    ROOT_RC="$1"; NONROOT_RC="$2"; ABSENT_RC="$3"; EXPECT="$4"
+    NONROOT_USER="dryrun"
+    OUT=$(report_result 2>&1)
+    RC=$?
+    if printf '%s' "$OUT" | grep -qF "VERDICT: ${EXPECT}"; then
+      echo "  PASS dry-run($ROOT_RC,$NONROOT_RC,$ABSENT_RC) → VERDICT: ${EXPECT} (rc=${RC})"
+    else
+      echo "  FAIL dry-run($ROOT_RC,$NONROOT_RC,$ABSENT_RC) が ${EXPECT} を出さない (rc=${RC})"
+      printf '%s\n' "$OUT" | sed 's/^/       | /' | head -6
+      DRY_FAILED=$((DRY_FAILED + 1))
+    fi
+  done
+  [ "$DRY_FAILED" -eq 0 ] || { echo "M1 dry-run: ${DRY_FAILED} 件失敗"; exit 1; }
+  echo "M1 dry-run passed"
+  exit 0
+fi
+
 if [ "${1:-}" != "" ]; then
   echo "usage: sudo $0            # 実測" >&2
   echo "       $0 --self-check    # 判定表の検査（root 不要）" >&2
+  echo "       $0 --dry-run       # 報告経路の空走（root 不要）" >&2
   exit 2
 fi
 
@@ -134,7 +215,7 @@ if [ -z "$NONROOT_USER" ] || [ "$NONROOT_USER" = "root" ]; then
 fi
 
 echo "==> M1 測定: System キーチェーン項目の非 root 可読性"
-echo "    おとり service : $DECOY_SERVICE（本番 $PROD_SERVICE には触りません）"
+echo "    おとり service : ${DECOY_SERVICE}（本番 $PROD_SERVICE には触りません）"
 echo "    非 root 実行主体: $NONROOT_USER"
 echo
 
@@ -191,46 +272,6 @@ NONROOT_RC=$?
 echo "    本題（非 root での読み出し）  : exit $NONROOT_RC"
 echo
 
-VERDICT_RAW=$(derive_verdict "$ROOT_RC" "$NONROOT_RC" "$ABSENT_RC")
-VERDICT=$(printf '%s' "$VERDICT_RAW" | awk '{print $1}')
-WHY=$(printf '%s' "$VERDICT_RAW" | awk '{$1=""; print}' | sed 's/^ *//')
-
 cleanup
-
-echo "──────────────────────────────────────────────────────────"
-echo "docs/security-measurements.md に貼る行（既存の 2 行を**置き換える**）:"
-echo
-echo "VERDICT: $VERDICT"
-# RESOLUTION は常に UNRESOLVED を出す。READABLE の解決を主張できるのは、
-# 原因を直して**再測定**した人だけ（測定スクリプトが勝手に RESOLVED を出してはならない）。
-# DENIED のときは RESOLUTION は無視されるので、置いておいて害はない。
-echo "RESOLUTION: UNRESOLVED"
-echo
-echo "測定条件（記録の近くに残すこと）:"
-echo "  日時            : $(date '+%Y-%m-%d %H:%M:%S %Z')"
-echo "  macOS           : $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
-echo "  おとり service  : $DECOY_SERVICE"
-echo "  非 root 実行主体: $NONROOT_USER"
-echo "  対照 1 (不在)   : exit $ABSENT_RC"
-echo "  対照 2 (root)   : exit $ROOT_RC"
-echo "  本題 (非 root)  : exit $NONROOT_RC"
-[ -n "$WHY" ] && echo "  未確定の理由    : $WHY"
-echo "──────────────────────────────────────────────────────────"
-
-case "$VERDICT" in
-  READABLE)
-    echo
-    echo "⚠️  非 root が読めた。OS ユーザー間の境界を満たしていない。"
-    echo "    RESOLUTION は UNRESOLVED のまま。出荷ゲートは止まり続ける（正しい）。"
-    echo "    ACL 再設計で解決したうえで、再測定して RESOLVED を付けること。"
-    exit 0 ;;
-  DENIED)
-    echo
-    echo "この測定条件では非 root に秘密が供されなかった。"
-    echo "出荷ゲートはこの VERDICT で通る（RESOLUTION は不要）。"
-    exit 0 ;;
-  *)
-    echo
-    echo "⚠️  未確定。対照が崩れているので「読めなかった＝安全」と読み替えないこと。"
-    exit 1 ;;
-esac
+report_result
+exit $?
