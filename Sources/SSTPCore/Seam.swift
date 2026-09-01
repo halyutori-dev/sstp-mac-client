@@ -178,12 +178,19 @@ extension String {
     }
 }
 
-/// MS-CHAPv2 の NT ハッシュ（16 バイト）。ここから先は秘密ではない中間値。
+/// MS-CHAPv2 の NT ハッシュ（16 バイト）。平文ではないが credential-equivalent な派生秘密。
 public struct NTHash: Sendable, Equatable {
-    public let bytes: [UInt8]
+    private var storage: [UInt8]
+    public var bytes: [UInt8] { storage }
     public init(_ bytes: [UInt8]) {
         precondition(bytes.count == 16, "NT hash は 16 バイト")
-        self.bytes = bytes
+        self.storage = bytes
+    }
+
+    /// Clear this local copy. Copies already handed to crypto APIs cannot be
+    /// retroactively erased; callers must keep those lifetimes short as well.
+    mutating func zeroize() {
+        for i in storage.indices { storage[i] = 0 }
     }
 }
 

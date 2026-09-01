@@ -175,6 +175,15 @@ mkdir -p "$EMPTY_PROFILE_DIR" || exit 1
 GATE_SCRATCH="$TMP_ROOT/gate-scratch"
 GATE_OUT_DIR="$TMP_ROOT/gate-out"
 mkdir -p "$GATE_OUT_DIR" || exit 1
+# Gate-rejection fixtures must model the unresolved record that the verification
+# lane is expected to consume. Keep this checkout separate from the resolved
+# checked-in record and never add an environment override for its path.
+GATE_ROOT="$TMP_ROOT/gate-checkout"
+mkdir -p "$GATE_ROOT/scripts" "$GATE_ROOT/docs" || exit 1
+cp "$BUILD_APP" "$GATE_ROOT/scripts/build-app.sh" || exit 1
+cp "$REPO/scripts/release-security-gate.sh" "$GATE_ROOT/scripts/release-security-gate.sh" || exit 1
+printf '%s\n' 'VERDICT: READABLE' 'RESOLUTION: UNRESOLVED' \
+  > "$GATE_ROOT/docs/security-measurements.md"
 # ★ 実 build/ を汚さないことを、テストの前後で実際に比べて確かめる。
 #   「汚さないつもり」ではなく「汚していない」を観測する。
 REAL_BUILD_BEFORE=$(ls -lR "$REPO/build" 2>/dev/null | shasum | awk '{print $1}')
@@ -186,7 +195,7 @@ gate_case() {
   # 判定に必要な印字はゲート段（ビルドより前）で終わっている。
   # ★ 出力先を退避する。ここを固定のままにすると build-app.sh が
   #   **利用者の build/SSTP Client.app を上書きする**（実測で潰した）。
-  ( cd "$REPO" && env "$@" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+  ( cd "$GATE_ROOT" && env "$@" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
       SSTP_SCRATCH_PATH="$GATE_SCRATCH" SSTP_OUT_DIR="$GATE_OUT_DIR" \
       perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh ) >"$LOG" 2>&1
   local ACTUAL="unknown"
@@ -219,6 +228,367 @@ gate_case devid_probes       skipped SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribut
 gate_case devid_no_timestamp skipped SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 SSTP_TIMESTAMP=off
 # adhoc は Developer ID 署名ではない ⇒ 対象外。
 gate_case adhoc              skipped SSTP_SIGN=adhoc SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0
+
+# ── M1 local-verification lane ───────────────────────────────────────────────
+# The explicit lane may continue past the unresolved gate for local
+# notarized verification, but leaves durable non-distributable evidence and
+# never alters the checked-in measurement record.
+OVERRIDE_OUT_DIR="$TMP_ROOT/gate-out-m1-override"
+OVERRIDE_LOG="$TMP_ROOT/gate-m1-override.log"
+RECORD_BEFORE="$TMP_ROOT/security-measurements.before"
+cp "$REPO/docs/security-measurements.md" "$RECORD_BEFORE" || exit 1
+UNRESOLVED_RECORD="$TMP_ROOT/security-measurements.unresolved"
+printf '%s\n' 'VERDICT: READABLE' 'RESOLUTION: UNRESOLVED' > "$UNRESOLVED_RECORD"
+OVERRIDE_ROOT="$TMP_ROOT/m1-override-checkout"
+mkdir -p "$OVERRIDE_ROOT/scripts" "$OVERRIDE_ROOT/docs" || exit 1
+cp "$REPO/scripts/build-app.sh" "$OVERRIDE_ROOT/scripts/build-app.sh" || exit 1
+cp "$REPO/scripts/release-security-gate.sh" "$OVERRIDE_ROOT/scripts/release-security-gate.sh" || exit 1
+cp "$UNRESOLVED_RECORD" "$OVERRIDE_ROOT/docs/security-measurements.md" || exit 1
+(
+  cd "$OVERRIDE_ROOT" && env SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 \
+    SSTP_M1_LOCAL_VERIFICATION=1 SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+    SSTP_SCRATCH_PATH="$TMP_ROOT/m1-scratch" SSTP_OUT_DIR="$OVERRIDE_OUT_DIR" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$OVERRIDE_LOG" 2>&1
+OVERRIDE_RC=$?
+if grep -qF 'release gate: 対象（' "$OVERRIDE_LOG" \
+   && grep -qF 'release security gate: BLOCKED' "$OVERRIDE_LOG" \
+   && grep -qF 'SSTP_M1_LOCAL_VERIFICATION=1' "$OVERRIDE_LOG" \
+   && ! grep -qF 'release security gate が出荷を拒否した' "$OVERRIDE_LOG"; then
+  echo "PASS M1 override: gate ran, printed its BLOCKED result, and continued"
+else
+  echo "FAIL M1 override: gate/continuation evidence is missing (rc=$OVERRIDE_RC)"
+  grep -E 'release gate|release security gate|M1_LOCAL|BUILD FAILED' "$OVERRIDE_LOG" \
+    | head -12 | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+M1_MARKER="$OVERRIDE_OUT_DIR/M1-OVERRIDE-DO-NOT-DISTRIBUTE"
+if [ -s "$M1_MARKER" ] \
+   && grep -qF 'built-at: ' "$M1_MARKER" \
+   && grep -qF 'gate-exit: 1' "$M1_MARKER" \
+   && grep -qF 'artifact: ' "$M1_MARKER" \
+   && grep -qF 'configuration: sign=devid entitlements=distribution probes=0 timestamp=on' "$M1_MARKER" \
+   && grep -qF 'bundle-version: ' "$M1_MARKER" \
+   && grep -qF 'git-commit: ' "$M1_MARKER" \
+   && grep -qF 'git-dirty: ' "$M1_MARKER" \
+   && grep -qF 'tracked-diff-sha256: ' "$M1_MARKER" \
+   && grep -qF 'measurement-record-sha256-before-gate: ' "$M1_MARKER" \
+   && grep -qF 'measurement-record-sha256-after-gate: ' "$M1_MARKER" \
+   && grep -qF 'release security gate: BLOCKED' "$M1_MARKER"; then
+  echo "PASS M1 override: durable non-distributable marker was written"
+else
+  echo "FAIL M1 override: durable marker is missing or incomplete: $M1_MARKER"
+  [ -f "$M1_MARKER" ] && sed 's/^/     | /' "$M1_MARKER"
+  FAILED=$((FAILED + 1))
+fi
+EXPECTED_RECORD_LINES="$TMP_ROOT/expected-record-lines"
+MARKER_RECORD_LINES="$TMP_ROOT/marker-record-lines"
+grep -E '^[[:space:]]*(VERDICT|RESOLUTION): ' "$UNRESOLVED_RECORD" > "$EXPECTED_RECORD_LINES"
+grep -E '^[[:space:]]*(VERDICT|RESOLUTION): ' "$M1_MARKER" > "$MARKER_RECORD_LINES"
+if [ -s "$EXPECTED_RECORD_LINES" ] \
+   && cmp -s "$EXPECTED_RECORD_LINES" "$MARKER_RECORD_LINES" \
+   && cmp -s "$UNRESOLVED_RECORD" "$OVERRIDE_ROOT/docs/security-measurements.md" \
+   && cmp -s "$RECORD_BEFORE" "$REPO/docs/security-measurements.md"; then
+  echo "PASS M1 override: exact VERDICT/RESOLUTION lines copied and record unchanged"
+else
+  echo "FAIL M1 override: record lines were not copied exactly or record changed"
+  echo "     expected:"; sed 's/^/       /' "$EXPECTED_RECORD_LINES"
+  echo "     marker:"; sed 's/^/       /' "$MARKER_RECORD_LINES"
+  FAILED=$((FAILED + 1))
+fi
+if grep -qF 'SSTP Client (M1 verification)' "$OVERRIDE_LOG" \
+   && grep -qF 'Contents/Resources/M1-OVERRIDE-DO-NOT-DISTRIBUTE.txt' "$OVERRIDE_LOG"; then
+  echo "PASS M1 override: verification output has a distinct app name"
+else
+  echo "FAIL M1 override: verification output is not visibly distinct"
+  FAILED=$((FAILED + 1))
+fi
+GLOBAL_LOCK="$OVERRIDE_ROOT/build/M1-LOCAL-VERIFICATION-ACTIVE-DO-NOT-DISTRIBUTE"
+if [ -d "$GLOBAL_LOCK" ] \
+   && [ -s "$GLOBAL_LOCK/LOCK" ] \
+   && grep -qF 'DO NOT DISTRIBUTE' "$GLOBAL_LOCK/LOCK"; then
+  echo "PASS M1 override: repo-wide global lock directory and marker were created"
+else
+  echo "FAIL M1 override: repo-wide global lock directory/marker is missing: $GLOBAL_LOCK"
+  FAILED=$((FAILED + 1))
+fi
+
+# The global lock must stop a later passing-gate build even when it selects a
+# different, isolated output directory.
+printf '%s\n' 'VERDICT: READABLE' 'RESOLUTION: RESOLVED' > "$OVERRIDE_ROOT/docs/security-measurements.md"
+GLOBAL_LOCK_LOG="$TMP_ROOT/m1-global-lock.log"
+(
+  cd "$OVERRIDE_ROOT" && env SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 \
+    SSTP_OUT_DIR="$TMP_ROOT/isolated-shipping-out" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$GLOBAL_LOCK_LOG" 2>&1
+GLOBAL_LOCK_RC=$?
+if [ "$GLOBAL_LOCK_RC" -ne 0 ] \
+   && grep -qF 'release security gate: PASS' "$GLOBAL_LOCK_LOG" \
+   && grep -qF 'M1 検証の global lock が残っています' "$GLOBAL_LOCK_LOG"; then
+  echo "PASS M1 global lock: isolated shipping output is still blocked"
+else
+  echo "FAIL M1 global lock: isolated shipping output bypassed the lock (rc=$GLOBAL_LOCK_RC)"
+  grep -E 'release security gate|global lock|BUILD FAILED' "$GLOBAL_LOCK_LOG" | head -12 | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+
+# A second distributable build must fail closed while the first holds the
+# transient mutex, even when both choose different output directories.
+CONCURRENT_ROOT="$TMP_ROOT/m1-concurrent-checkout"
+mkdir -p "$CONCURRENT_ROOT/scripts" "$CONCURRENT_ROOT/docs" || exit 1
+cp "$REPO/scripts/build-app.sh" "$CONCURRENT_ROOT/scripts/build-app.sh" || exit 1
+cp "$REPO/scripts/release-security-gate.sh" "$CONCURRENT_ROOT/scripts/release-security-gate-real.sh" || exit 1
+cp "$UNRESOLVED_RECORD" "$CONCURRENT_ROOT/docs/security-measurements.md" || exit 1
+cat > "$CONCURRENT_ROOT/scripts/release-security-gate.sh" <<'EOF'
+#!/bin/bash
+sleep 2
+exec "$(dirname "$0")/release-security-gate-real.sh" "$@"
+EOF
+chmod +x "$CONCURRENT_ROOT/scripts/release-security-gate.sh" || exit 1
+CONCURRENT_FIRST_LOG="$TMP_ROOT/m1-concurrent-first.log"
+(
+  cd "$CONCURRENT_ROOT" && env SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 \
+    SSTP_M1_LOCAL_VERIFICATION=1 SSTP_OUT_DIR="$TMP_ROOT/concurrent-first-out" \
+    SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$CONCURRENT_FIRST_LOG" 2>&1 &
+CONCURRENT_FIRST_PID=$!
+CONCURRENT_MUTEX="$CONCURRENT_ROOT/build/.sstp-distributable-build-mutex"
+CONCURRENT_READY=0
+for _ in $(seq 1 20); do
+  if [ -d "$CONCURRENT_MUTEX" ]; then CONCURRENT_READY=1; break; fi
+  sleep 0.1
+done
+CONCURRENT_SECOND_LOG="$TMP_ROOT/m1-concurrent-second.log"
+(
+  cd "$CONCURRENT_ROOT" && env SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 \
+    SSTP_OUT_DIR="$TMP_ROOT/concurrent-second-out" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$CONCURRENT_SECOND_LOG" 2>&1
+CONCURRENT_SECOND_RC=$?
+wait "$CONCURRENT_FIRST_PID" 2>/dev/null
+if [ "$CONCURRENT_READY" -eq 1 ] \
+   && [ "$CONCURRENT_SECOND_RC" -ne 0 ] \
+   && grep -qF 'transient mutex' "$CONCURRENT_SECOND_LOG" \
+   && [ ! -e "$CONCURRENT_MUTEX" ]; then
+  echo "PASS M1 concurrency: second distributable build fails closed on transient mutex"
+else
+  echo "FAIL M1 concurrency: concurrent build was not blocked (rc=$CONCURRENT_SECOND_RC ready=$CONCURRENT_READY)"
+  grep -E 'mutex|release security gate|BUILD FAILED' "$CONCURRENT_SECOND_LOG" | head -10 | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+
+# An invalid/non-explicit value is not an override and must preserve normal
+# blocking behavior.
+gate_case m1_not_explicit applied SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution \
+  SSTP_PROBES=0 SSTP_M1_LOCAL_VERIFICATION=0
+
+INVALID_M1_LOG="$TMP_ROOT/m1-invalid-env.log"
+(
+  cd "$REPO" && env SSTP_SIGN=adhoc SSTP_PROBES=0 SSTP_M1_LOCAL_VERIFICATION=maybe \
+    SSTP_OUT_DIR="$TMP_ROOT/m1-invalid-env-out" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$INVALID_M1_LOG" 2>&1
+INVALID_M1_RC=$?
+if [ "$INVALID_M1_RC" -ne 0 ] \
+   && grep -qF 'SSTP_M1_LOCAL_VERIFICATION must be 0 or 1' "$INVALID_M1_LOG" \
+   && ! grep -qF 'release gate:' "$INVALID_M1_LOG"; then
+  echo "PASS M1 env: values other than 0/1 are explicitly rejected"
+else
+  echo "FAIL M1 env: invalid value was accepted (rc=$INVALID_M1_RC)"
+  sed -n '1,8p' "$INVALID_M1_LOG" | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+
+LANE_CONFIG_LOG="$TMP_ROOT/m1-lane-config.log"
+(
+  cd "$REPO" && env SSTP_SIGN=adhoc SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 \
+    SSTP_M1_LOCAL_VERIFICATION=1 SSTP_OUT_DIR="$TMP_ROOT/m1-lane-config-out" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$LANE_CONFIG_LOG" 2>&1
+LANE_CONFIG_RC=$?
+if [ "$LANE_CONFIG_RC" -ne 0 ] \
+   && grep -qF 'Developer ID 署名でのみ使えます' "$LANE_CONFIG_LOG" \
+   && ! grep -qF 'release gate: 対象' "$LANE_CONFIG_LOG"; then
+  echo "PASS M1 lane: non-notarizable signing configuration is refused"
+else
+  echo "FAIL M1 lane: non-notarizable signing configuration was accepted (rc=$LANE_CONFIG_RC)"
+  grep -E 'M1|release gate|BUILD FAILED' "$LANE_CONFIG_LOG" | head -10 | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+
+# The verification lane is only allowed to consume the canonical rc=1 block.
+# An invalid record yields rc=2 and must never be converted into a build.
+RC2_ROOT="$TMP_ROOT/rc2-checkout"
+mkdir -p "$RC2_ROOT/scripts" "$RC2_ROOT/docs" || exit 1
+cp "$REPO/scripts/build-app.sh" "$RC2_ROOT/scripts/build-app.sh" || exit 1
+cp "$REPO/scripts/release-security-gate.sh" "$RC2_ROOT/scripts/release-security-gate.sh" || exit 1
+printf '%s\n' 'VERDICT: READABLE' 'RESOLUTION: BOGUS' > "$RC2_ROOT/docs/security-measurements.md"
+RC2_OUT_DIR="$TMP_ROOT/rc2-out"
+RC2_LOG="$TMP_ROOT/rc2.log"
+(
+  cd "$RC2_ROOT" && env SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 \
+    SSTP_M1_LOCAL_VERIFICATION=1 SSTP_OUT_DIR="$RC2_OUT_DIR" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$RC2_LOG" 2>&1
+RC2_RC=$?
+if [ "$RC2_RC" -ne 0 ] \
+   && grep -qF 'release security gate: invalid directive line' "$RC2_LOG" \
+   && grep -qF 'release security gate が予期しない rc=2' "$RC2_LOG" \
+   && [ ! -e "$RC2_OUT_DIR/M1-OVERRIDE-DO-NOT-DISTRIBUTE" ]; then
+  echo "PASS M1 rc2: invalid gate record remains blocked"
+else
+  echo "FAIL M1 rc2: invalid gate record entered verification lane (rc=$RC2_RC)"
+  grep -E 'release security gate|M1|BUILD FAILED' "$RC2_LOG" | head -12 | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+
+# Marker targets must be regular files.  In particular, never follow a
+# symlink supplied at the marker path.
+cp "$UNRESOLVED_RECORD" "$OVERRIDE_ROOT/docs/security-measurements.md" || exit 1
+SYMLINK_OUT="$TMP_ROOT/m1-symlink-out"
+mkdir -p "$SYMLINK_OUT" || exit 1
+SYMLINK_TARGET="$TMP_ROOT/m1-symlink-target"
+ln -s "$SYMLINK_TARGET" "$SYMLINK_OUT/M1-OVERRIDE-DO-NOT-DISTRIBUTE" || exit 1
+SYMLINK_LOG="$TMP_ROOT/m1-symlink.log"
+(
+  cd "$OVERRIDE_ROOT" && env SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 \
+    SSTP_M1_LOCAL_VERIFICATION=1 SSTP_OUT_DIR="$SYMLINK_OUT" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$SYMLINK_LOG" 2>&1
+SYMLINK_RC=$?
+if [ "$SYMLINK_RC" -ne 0 ] \
+   && grep -qF 'M1 検証印を書けない' "$SYMLINK_LOG" \
+   && [ ! -e "$SYMLINK_TARGET" ]; then
+  echo "PASS M1 marker: symlink target is rejected without following it"
+else
+  echo "FAIL M1 marker: symlink target was accepted/followed (rc=$SYMLINK_RC)"
+  grep -E 'M1|BUILD FAILED' "$SYMLINK_LOG" | head -10 | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+
+NONREGULAR_OUT="$TMP_ROOT/m1-nonregular-out"
+mkdir -p "$NONREGULAR_OUT/M1-OVERRIDE-DO-NOT-DISTRIBUTE" || exit 1
+NONREGULAR_LOG="$TMP_ROOT/m1-nonregular.log"
+(
+  cd "$OVERRIDE_ROOT" && env SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 \
+    SSTP_M1_LOCAL_VERIFICATION=1 SSTP_OUT_DIR="$NONREGULAR_OUT" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$NONREGULAR_LOG" 2>&1
+NONREGULAR_RC=$?
+if [ "$NONREGULAR_RC" -ne 0 ] \
+   && grep -qF 'M1 検証印を書けない' "$NONREGULAR_LOG" \
+   && [ -d "$NONREGULAR_OUT/M1-OVERRIDE-DO-NOT-DISTRIBUTE" ]; then
+  echo "PASS M1 marker: non-regular marker target is rejected"
+else
+  echo "FAIL M1 marker: non-regular target was accepted (rc=$NONREGULAR_RC)"
+  grep -E 'M1|BUILD FAILED' "$NONREGULAR_LOG" | head -10 | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+
+# A passing gate must not make a stale verification marker disappear.  Use a
+# tiny temporary checkout because the production script intentionally pins the
+# measurement path and must not be made env-overridable just for this test.
+PASS_ROOT="$TMP_ROOT/pass-gate-checkout"
+mkdir -p "$PASS_ROOT/scripts" "$PASS_ROOT/docs" || exit 1
+cp "$REPO/scripts/build-app.sh" "$PASS_ROOT/scripts/build-app.sh" || exit 1
+cp "$REPO/scripts/release-security-gate.sh" "$PASS_ROOT/scripts/release-security-gate.sh" || exit 1
+printf '%s\n' 'VERDICT: READABLE' 'RESOLUTION: RESOLVED' > "$PASS_ROOT/docs/security-measurements.md"
+PASS_OUT_DIR="$TMP_ROOT/pass-gate-out"
+mkdir -p "$PASS_OUT_DIR" || exit 1
+printf '%s\n' 'stale M1 verification marker' > "$PASS_OUT_DIR/M1-OVERRIDE-DO-NOT-DISTRIBUTE"
+PASS_LOG="$TMP_ROOT/pass-gate-stale-marker.log"
+(
+  cd "$PASS_ROOT" && env SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 \
+    SSTP_OUT_DIR="$PASS_OUT_DIR" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+    SSTP_SCRATCH_PATH="$TMP_ROOT/pass-scratch" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$PASS_LOG" 2>&1
+PASS_RC=$?
+if [ "$PASS_RC" -ne 0 ] \
+   && grep -qF 'release security gate: PASS' "$PASS_LOG" \
+   && grep -qF '過去の M1 検証ビルドの印が残っています' "$PASS_LOG" \
+   && grep -qF 'M1 検証ビルドの印が残っているため、配布版の作成を拒否した' "$PASS_LOG"; then
+  echo "PASS stale M1 marker: gate-pass shipping build is loudly blocked"
+else
+  echo "FAIL stale M1 marker: gate-pass shipping build was not blocked (rc=$PASS_RC)"
+  grep -E 'release security gate|M1|BUILD FAILED' "$PASS_LOG" | head -12 | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+
+# Gate pass + explicit lane is still a no-op: no override marker is created
+# and ordinary preflight behavior remains in force.
+PASS_NO_MARKER_OUT="$TMP_ROOT/pass-gate-no-marker-out"
+PASS_NO_MARKER_LOG="$TMP_ROOT/pass-gate-no-marker.log"
+(
+  cd "$PASS_ROOT" && env SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 \
+    SSTP_M1_LOCAL_VERIFICATION=1 SSTP_OUT_DIR="$PASS_NO_MARKER_OUT" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+    perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh
+) >"$PASS_NO_MARKER_LOG" 2>&1
+PASS_NO_MARKER_RC=$?
+if [ "$PASS_NO_MARKER_RC" -ne 0 ] \
+   && grep -qF 'release security gate: PASS' "$PASS_NO_MARKER_LOG" \
+   && ! grep -qF 'M1 が未解決のまま続行します' "$PASS_NO_MARKER_LOG" \
+   && [ ! -e "$PASS_NO_MARKER_OUT/M1-OVERRIDE-DO-NOT-DISTRIBUTE" ]; then
+  echo "PASS M1 gate-pass: explicit lane does not widen a passing gate"
+else
+  echo "FAIL M1 gate-pass: explicit lane changed passing-gate behavior (rc=$PASS_NO_MARKER_RC)"
+  grep -E 'release security gate|M1|BUILD FAILED' "$PASS_NO_MARKER_LOG" | head -12 | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+
+# Execution pin for the signed-resource placement: a Resources marker must be
+# listed by CodeResources and tampering with it must fail independent verify.
+if command -v codesign >/dev/null 2>&1; then
+  SEAL_APP="$TMP_ROOT/signature-seal-fixture.app"
+  mkdir -p "$SEAL_APP/Contents/MacOS" "$SEAL_APP/Contents/Resources" || exit 1
+  cp /usr/bin/true "$SEAL_APP/Contents/MacOS/SSTPApp" || exit 1
+  cp "$REPO/Resources/SSTPApp/Info.plist" "$SEAL_APP/Contents/Info.plist" || exit 1
+  printf '%s\n' 'M1 marker' > "$SEAL_APP/Contents/Resources/M1-OVERRIDE-DO-NOT-DISTRIBUTE.txt"
+  codesign --force --sign - "$SEAL_APP" >/dev/null 2>&1
+  SEAL_SIGN_RC=$?
+  if [ "$SEAL_SIGN_RC" -eq 0 ]; then
+    plutil -p "$SEAL_APP/Contents/_CodeSignature/CodeResources" 2>/dev/null \
+      | grep -qF 'Resources/M1-OVERRIDE-DO-NOT-DISTRIBUTE.txt'
+    SEAL_RESOURCE_STATUS=("${PIPESTATUS[@]}")
+    if [ "${SEAL_RESOURCE_STATUS[0]}" -eq 0 ] \
+       && [ "${SEAL_RESOURCE_STATUS[1]}" -eq 0 ]; then
+      printf '%s\n' 'tampered' > "$SEAL_APP/Contents/Resources/M1-OVERRIDE-DO-NOT-DISTRIBUTE.txt"
+      codesign --verify --deep --strict "$SEAL_APP" >/dev/null 2>&1
+      SEAL_VERIFY_RC=$?
+      if [ "$SEAL_VERIFY_RC" -ne 0 ]; then
+        echo "PASS signature seal fixture: Resources marker is sealed"
+      else
+        echo "FAIL signature seal fixture: modified Resources marker verified"
+        FAILED=$((FAILED + 1))
+      fi
+    else
+      echo "FAIL signature seal fixture: marker is absent from CodeResources"
+      FAILED=$((FAILED + 1))
+    fi
+  else
+    echo "FAIL signature seal fixture: codesign failed (rc=$SEAL_SIGN_RC)"
+    FAILED=$((FAILED + 1))
+  fi
+else
+  echo "FAIL signature seal fixture: codesign is unavailable"
+  FAILED=$((FAILED + 1))
+fi
+
+# Keep the final verification immediately before the success epilogue.  The
+# executable fixture above checks sealing behavior; this pin protects against
+# accidentally moving/removing the production final checks.
+FINAL_VERIFY_PIN=$(sed -n '/step "最終署名検証（app + system extension）"/,/^echo "OK  \$APP"/p' "$BUILD_APP")
+if printf '%s\n' "$FINAL_VERIFY_PIN" | grep -qF 'codesign --verify --deep --strict --verbose=2 "$FINAL_TARGET"' \
+   && printf '%s\n' "$FINAL_VERIFY_PIN" | grep -qF 'M1_CODE_RESOURCES="$APP/Contents/_CodeSignature/CodeResources"' \
+   && printf '%s\n' "$FINAL_VERIFY_PIN" | grep -qF 'secure timestamp が無い' \
+   && [ "$(printf '%s\n' "$FINAL_VERIFY_PIN" | grep -c 'codesign --verify --deep --strict --verbose=2')" -ge 1 ]; then
+  echo "PASS final signature verification pin: app/sysex, timestamp, and CodeResources checks are present"
+else
+  echo "FAIL final signature verification pin: required final checks are missing or misplaced"
+  FAILED=$((FAILED + 1))
+fi
 
 # ── stale scratch の検出語が、**実際のエラー文**に一致すること ──────────────────
 #

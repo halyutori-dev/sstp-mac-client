@@ -12,80 +12,191 @@
 //     3. そのアドレスが `ifconfig` の utun に実際に付いている
 //   3 は外から `ifconfig` で独立に確認できる。拡張の自己申告だけを根拠にしない。
 //
-// ★ 資格情報は拡張が自力で解決する（`startTunnel(options:)` が nil であることを実測済み）。
-//   詳細は ProviderCredentials.swift。
+// ★ v22 の production credential lane は rootFile だけを使う。
+//   旧 system-keychain/appSupplied 構成は表示用の解決では rootFile 側へ倒れるが、
+//   wasExplicit が false のため provider は接続前に拒否する。provider-message の
+//   暗号化 lane も runtime から到達不能で、経路間の接続中フォールバックはしない。
 
 import Foundation
 @preconcurrency import NetworkExtension
 import os
 import SSTPCore
 
+/// State owned exclusively by one start/stop lifecycle. An old task can keep
+/// running briefly after cancellation, so none of its mutable state may live
+/// on the provider object shared by a newer lifecycle.
+final class ProviderLifecycleContext: @unchecked Sendable {
+    let generation: UInt64
+    let startedAt: ContinuousClock.Instant
+    let inbox = CredentialInbox()
+    var credentialReceiver: EphemeralCredentialReceiver?
+    var expectedUsername: String?
+    let outboundIPv4 = IPv4PacketQueue(capacity: 512)
+    var heartbeat: DispatchSourceTimer?
+    var routesMode: String?
+    var appliedAddress: String?
+    var appliedMode: String?
+    var readBatches = 0
+    var sessionTask: Task<Void, Never>?
+    var transport: NWTLSTransport?
+
+    init(generation: UInt64, startedAt: ContinuousClock.Instant) {
+        self.generation = generation
+        self.startedAt = startedAt
+    }
+
+    func cancel() {
+        heartbeat?.cancel()
+        heartbeat = nil
+        sessionTask?.cancel()
+        sessionTask = nil
+        transport?.cancel()
+        transport = nil
+        credentialReceiver = nil
+        expectedUsername = nil
+        inbox.clear()
+    }
+}
+
+/// Per-provider lifecycle gate. A NetworkExtension provider may receive a new
+/// start after an aborted stop; callbacks from the old task must not settle or
+/// mutate the new lifecycle. The recursive lock keeps a provider-wide action
+/// (settle + cancel, or state publication) atomic against begin/invalidate.
+final class ProviderLifecycleState: @unchecked Sendable {
+    private let lock = NSRecursiveLock()
+    private var generation: UInt64 = 0
+    private var currentContext: ProviderLifecycleContext?
+    private var settledGeneration: UInt64?
+    private var readLoopGeneration: UInt64?
+
+    /// Compatibility helper for state-only tests and callers that only need a
+    /// token. Provider code uses the context-returning overload below so the
+    /// generation and its private state are captured atomically.
+    func begin() -> UInt64 {
+        begin(startedAt: .now).generation
+    }
+
+    func begin(startedAt: ContinuousClock.Instant) -> ProviderLifecycleContext {
+        lock.lock(); defer { lock.unlock() }
+        currentContext?.cancel()
+        generation &+= 1
+        settledGeneration = nil
+        readLoopGeneration = nil
+        let context = ProviderLifecycleContext(generation: generation, startedAt: startedAt)
+        currentContext = context
+        return context
+    }
+
+    @discardableResult
+    func invalidate() -> ProviderLifecycleContext? {
+        lock.lock(); defer { lock.unlock() }
+        let previous = currentContext
+        previous?.cancel()
+        currentContext = nil
+        generation &+= 1
+        settledGeneration = nil
+        readLoopGeneration = nil
+        return previous
+    }
+
+    func isCurrent(_ token: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return token == generation
+    }
+
+    func currentStartedAt() -> ContinuousClock.Instant? {
+        lock.lock(); defer { lock.unlock() }
+        return currentContext?.startedAt
+    }
+
+    /// Capture the current generation/context and keep the lifecycle gate held
+    /// for the complete operation. This is required for credential messages:
+    /// decrypting with an old receiver and then delivering into a replacement
+    /// inbox would cross generations even if each individual lookup checked.
+    @discardableResult
+    func withCurrentContext<R>(_ body: (ProviderLifecycleContext) -> R) -> R? {
+        lock.lock(); defer { lock.unlock() }
+        guard let currentContext else { return nil }
+        return body(currentContext)
+    }
+
+    @discardableResult
+    func withCurrent<R>(_ token: UInt64, _ body: () -> R) -> R? {
+        lock.lock(); defer { lock.unlock() }
+        guard currentContext?.generation == token else { return nil }
+        return body()
+    }
+
+    /// Claim completion and perform the provider-wide action while the same
+    /// lifecycle lock is held.  A concurrent begin/stop therefore cannot land
+    /// between the generation check and completion/cancellation.
+    @discardableResult
+    func withSettledCurrent<R>(_ token: UInt64, _ body: () -> R) -> R? {
+        lock.lock(); defer { lock.unlock() }
+        guard currentContext?.generation == token, settledGeneration != token else {
+            return nil
+        }
+        settledGeneration = token
+        return body()
+    }
+
+    /// Atomically mark a generation settled and, for an error path, tear down
+    /// every resource owned by that generation before its completion runs.
+    @discardableResult
+    func claimSettlement(_ token: UInt64, cleanup: Bool) -> ProviderLifecycleContext? {
+        lock.lock(); defer { lock.unlock() }
+        guard currentContext?.generation == token, settledGeneration != token else {
+            return nil
+        }
+        settledGeneration = token
+        let context = currentContext
+        if cleanup {
+            context?.cancel()
+        }
+        return context
+    }
+
+    func claimSettle(_ token: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard token == generation, settledGeneration != token else { return false }
+        settledGeneration = token
+        return true
+    }
+
+    func claimReadLoop(_ token: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard token == generation, readLoopGeneration != token else { return false }
+        readLoopGeneration = token
+        return true
+    }
+
+}
+
 final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private static let log = Logger(subsystem: "com.ratrun.sstpclient.tunnel",
                                     category: "provider")
 
-    private var heartbeat: DispatchSourceTimer?
     private static let heartbeatQueue = DispatchQueue(label: "com.ratrun.sstpclient.tunnel.heartbeat")
-    private var startedAt: ContinuousClock.Instant?
-    private var routesMode: String?
-    /// ★ **実際に utun へ適用した**アドレスとモード。`setTunnelNetworkSettings` が
-    ///   成功した後にだけ入れる（要求しただけを事実として持たない）。
-    ///   アプリはこれを `sendProviderMessage` で問い合わせる。
-    private var appliedAddress: String?
-    private var appliedMode: String?
-    private var readLoopStarted = false
-    private var readBatches = 0
-
-    private let inbox = CredentialInbox()
-    /// トンネルへ送る IPv4。`packetFlow` の読み取りコールバックが積み、
-    /// driver のループが drain する。上限付きなので詰まっても伸びない。
-    private let outboundIPv4 = IPv4PacketQueue(capacity: 512)
-    private var sessionTask: Task<Void, Never>?
-    private var transport: NWTLSTransport?
-    /// startTunnel の completionHandler をちょうど 1 回だけ呼ぶための門。
-    private var settleLock = NSLock()
-    private var settled = false
+    private let lifecycle = ProviderLifecycleState()
 
     // MARK: - startTunnel
 
     override func startTunnel(options: [String: NSObject]?,
                               completionHandler: @escaping (Error?) -> Void) {
         let mark = ContinuousClock.now
-        startedAt = mark
-        let hadOptions = options != nil
-        Self.log.notice("startTunnel entered options=\(hadOptions ? "present" : "nil", privacy: .public)")
-        // ★ 案 C（アプリが接続時に秘密を渡す）の運搬口。
-        //   届いたキー名だけを記録する（**値は出さない** — 秘密が載る経路なので）。
-        //   キー名は秘密ではないし、これが無いと「present」の中身が分からない。
-        if let keys = options?.keys.sorted(), !keys.isEmpty {
-            Self.log.notice("startTunnel options keys=\(keys.joined(separator: ","), privacy: .public)")
-        }
-        // 秘密が載っていれば、既にある受け口（inbox）へ入れる。
-        // `sendProviderMessage` は実測でこの拡張に届かないので、options が
-        //   **アプリ → 拡張の唯一の運搬路**である。
-        if let data = options?[ProviderMessage.optionsKey] as? Data {
-            var bytes = [UInt8](data)
-            defer { for i in bytes.indices { bytes[i] = 0 } }
-            do {
-                let decoded = try ProviderMessage.decode(bytes)
-                guard decoded.kind == .credential else {
-                    throw ProviderMessageError.unknownType(decoded.kind.rawValue)
-                }
-                inbox.deliver(InMemoryCredential(username: decoded.username,
-                                                 bytes: decoded.secret))
-                Self.log.notice("""
-                    options から資格情報を受け取った                     user.len=\(decoded.username.count, privacy: .public)                     secret.len=\(decoded.secret.count, privacy: .public)
-                    """)
-            } catch {
-                // ★ 壊れた入力を黙って捨てない。値は出さない。
-                Self.log.error("options の資格情報を解釈できない（\(String(describing: error), privacy: .public)）")
-            }
-        }
+        let context = lifecycle.begin(startedAt: mark)
+        let generation = context.generation
+        // A provider instance may be reused after a failed or cancelled start.
+        // Never allow a credential from that prior lifecycle to satisfy this one.
+        context.inbox.clear()
+        let optionKeys = options?.keys.sorted() ?? []
+        Self.log.notice("startTunnel entered options.count=\(options?.count ?? 0, privacy: .public) options.keys=\(optionKeys.joined(separator: ","), privacy: .public)")
 
         // ── 構成の読み出し ──────────────────────────────────────────────
         guard let proto = protocolConfiguration as? NETunnelProviderProtocol else {
-            return settle(completionHandler, ProviderStartError.badConfiguration("NETunnelProviderProtocol ではない"))
+            return settle(completionHandler, generation: generation, context: context,
+                          ProviderStartError.badConfiguration("NETunnelProviderProtocol ではない"))
         }
         let conf = proto.providerConfiguration ?? [:]
         let host = (conf["host"] as? String) ?? proto.serverAddress ?? ""
@@ -99,8 +210,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // ★ 受理する方式は MS-CHAPv2 だけ。構成に別の値が入っていても
         //   PAP へ落ちる経路は存在しない（型から消してある）。
         let auth: RequestedAuthMethod = .msChapV2
-        routesMode = (conf["routes"] as? String) ?? "vpn-subnet"
+        context.expectedUsername = username
+        context.routesMode = (conf["routes"] as? String) ?? "vpn-subnet"
 
+        let resolution = CredentialStrategy.resolve(configuration: conf)
+        let strategy = resolution.strategy
+        Self.log.notice("""
+            credential strategy=\(strategy.rawValue, privacy: .public) origin=\(resolution.origin, privacy: .public) closesCrossUser=\(strategy.closesCrossUserBoundary, privacy: .public)
+            """)
+
+        guard resolution.wasExplicit, strategy == .rootFile else {
+            // Do not let resolve's safe display fallback turn a missing,
+            // retired, or unknown provider configuration into a live root-file
+            // session. The provider accepts only an explicitly persisted lane.
+            return settle(completionHandler, generation: generation, context: context,
+                          ProviderStartError.badConfiguration("資格情報経路は root-file のみ有効です"))
+        }
 
         Self.log.notice("""
             config host=\(host, privacy: .public) port=\(port, privacy: .public) \
@@ -110,7 +235,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             """)
 
         guard !host.isEmpty else {
-            return settle(completionHandler, ProviderStartError.badConfiguration("host が空"))
+            return settle(completionHandler, generation: generation, context: context,
+                          ProviderStartError.badConfiguration("host が空"))
         }
 
         // 資格情報が無いときは **ACK までで止める**。認証まで行けないのに
@@ -122,15 +248,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             Self.log.notice("credential 未設定 → ACK までで停止する（診断モード）")
         }
 
-        sessionTask = Task { [weak self] in
-            guard let self else { return }
-            await self.runSession(host: host, sni: sni, port: port,
-                                  username: username, auth: auth,
-                                  conf: conf,
-                                  passwordReference: proto.passwordReference,
-                                  ackOnly: ackOnly,
-                                  mark: mark,
-                                  completionHandler: completionHandler)
+        lifecycle.withCurrent(generation) {
+            context.sessionTask = Task { [weak self] in
+                guard let self else { return }
+                await self.runSession(host: host, sni: sni, port: port,
+                                      username: username, auth: auth,
+                                      conf: conf,
+                                      strategy: strategy,
+                                      ackOnly: ackOnly,
+                                      mark: mark,
+                                      generation: generation,
+                                      context: context,
+                                      completionHandler: completionHandler)
+            }
         }
     }
 
@@ -139,51 +269,50 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func runSession(host: String, sni: String, port: Int,
                             username: String, auth: RequestedAuthMethod,
                             conf: [String: Any],
-                            passwordReference: Data?,
+                            strategy: CredentialStrategy,
                             ackOnly: Bool,
                             mark: ContinuousClock.Instant,
+                            generation: UInt64,
+                            context: ProviderLifecycleContext,
                             completionHandler: @escaping (Error?) -> Void) async {
+        defer { context.inbox.clear() }
+        guard lifecycle.isCurrent(generation) else { return }
         let endpoint: TLSEndpoint
         do {
             endpoint = try TLSEndpoint(host: host, port: port, sniOverride: sni)
         } catch {
-            return settle(completionHandler, ProviderStartError.badConfiguration("endpoint: \(error)"))
+            return settle(completionHandler, generation: generation, context: context,
+                          ProviderStartError.badConfiguration("endpoint: \(error)"))
         }
 
         let tls = NWTLSTransport(endpoint: endpoint,
                                  handshakeTimeout: SSTPTiming.connectAttemptDeadline)
-        transport = tls
+        guard lifecycle.withCurrent(generation, {
+            context.transport = tls
+        }) != nil else {
+            tls.cancel()
+            return
+        }
 
         let handshake: NWTLSTransport.Handshake
         do {
             handshake = try await tls.connect()
         } catch {
             Self.log.error("TLS 失敗: \(String(describing: error), privacy: .public)")
-            return settle(completionHandler, ProviderStartError.tls("\(error)"))
+            return settle(completionHandler, generation: generation, context: context,
+                          ProviderStartError.tls("\(error)"))
         }
+        guard lifecycle.isCurrent(generation) else { tls.cancel(); return }
         Self.log.notice("""
             TLS up sni=\(handshake.serverName, privacy: .public) \
             leaf.der.len=\(handshake.leafCertificateDER.count, privacy: .public)
             """)
 
-        // ── 資格情報の解決（2 段）──────────────────────────────────────
-        // 1) 自力でキーチェーンから読む。**appex なら通る経路**だが、sysex は root で
-        //    動くのでアプリが login キーチェーンに置いた項目は解決できない（実測）。
-        // 2) 読めなければアプリから XPC 経路で届くのを待つ。
+        // ── 資格情報の解決 ─────────────────────────────────────────────
+        // root 専用 0600 ファイルだけを読み、失敗しても別経路へ切り替えない。
         var credentials: (any CredentialProvider)?
 
-        // ── 経路の選択 ────────────────────────────────────────────────────
-        // ★ M1 の実測: System キーチェーンに置いた秘密は**この Mac の全 OS ユーザーから
-        //   読める**（標準ユーザーでも exit 0。ACL の形を変えても閉じない）。
-        //   だから経路を選べるようにし、既定を漏れない側へ倒す。
-        //   選択は `providerConfiguration` で運ぶ（実測で届く唯一の経路）。
-        //   未知の値は fail-closed 側へ倒る（CredentialStrategy 参照）。
-        let resolution = CredentialStrategy.resolve(configuration: conf)
-        let strategy = resolution.strategy
-        Self.log.notice("""
-            credential strategy=\(strategy.rawValue, privacy: .public) origin=\(resolution.origin, privacy: .public) closesCrossUser=\(strategy.closesCrossUserBoundary, privacy: .public)
-            """)
-
+        // ── 経路の選択 ───────────────────────────────────────────────────
         switch strategy {
         case .rootFile:
             // 案 A: root 専用 0600 ファイル。候補を順に試し、どれで読めたかを記録する。
@@ -197,55 +326,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
         case .appSupplied:
-            // 案 C: options で既に inbox へ入っているはず。下の待ち受けが拾う。
-            //   ここでは何もしない（`startTunnel` の入口で deliver 済み）。
-            Self.log.notice("資格情報はアプリから受け取る（options 経由）")
-
+            // Defensive case; the guard above makes this unreachable.
+            return settle(completionHandler, generation: generation, context: context,
+                          ProviderStartError.badConfiguration("appSupplied は v22 で無効です"))
         case .systemKeychain:
-            // 移行のための後方互換。**この経路は漏れる**（実測済み）。
-            if !username.isEmpty {
-                let svc = (conf["keychainService"] as? String) ?? "com.ratrun.sstpclient.vpn"
-                let candidate = SystemKeychainCredentials(username: username, service: svc)
-                do {
-                    let len = try candidate.withSecret { s in s.count }
-                    Self.log.notice("""
-                        ⚠️ System キーチェーンから読めた secret.len=\(len, privacy: .public)                         — この経路はこの Mac の全 OS ユーザーから読めます（M1 = READABLE）
-                        """)
-                    credentials = candidate
-                } catch {
-                    Self.log.notice("System キーチェーンから読めなかった（\(String(describing: error), privacy: .public)）")
-                }
-            }
+            // Defensive case; the guard above makes this unreachable.
+            return settle(completionHandler, generation: generation, context: context,
+                          ProviderStartError.badConfiguration("System キーチェーン経路は無効です"))
         }
         // ★ 経路間のフォールバックはしない（実測に基づく判断）。
         //   ある経路が失敗したときに別の経路へ落ちると、(1) 漏れる経路へ戻りうる、
         //   (2) 「どの経路が動いたか」が曖昧になって比較の記録として使えない。
         //   失敗は失敗として報告する（「資格情報が無い」を「認証不要」に読み替えない）。
         //
-        //   `passwordReference` は **sysex では解決できないことが実測済み**
-        //   （root なのでアプリの login キーチェーンが見えない。-25300）。
-        //   appex 用の型としては残すが、この経路では使わない。
-        if credentials == nil, !ackOnly, strategy == .appSupplied {
-            // ★ 待ちは短い。options 経由なら `startTunnel` の入口で**同期的に**
-            //   届いているので、ここで長く待つ意味は無い。20 秒だったのは
-            //   届かない transport（sendProviderMessage）を前提にしていたから。
-            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-            Self.log.notice("資格情報をアプリから待つ（最大 2 秒。options 経由）")
-            if let delivered = await inbox.wait(until: deadline) {
-                guard delivered.username == username || username.isEmpty else {
-                    Self.log.error("届いた username が構成と一致しない")
-                    return settle(completionHandler,
-                                  ProviderStartError.badConfiguration("username 不一致"))
-                }
-                Self.log.notice("アプリから資格情報を受け取った user.len=\(delivered.username.count, privacy: .public)")
-                credentials = delivered
-            } else {
-                Self.log.error("資格情報が届かなかった（アプリが動いていない可能性）")
-                return settle(completionHandler,
-                              ProviderStartError.session("資格情報を取得できなかった"))
-            }
+        if credentials == nil, !ackOnly {
+            Self.log.error("root 専用資格情報ファイルを読み取れなかった")
+            return settle(completionHandler, generation: generation, context: context,
+                          ProviderStartError.session("資格情報を取得できなかった"))
         }
 
+        guard lifecycle.isCurrent(generation) else { tls.cancel(); return }
         let driver = SSTPSessionDriver(
             transport: tls,
             certificateSource: CapturedLeafCertificateSource(der: handshake.leafCertificateDER),
@@ -257,14 +357,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                         holdDuration: nil,
                                         stopAfterACK: ackOnly),
             attemptStartedAt: mark,
-            outboundIPv4: outboundIPv4,
+            outboundIPv4: context.outboundIPv4,
             onEvent: { [weak self] event in
-                self?.handle(event, completionHandler: completionHandler, mark: mark)
+                self?.handle(event, completionHandler: completionHandler,
+                             mark: mark, generation: generation, context: context)
             },
             onIPv4: { [weak self] packet in
-                // トンネルから出てきた IPv4 を utun へ書く。
-                self?.packetFlow.writePackets([Data(packet)],
-                                              withProtocols: [NSNumber(value: AF_INET)])
+                guard let self else { return }
+                // packetFlow is provider-global. Keep the generation check and
+                // the write in one critical section so a restart cannot make
+                // an old session write into the new lifecycle's utun.
+                self.lifecycle.withCurrent(generation) {
+                    self.packetFlow.writePackets([Data(packet)],
+                                                  withProtocols: [NSNumber(value: AF_INET)])
+                }
             },
             onNote: { note in
                 Self.log.notice("note \(note, privacy: .public)")
@@ -272,6 +378,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         do {
             let summary = try await driver.run()
+            guard lifecycle.isCurrent(generation) else { return }
             Self.log.notice("""
                 session ended ipv4In=\(summary.ipv4In, privacy: .public) \
                 ipv4Out=\(summary.ipv4Out, privacy: .public) \
@@ -282,13 +389,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 """)
             // ACK 診断モードなら、ここまで来た事実を残して**明示的に失敗させる**。
             if ackOnly {
-                settle(completionHandler,
+                settle(completionHandler, generation: generation, context: context,
                        ProviderStartError.diagnosticOnly(
                         "ACK まで到達した。資格情報を設定すれば認証と IPCP へ進める"))
             } else {
                 // 無期限保持のはずが戻ってきた = 相手が切った。
-                settle(completionHandler, ProviderStartError.sessionEnded)
-                cancelTunnelWithError(ProviderStartError.sessionEnded)
+                settleAndCancel(completionHandler, generation: generation, context: context,
+                                error: ProviderStartError.sessionEnded)
             }
         } catch {
             let text = (error as? SSTPSessionFailure).map { SSTPLadder.failureLine($0) }
@@ -296,13 +403,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // ★ 例外経路（利用者による切断 = CancellationError を含む）でも
             //   データプレーンの件数を残す。正常終了だけで出していると、
             //   実運用でいちばん多い「切断で終わった」場合に**証拠が消える**。
-            let q = outboundIPv4.stats
+            let q = context.outboundIPv4.stats
             Self.log.notice("""
                 dataplane at exit queued=\(q.queued, privacy: .public) \
                 accepted=\(q.accepted, privacy: .public) \
                 dropOverflow=\(q.droppedOverflow, privacy: .public) \
                 dropOversize=\(q.droppedOversize, privacy: .public) \
-                readBatches=\(self.readBatches, privacy: .public)
+                readBatches=\(context.readBatches, privacy: .public)
                 """)
             Self.log.error("session 失敗: \(text, privacy: .public)")
             // ★ アプリに理由を渡す。これが無いと画面は「未接続」に戻るだけで、
@@ -314,15 +421,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             //   書き込み先が /var/root 配下になり、アプリからは読めなかった（実測）。
             //   ⇒ 理由は unified log にだけ残し、アプリは読み方を画面に出す。
             Self.log.error("失敗理由: \(text, privacy: .public)")
-            settle(completionHandler, ProviderStartError.session(text))
-            cancelTunnelWithError(error)
+            settleAndCancel(completionHandler, generation: generation, context: context,
+                            error: ProviderStartError.session(text),
+                            cancellationError: error)
         }
     }
 
     /// ラダーのイベントをログに残し、IPCP でアドレスが出たら utun に適用する。
     private func handle(_ event: SSTPSessionEvent,
                         completionHandler: @escaping (Error?) -> Void,
-                        mark: ContinuousClock.Instant) {
+                        mark: ContinuousClock.Instant,
+                        generation: UInt64,
+                        context: ProviderLifecycleContext) {
+        guard lifecycle.isCurrent(generation) else { return }
         Self.log.notice("ladder \(SSTPLadder.line(for: event), privacy: .public)")
         guard case .ipcpOpened(let address, let dns) = event else { return }
 
@@ -344,7 +455,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // ★ 範囲の導出は `RoutePlan`（SSTPCore）に 1 つだけ置く。ここに手書きで
         //   書き戻すと、**画面に出る範囲と実際に入る経路が食い違う**（利用者はその差を
         //   確かめられない）。ソース走査の pin がこの委譲を固定している。
-        let mode = RoutePlan.Mode.resolve(routesMode)
+        let mode = RoutePlan.Mode.resolve(context.routesMode)
         switch mode {
         case .none:
             ipv4.includedRoutes = []
@@ -382,32 +493,59 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             settings.dnsSettings = resolver
         }
 
-        setTunnelNetworkSettings(settings) { [weak self] error in
-            guard let self else { return }
-            if let error {
-                Self.log.error("setTunnelNetworkSettings 失敗: \(error.localizedDescription, privacy: .public)")
-                self.settle(completionHandler, error)
-                return
+        // Applying settings is provider-global. Serialize initiation with a
+        // replacement/stop; the completion below repeats the same atomic gate
+        // before publishing context state or settling the provider.
+        lifecycle.withCurrent(generation) {
+            setTunnelNetworkSettings(settings) { [weak self] error in
+                guard let self else { return }
+                enum SettingsOutcome {
+                    case applied
+                    case failed(Error)
+                }
+
+                // Publish provider-global state and start the per-lifecycle
+                // loops under the gate, but only settle after this outer gate
+                // has returned. Otherwise settle's own lock would be released
+                // recursively while the outer withCurrent lock remained held,
+                // causing completionHandler to run under the lifecycle lock.
+                guard let outcome = self.lifecycle.withCurrent(generation, {
+                    if let error {
+                        Self.log.error("setTunnelNetworkSettings 失敗: \(error.localizedDescription, privacy: .public)")
+                        return SettingsOutcome.failed(error)
+                    }
+                    let routeText = ipv4.includedRoutes?.map {
+                        "\($0.destinationAddress)/\($0.destinationSubnetMask)"
+                    }.joined(separator: ",") ?? "none"
+                    // ★ **経路が実際に入ってから**事実を持つ。要求した時点で持つと
+                    //   「画面には範囲が出ているが実際には入っていない」状態を作る。
+                    //   アプリはこれを `handleAppMessage` 経由で問い合わせ、
+                    //   「セッション確立（10.255.0.0/16 のみ）」を組む。
+                    context.appliedAddress = address
+                    context.appliedMode = mode.rawValue
+                    Self.log.notice("""
+                        utun settings applied addr=\(address, privacy: .public) \
+                        offered_dns=\(dns.joined(separator: ","), privacy: .public) \
+                        routes=\(routeText, privacy: .public) mode=\(mode.rawValue, privacy: .public) \
+                        dns=\(settings.dnsSettings == nil ? "not-applied" : "applied-all-domains", privacy: .public)
+                        """)
+                    // ★ 経路が入ってから読み取りを始める。先に始めても届く先が無い。
+                    self.startPacketFlowReadLoop(generation: generation, context: context)
+                    self.startHeartbeat(from: mark, generation: generation, context: context)
+                    return SettingsOutcome.applied
+                }) else {
+                    return
+                }
+
+                switch outcome {
+                case .applied:
+                    self.settle(completionHandler, generation: generation,
+                                context: context, nil)
+                case .failed(let error):
+                    self.settle(completionHandler, generation: generation,
+                                context: context, error)
+                }
             }
-            let routeText = ipv4.includedRoutes?.map {
-                "\($0.destinationAddress)/\($0.destinationSubnetMask)"
-            }.joined(separator: ",") ?? "none"
-            // ★ **経路が実際に入ってから**事実を持つ。要求した時点で持つと
-            //   「画面には範囲が出ているが実際には入っていない」状態を作る。
-            //   アプリはこれを `handleAppMessage` 経由で問い合わせ、
-            //   「セッション確立（10.255.0.0/16 のみ）」を組む。
-            self.appliedAddress = address
-            self.appliedMode = mode.rawValue
-            Self.log.notice("""
-                utun settings applied addr=\(address, privacy: .public) \
-                offered_dns=\(dns.joined(separator: ","), privacy: .public) \
-                routes=\(routeText, privacy: .public) mode=\(mode.rawValue, privacy: .public) \
-                dns=\(settings.dnsSettings == nil ? "not-applied" : "applied-all-domains", privacy: .public)
-                """)
-            // ★ 経路が入ってから読み取りを始める。先に始めても届く先が無い。
-            self.startPacketFlowReadLoop()
-            self.startHeartbeat(from: mark)
-            self.settle(completionHandler, nil)
         }
     }
 
@@ -417,29 +555,46 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ///   もう一度呼ぶ（再帰）。呼び忘れると 1 バッチで読み取りが止まり、症状は
     ///   「最初だけ通って以降沈黙」になる。
     /// ★ IPv6 は今は運べないので **AF_INET だけ**を積む。捨てた数も数える。
-    private func startPacketFlowReadLoop() {
-        guard !readLoopStarted else { return }
-        readLoopStarted = true
-        readNextBatch()
+    private func startPacketFlowReadLoop(generation: UInt64,
+                                         context: ProviderLifecycleContext) {
+        guard lifecycle.claimReadLoop(generation) else { return }
+        readNextBatch(generation: generation, context: context)
     }
 
-    private func readNextBatch() {
-        packetFlow.readPackets { [weak self] packets, protocols in
-            guard let self else { return }
+    private func readNextBatch(generation: UInt64,
+                               context: ProviderLifecycleContext) {
+        // Reading from packetFlow is provider-global. Serialize the call with
+        // begin/invalidate so an old generation cannot install a callback after
+        // a replacement lifecycle has taken ownership of the provider.
+        lifecycle.withCurrent(generation) {
+            packetFlow.readPackets { [weak self, context] packets, protocols in
+                guard let self else { return }
+                guard self.lifecycle.withCurrent(generation, {
+                    self.consumePacketBatch(packets, protocols: protocols,
+                                            generation: generation, context: context)
+                }) != nil else { return }
+            }
+        }
+    }
+
+    private func consumePacketBatch(_ packets: [Data],
+                                    protocols: [NSNumber],
+                                    generation: UInt64,
+                                    context: ProviderLifecycleContext) {
             var accepted = 0
             var skippedNonIPv4 = 0
             var rejected = 0
             for (i, data) in packets.enumerated() {
                 let family = i < protocols.count ? protocols[i].int32Value : AF_INET
                 guard family == AF_INET else { skippedNonIPv4 += 1; continue }
-                if self.outboundIPv4.enqueue([UInt8](data)) { accepted += 1 } else { rejected += 1 }
+                if context.outboundIPv4.enqueue([UInt8](data)) { accepted += 1 } else { rejected += 1 }
             }
-            self.readBatches += 1
+            context.readBatches += 1
             // 毎バッチ出すと騒がしいので、最初と 200 バッチごとに要約する。
-            if self.readBatches == 1 || self.readBatches % 200 == 0 {
-                let s = self.outboundIPv4.stats
+            if context.readBatches == 1 || context.readBatches % 200 == 0 {
+                let s = context.outboundIPv4.stats
                 Self.log.notice("""
-                    packetFlow batch=\(self.readBatches, privacy: .public) \
+                    packetFlow batch=\(context.readBatches, privacy: .public) \
                     accepted=\(accepted, privacy: .public) \
                     nonIPv4=\(skippedNonIPv4, privacy: .public) \
                     rejected=\(rejected, privacy: .public) \
@@ -449,37 +604,39 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     """)
             }
             // ★ 継続。ここを忘れると読み取りが 1 回で止まる。
-            self.readNextBatch()
-        }
+            readNextBatch(generation: generation, context: context)
     }
 
     /// N9 の生存確認。外から本数を数えれば「起動直後に殺された」と「生き続けている」を
     /// 区別できる。
-    private func startHeartbeat(from mark: ContinuousClock.Instant) {
-        guard heartbeat == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: Self.heartbeatQueue)
-        timer.schedule(deadline: .now() + 5, repeating: 5)
-        var n = 0
-        timer.setEventHandler {
-            n += 1
-            let age = mark.duration(to: .now).components.seconds
-            Self.log.notice("heartbeat n=\(n, privacy: .public) alive_for=\(age, privacy: .public)s")
+    private func startHeartbeat(from mark: ContinuousClock.Instant,
+                                generation: UInt64,
+                                context: ProviderLifecycleContext) {
+        lifecycle.withCurrent(generation) {
+            guard context.heartbeat == nil else { return }
+            let timer = DispatchSource.makeTimerSource(queue: Self.heartbeatQueue)
+            timer.schedule(deadline: .now() + 5, repeating: 5)
+            var n = 0
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.lifecycle.withCurrent(generation) {
+                    n += 1
+                    let age = mark.duration(to: .now).components.seconds
+                    Self.log.notice("heartbeat n=\(n, privacy: .public) alive_for=\(age, privacy: .public)s")
+                }
+            }
+            timer.resume()
+            context.heartbeat = timer
         }
-        timer.resume()
-        heartbeat = timer
     }
 
     /// completionHandler をちょうど 1 回だけ呼ぶ。二重呼び出しは NE 側で未定義動作。
-    private func settle(_ completionHandler: @escaping (Error?) -> Void, _ error: Error?) {
-        settleLock.lock()
-        let first = !settled
-        settled = true
-        settleLock.unlock()
-        guard first else {
-            if let error {
-                // OSLogMessage は + で連結できないので 1 リテラルに畳む。
-                Self.log.notice("settle は既に済み。後続のエラーはログのみ: \(String(describing: error), privacy: .public)")
-            }
+    private func settle(_ completionHandler: @escaping (Error?) -> Void,
+                        generation: UInt64,
+                        context: ProviderLifecycleContext,
+                        _ error: Error?) {
+        guard let settled = lifecycle.claimSettlement(generation, cleanup: error != nil),
+              settled === context else {
             return
         }
         if let error {
@@ -489,6 +646,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             Self.log.notice("startTunnel completed")
         }
+        // Do not invoke external code while holding the lifecycle lock.
+        completionHandler(error)
+    }
+
+    /// Settle and cancel are one provider-wide lifecycle action. Keeping both
+    /// under the lifecycle gate closes the check-then-act window where a new
+    /// start could otherwise be cancelled by an old session's failure.
+    private func settleAndCancel(_ completionHandler: @escaping (Error?) -> Void,
+                                 generation: UInt64,
+                                 context: ProviderLifecycleContext,
+                                 error: Error,
+                                 cancellationError: Error? = nil) {
+        let didSettle = lifecycle.withSettledCurrent(generation) {
+            context.cancel()
+            cancelTunnelWithError(cancellationError ?? error)
+            return true
+        } ?? false
+        guard didSettle else { return }
+        Self.log.error("startTunnel 失敗: \(String(describing: error), privacy: .public)")
+        Self.log.error("失敗理由: \(String(describing: error), privacy: .public)")
+        // Cancellation is provider-global and has already happened under the
+        // gate. Completion is external code, so invoke it after unlocking.
         completionHandler(error)
     }
 
@@ -496,42 +675,36 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
-        heartbeat?.cancel()
-        heartbeat = nil
-        sessionTask?.cancel()
-        sessionTask = nil
-        transport?.cancel()
-        transport = nil
-        let lived = startedAt.map { $0.duration(to: .now).components.seconds } ?? -1
+        // Invalidate before cancelling so an old async callback cannot settle
+        // or mutate the lifecycle that is being stopped (or a subsequent one).
+        let context = lifecycle.invalidate()
+        let lived = context?.startedAt.duration(to: .now).components.seconds ?? -1
         Self.log.notice("stopTunnel reason=\(reason.rawValue, privacy: .public) lived=\(lived, privacy: .public)s")
         completionHandler()
     }
 
     override func handleAppMessage(_ messageData: Data,
                                    completionHandler: ((Data?) -> Void)?) {
-        let lived = startedAt.map { $0.duration(to: .now).components.seconds } ?? -1
+        let lived = lifecycle.currentStartedAt()
+            .map { $0.duration(to: .now).components.seconds } ?? -1
         Self.log.notice("handleAppMessage bytes=\(messageData.count, privacy: .public)")
 
-        // ★ 秘密を運ぶ経路なので、枠組みの検査を通ったものだけ受け取る。
-        //   ログには**長さしか出さない**。
+        // Non-secret status/ping framing remains supported for diagnostics.
+        // The retired credential transport has no production callback path.
         var raw = [UInt8](messageData)
         defer { for i in raw.indices { raw[i] = 0 } }
         do {
             let decoded = try ProviderMessage.decode(raw)
-            switch decoded.kind {
-            case .ping:
-                completionHandler?(Data("alive lived=\(lived)s".utf8))
-            case .credential:
-                inbox.deliver(InMemoryCredential(username: decoded.username,
-                                                 bytes: decoded.secret))
-                Self.log.notice("credential 受領 user.len=\(decoded.username.count, privacy: .public) secret.len=\(decoded.secret.count, privacy: .public)")
-                completionHandler?(Data("credential accepted".utf8))
+            guard decoded.kind == .ping else {
+                completionHandler?(Data("rejected".utf8)); return
             }
+            completionHandler?(Data("alive lived=\(lived)s".utf8))
         } catch {
-            Self.log.error("handleAppMessage 解釈できず: \(String(describing: error), privacy: .public)")
+            Self.log.error("handleAppMessage 解釈できず")
             completionHandler?(Data("rejected".utf8))
         }
     }
+
 }
 
 enum ProviderStartError: Error, CustomStringConvertible {

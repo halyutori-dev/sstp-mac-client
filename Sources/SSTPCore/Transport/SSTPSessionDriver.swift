@@ -117,7 +117,7 @@ public final class SSTPSessionDriver {
 
     private let transport: any SSTPTransportStream
     private let certificateSource: any PeerCertificateSource
-    private let credentials: (any CredentialProvider)?
+    private var credentials: (any CredentialProvider)?
     private let random: any RandomSource
     private let options: SSTPSessionOptions
     private let emit: (SSTPSessionEvent) -> Void
@@ -176,6 +176,7 @@ public final class SSTPSessionDriver {
 
     @discardableResult
     public func run() async throws -> SSTPSessionSummary {
+        defer { clearSensitiveState() }
         stage = .http
         try await applySSTP(machine.start(now: ContinuousClock.now))
 
@@ -499,28 +500,46 @@ public final class SSTPSessionDriver {
                                      reason: "peer_settled_on_unsupported_auth_method")
         }
 
-        guard let credentials else {
+        guard credentials != nil else {
             throw SSTPSessionFailure(stage: .auth, reason: "no_credential_supplied")
         }
-        var session: AuthSession
+        // Keep the provider binding inside this scope. Once the authenticator
+        // has derived its state, both this local and the driver reference die
+        // before any network await.
+        let session: AuthSession
         switch method {
         case .msChapV2:
             do {
-                session = AuthSession(try MSCHAPv2Authenticator(credentials: credentials,
+                guard let provider = self.credentials else {
+                    throw AuthFailure.credentialUnavailable
+                }
+                session = AuthSession(try MSCHAPv2Authenticator(credentials: provider,
                                                                 random: random))
             } catch {
+                self.credentials = nil
                 throw SSTPSessionFailure(stage: .auth, reason: short(error))
             }
         }
+        self.credentials = nil
+        var authSession = session
         let step: AuthStep?
         do {
-            step = try session.start()
+            step = try authSession.start()
         } catch {
-            auth = session
+            authSession.clearSensitiveState()
+            auth = nil
             throw SSTPSessionFailure(stage: .auth, reason: short(error))
         }
-        auth = session
+        auth = authSession
         if let step { try await applyAuth(step, proto: authProtocol(method), now: now) }
+    }
+
+    private func clearSensitiveState() {
+        credentials = nil
+        auth?.clearSensitiveState()
+        auth = nil
+        mppe?.zeroize()
+        mppe = nil
     }
 
     private func applyAuth(_ step: AuthStep,
@@ -539,6 +558,8 @@ public final class SSTPSessionDriver {
             note("auth frame ignored (not ours)")
         case .succeeded(let success):
             mppe = success.mppeKeys
+            auth?.clearSensitiveState()
+            auth = nil
             emit(.authOK(method: options.requestedAuth.rawValue))
             stage = .ipcp
             try await startIPCP(now: now)
@@ -603,7 +624,8 @@ public final class SSTPSessionDriver {
             do {
                 step = try session.receive(payload)
             } catch {
-                auth = session
+                session.clearSensitiveState()
+                auth = nil
                 throw SSTPSessionFailure(stage: .auth, reason: short(error))
             }
             auth = session
@@ -634,6 +656,10 @@ public final class SSTPSessionDriver {
     // MARK: CALL_CONNECTED
 
     private func sendCallConnected(now: ContinuousClock.Instant) async throws {
+        // CALL_CONNECTED is the last protocol use of the derived MPPE keys in
+        // this driver. The assembly/crypto routines receive unavoidable value
+        // copies; this local owner is erased immediately after they return.
+        defer { mppe?.zeroize(); mppe = nil }
         guard case .awaitingCallConnected(let request) = machine.state else {
             throw SSTPSessionFailure(stage: .callConnected,
                                      reason: "unexpected_state:\(machine.state)")

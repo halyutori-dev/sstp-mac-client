@@ -1,4 +1,4 @@
-// ProviderMessage.swift — アプリ ⇄ プロバイダ間の `sendProviderMessage` の枠組み。
+// ProviderMessage.swift — 非秘密の provider-message framing と旧形式の互換テスト。
 //
 // ★ なぜ要るか（実測で確定した制約）:
 //   システム拡張は **root (euid=0) で動く**。実測ログ:
@@ -6,12 +6,12 @@
 //   つまり `NEVPNProtocol.passwordReference` は**参照としては正しく届く**（ref.len=135）が、
 //   root のキーチェーン領域にはアプリが login キーチェーンへ置いた項目が無いので
 //   解決できない（-25300 = errSecItemNotFound）。
-//   ⇒ 資格情報はアプリ（利用者として動き login キーチェーンを読める）から
-//     NE の XPC 経路で渡す。
+//   ⇒ v22 production は root 専用ファイルから資格情報を読む。
+//     接続後のエフェメラル AEAD provider-message framing は将来の再検証用に残すが、
+//     production runtime の選択肢・接続経路には含めない。
 //
-// ★ 既知の限界: この経路は**アプリが動いているときだけ**成立する。on-demand や
-//   再接続でアプリ不在のまま起動された場合は資格情報を得られない。それを解くには
-//   System キーチェーンへ置く（root 権限が必要）別経路が要る。**限界を隠さない。**
+// ★ 既知の限界: provider-message の sysex 配送は実機で成立しなかった。従って
+//   production はこの framing を呼び出さず、rootFile 以外へ暗黙 fallback しない。
 //
 // ★ 枠組みを String/JSON にしない。JSON にすると秘密が Swift の String に載り、
 //   ゼロ消去できない。バイト列のまま扱えるよう固定長ヘッダの binary framing にする。
@@ -37,11 +37,8 @@ public enum ProviderMessageError: Error, Equatable, Sendable {
 
 public enum ProviderMessage {
 
-    /// `NETunnelProviderSession.startVPNTunnel(options:)` に載せるときのキー。
-    ///
-    /// ★ ここが**アプリ → 拡張の唯一の運搬路**である（`sendProviderMessage` は
-    ///   実測でこの拡張に届かない。docs/gui.md 潰れた経路 2）。
-    ///   キーはアプリ側と拡張側で一致していなければならないので、**ここが単一の正**。
+    /// Legacy credential-options key. No production caller may put this key
+    /// in startVPNTunnel(options:); it remains only for old framing tests.
     public static let optionsKey = "sstp.credential.v1"
 
     public static let version: UInt8 = 1
@@ -59,10 +56,9 @@ public enum ProviderMessage {
     }
 
     // ★ 「いまの状態を問い合わせる」type を一度足したが**削除した**。
-    //   `sendProviderMessage` はこのシステム拡張には届かない（実測: `connecting` でも
-    //   `connected` でも completion は nil で返り、拡張側の `handleAppMessage` の
-    //   ログ行が一度も出ない）。届かない経路を型として残すと、次に読む人が
-    //   「使える経路がある」と誤解する。
+    //   `sendProviderMessage` は旧実機観測では `connecting` / `connected` のどちらも
+    //   completion が nil で返った。appSupplied の接続後 credential exchange も
+    //   実機で届かなかったため、production の利用側はこの framing を呼び出さない。
     //
     // ★ 訂正（2026-08-31）: ここには「動く経路は `ProviderStatusFile`」と書いてあったが、
     //   **`ProviderStatusFile` という型は存在しない**（定義 0 件。コメント内にのみ登場）。
@@ -102,7 +98,7 @@ public enum ProviderMessage {
         public let kind: Kind
         public let username: String
         /// 秘密。呼び出し側が使い終わったらゼロで潰す責任を持つ。
-        public let secret: [UInt8]
+        public var secret: [UInt8]
     }
 
     /// **parse 前に size で拒否する**。長さ宣言と実長の不一致も拒否（切り詰めを黙って通さない）。

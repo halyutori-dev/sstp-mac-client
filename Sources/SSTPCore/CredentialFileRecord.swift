@@ -72,7 +72,7 @@ public enum CredentialFileRecord {
         guard bytes.count <= maxBytes else {
             throw CredentialFileError.tooLarge(path: path, bytes: bytes.count)
         }
-        let decoded: ProviderMessage.Decoded
+        var decoded: ProviderMessage.Decoded
         do {
             decoded = try ProviderMessage.decode(bytes)
         } catch {
@@ -80,6 +80,9 @@ public enum CredentialFileRecord {
             //   ファイルの先頭バイトなので、生パスワードを置かれていたら漏れる。
             throw CredentialFileError.malformed(path: path, why: Self.caseName(of: error))
         }
+        // The returned tuple owns its copy; clear this parser-local copy on
+        // both success and validation failure. XPC/OS copies are out of scope.
+        defer { for i in decoded.secret.indices { decoded.secret[i] = 0 } }
         guard decoded.kind == .credential else {
             // kind は列挙なので値そのものではない（秘密ではない）。
             throw CredentialFileError.malformed(path: path, why: "wrongKind")

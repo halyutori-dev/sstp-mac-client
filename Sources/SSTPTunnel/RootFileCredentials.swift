@@ -14,7 +14,7 @@
 // ★ 秘密の扱い: 読んだバイトは `InMemoryCredential` に渡してそこでゼロ消去する。
 //   ログに出すのは path / 成否 / errno / 長さだけ。値は 1 バイトも出さない。
 //
-// ★ 権限の確認: 0600 root:wheel でないファイルは**使わない**。
+// ★ 権限の確認: 0600 root:wheel かつ extended ACL なしのファイルだけを**使う**。
 //   「読めた」を「安全だった」と読み替えない — 誰でも書けるファイルから
 //   資格情報を受け取ったら、それは資格情報の注入経路になる。
 
@@ -60,7 +60,24 @@ enum RootFileCredentials {
         // ── ★ 検査は **open した fd に対して** 行う（stat してから open すると、
         //   その間に差し替えられる = TOCTOU）。`O_NOFOLLOW` で symlink 経由の
         //   すり替えも塞ぐ。`O_CLOEXEC` は子プロセスへ漏らさないため。
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let parentPath = (path as NSString).deletingLastPathComponent
+        let leaf = (path as NSString).lastPathComponent
+        let parentFD = open(parentPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parentFD >= 0 else { return .failure(.unreadable(path: path, errno: errno)) }
+        defer { _ = close(parentFD) }
+        var parent = stat()
+        guard let wheel = ExtendedACL.wheelGID() else {
+            return .failure(.wrongPermissions(path: path, mode: "parent", owner: Int(parent.st_uid)))
+        }
+        guard fstat(parentFD, &parent) == 0,
+              (parent.st_mode & S_IFMT) == S_IFDIR,
+              parent.st_uid == 0,
+              parent.st_gid == wheel,
+              (parent.st_mode & 0o022) == 0,
+              ExtendedACL.hasNoEntries(fd: parentFD) else {
+            return .failure(.wrongPermissions(path: path, mode: "parent", owner: Int(parent.st_uid)))
+        }
+        let fd = openat(parentFD, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return .failure(.unreadable(path: path, errno: errno)) }
         defer { close(fd) }
 
@@ -75,32 +92,48 @@ enum RootFileCredentials {
         }
         let mode = st.st_mode & 0o777
         let owner = Int(st.st_uid)
-        guard mode == 0o600, owner == 0 else {
+        guard let wheel = ExtendedACL.wheelGID(), mode == 0o600, owner == 0,
+              st.st_gid == wheel else {
             return .failure(.wrongPermissions(path: path,
                                               mode: String(mode, radix: 8),
                                               owner: owner))
         }
+        // mode 0600 does not remove inherited macOS extended ACL entries.
+        // Query the already-open fd; unsupported or ambiguous ACL results fail closed.
+        guard ExtendedACL.hasNoEntries(fd: fd) else {
+            return .failure(.wrongPermissions(path: path, mode: "acl", owner: owner))
+        }
 
         // 上限まで読む。上限を超える入力は parse 前に拒否する。
         var buffer = [UInt8](repeating: 0, count: CredentialFileRecord.maxBytes + 1)
-        let n = buffer.withUnsafeMutableBytes { raw -> Int in
-            read(fd, raw.baseAddress, raw.count)
+        defer { for i in buffer.indices { buffer[i] = 0 } }
+        var n = 0
+        var failed = false
+        buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { failed = true; return }
+            while n < raw.count {
+                let got = read(fd, base.advanced(by: n), raw.count - n)
+                if got < 0, errno == EINTR { continue }
+                if got < 0 { failed = true; return }
+                if got == 0 { return }
+                n += got
+            }
         }
-        guard n >= 0 else { return .failure(.unreadable(path: path, errno: errno)) }
+        guard !failed else { return .failure(.unreadable(path: path, errno: errno)) }
         guard n > 0 else { return .failure(.empty(path: path)) }
         guard n <= CredentialFileRecord.maxBytes else {
-            for i in buffer.indices { buffer[i] = 0 }
             return .failure(.tooLarge(path: path, bytes: n))
         }
         var bytes = Array(buffer[0..<n])
-        // 読み取りバッファはここでゼロ消去する（秘密が載っている）。
-        for i in buffer.indices { buffer[i] = 0 }
 
         defer { for i in bytes.indices { bytes[i] = 0 } }
         do {
-            let (user, secret) = try CredentialFileRecord.decode(bytes, path: path,
-                                                                 expectedUsername: expectedUsername)
-            // InMemoryCredential が所有し、deinit でゼロ消去する。
+            let (user, decodedSecret) = try CredentialFileRecord.decode(
+                bytes, path: path, expectedUsername: expectedUsername)
+            // 渡す際の COW copy は InMemoryCredential 側が所有する。呼び出し側の
+            // mutable copy はここで必ず消去する（OS/XPC 側のコピーは管理対象外）。
+            var secret = decodedSecret
+            defer { for i in secret.indices { secret[i] = 0 } }
             return .success(InMemoryCredential(username: user, bytes: secret))
         } catch let e as CredentialFileError {
             return .failure(e)

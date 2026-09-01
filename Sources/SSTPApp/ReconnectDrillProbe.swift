@@ -9,7 +9,7 @@
 //       しかもシェルは rc=0 を返しうるので、殺せていないことに気づかない。
 //     * サーバ側を落とす手段は、この live endpoint には無い。
 //     * ローカルの Docker オラクルは落とせるが、拡張がそこへ繋ぐには
-//       オラクルの資格情報を **System キーチェーン**に入れる必要があり、それは root。
+//       オラクルの資格情報を root 専用ファイルへ用意する必要がある。
 //
 //   ⇒ ここでは `TunnelController.disconnect()` を**直接**呼ぶ。
 //     `SessionCoordinator.disconnect()` を通らないので `userRequestedStop` は立たず、

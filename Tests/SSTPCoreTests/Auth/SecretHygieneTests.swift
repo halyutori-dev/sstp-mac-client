@@ -107,7 +107,7 @@ final class SecretHygieneTests: XCTestCase {
 
     func testNTHashDiagnosticsNeverContainTheSecret() {
         let h = productionNTHash(Self.sentinel)
-        // NTHash は「秘密ではない中間値」だが、平文が混ざっていないことは pin する。
+        // NTHash は credential-equivalent な派生秘密だが、平文が混ざっていないことは pin する。
         for dumped in [String(describing: h), String(reflecting: h)] {
             XCTAssertFalse(dumped.contains(Self.sentinel), "NTHash の出力に平文が出た: \(dumped)")
             XCTAssertFalse(dumped.contains("SENTINEL"), "NTHash の出力に平文の断片が出た: \(dumped)")

@@ -85,15 +85,25 @@ run_case fenced_example_verdict    2 $'```\nVERDICT: DENIED\n```\nVERDICT: READA
 
 # ── 実際にチェックインされている記録が、ゲートから見て曖昧でないこと ────────────
 #   doc の散文が `VERDICT:` / `RESOLUTION:` を増やすと記録不正 (rc=2) になる。
-#   「出荷を止めている理由が INCONCLUSIVE であること」を rc で固定して、
-#   記録不正 (2) と判定による停止 (1) の取り違えを防ぐ。
+#   期待値は記録の directive の組み合わせから導出し、ゲートの実測値と照合する。
+#   これにより、解決済みの READABLE (rc=0) も、判定による停止 (rc=1) も、
+#   記録不正 (rc=2) も、期待値を固定せず検査できる。
+EXPECTED_RC=1
+if LC_ALL=C grep -qE '^[[:space:]]*VERDICT: DENIED$' \
+   "$REPO/docs/security-measurements.md" \
+   || { LC_ALL=C grep -qE '^[[:space:]]*VERDICT: READABLE$' \
+          "$REPO/docs/security-measurements.md" \
+        && LC_ALL=C grep -qE '^[[:space:]]*RESOLUTION: RESOLVED$' \
+          "$REPO/docs/security-measurements.md"; }; then
+  EXPECTED_RC=0
+fi
 bash "$GATE" "$REPO/docs/security-measurements.md" >/dev/null 2>&1
 RC=$?
-if [ "$RC" -eq 1 ]; then
-  echo "PASS checked-in record: 判定による停止 (rc=1)。記録自体は曖昧でない"
+if [ "$RC" -eq "$EXPECTED_RC" ]; then
+  echo "PASS checked-in record: ゲート rc=${RC}（記録から導出した期待値）"
 else
-  echo "FAIL checked-in record: rc=${RC}（1 を期待）。rc=2 なら doc の散文が"
-  echo "     VERDICT:/RESOLUTION: を増やして記録不正になっている"
+  echo "FAIL checked-in record: rc=${RC}（記録から導出した期待値=${EXPECTED_RC}）"
+  echo "     directive の組み合わせとゲート結果が一致していない"
   FAILED=$((FAILED + 1))
 fi
 

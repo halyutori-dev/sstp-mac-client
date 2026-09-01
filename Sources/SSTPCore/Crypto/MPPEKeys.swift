@@ -29,10 +29,12 @@ public enum MPPE {
     public static func getMasterKey(passwordHashHash: [UInt8], ntResponse: [UInt8]) -> [UInt8] {
         precondition(passwordHashHash.count == 16 && ntResponse.count == 24)
         var data = Data()
+        defer { zeroize(&data) }
         data.append(contentsOf: passwordHashHash)
         data.append(contentsOf: ntResponse)
         data.append(contentsOf: masterKeyMagic1)
-        let digest = Array(Insecure.SHA1.hash(data: data)) // 20 bytes
+        var digest = Array(Insecure.SHA1.hash(data: data)) // 20 bytes
+        defer { zeroize(&digest) }
         return Array(digest.prefix(16))
     }
 
@@ -80,11 +82,13 @@ public enum MPPE {
             magic = isServer ? magic2 : magic3
         }
         var data = Data()
+        defer { zeroize(&data) }
         data.append(contentsOf: masterKey)
         data.append(contentsOf: shsPad1)
         data.append(contentsOf: magic)
         data.append(contentsOf: shsPad2)
-        let digest = Array(Insecure.SHA1.hash(data: data)) // 20 bytes
+        var digest = Array(Insecure.SHA1.hash(data: data)) // 20 bytes
+        defer { zeroize(&digest) }
         precondition(sessionKeyLength <= 20)
         return Array(digest.prefix(sessionKeyLength))
     }
@@ -109,16 +113,31 @@ public enum MPPE {
     /// `sstp-chap.c` (GPL-2.0-or-later) is used ONLY as a read-only output oracle.
     ///
     /// W1-7a: takes the 16-byte `NTHash`, never a `String` password. The
-    /// password→NTHash step is the single secret boundary
-    /// (`MSCHAPv2.ntPasswordHash`); everything from here down is
-    /// non-secret intermediate material.
+    /// password→NTHash step is the single plaintext boundary
+    /// (`MSCHAPv2.ntPasswordHash`); every value here is still a
+    /// credential-equivalent derived secret and is wiped when locally owned.
+    /// Returned keys belong to the caller and are not wiped here. Copies made
+    /// by CryptoKit or other APIs are outside this function's control.
     public static func getMppeKeys(
         ntHash: NTHash, ntResponse: [UInt8], isServer: Bool
     ) -> (sendKey: [UInt8], recvKey: [UInt8]) {
-        let passwordHashHash = MSCHAPv2.hashNtPasswordHash(ntHash)
-        let masterKey = getMasterKey(passwordHashHash: passwordHashHash, ntResponse: ntResponse)
+        var passwordHashHash = MSCHAPv2.hashNtPasswordHash(ntHash)
+        defer { zeroize(&passwordHashHash) }
+        var masterKey = getMasterKey(passwordHashHash: passwordHashHash, ntResponse: ntResponse)
+        defer { zeroize(&masterKey) }
         let sendKey = getAsymmetricStartKey(masterKey: masterKey, sessionKeyLength: 16, isSend: true, isServer: isServer)
         let recvKey = getAsymmetricStartKey(masterKey: masterKey, sessionKeyLength: 16, isSend: false, isServer: isServer)
         return (sendKey, recvKey)
+    }
+
+    /// Best-effort clearing for mutable local copies. Swift/CryptoKit may make
+    /// additional copies; this helper deliberately does not claim to clear
+    /// caller-owned inputs or returned values.
+    private static func zeroize(_ data: inout Data) {
+        data.resetBytes(in: data.startIndex..<data.endIndex)
+    }
+
+    private static func zeroize(_ bytes: inout [UInt8]) {
+        for i in bytes.indices { bytes[i] = 0 }
     }
 }

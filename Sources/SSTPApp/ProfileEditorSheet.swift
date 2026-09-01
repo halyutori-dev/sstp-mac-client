@@ -4,14 +4,13 @@
 //   * ホスト・ポート・ユーザー・認証名を 1 つのプロファイルとして保存する。
 //   * 画面（一覧）に出すのは **接続名と接続先だけ**。ホストと SNI を両方並べない。
 //     ⇒ SNI はここ（編集シート）の「詳細」にだけ置く。IP 直打ちのときしか要らない。
-//   * 「資格情報は System キーチェーンに置きます（一度だけ）」の常設の説明文は削除し、
-//     **プロファイルを登録するときにダイアログで確認する**。
+//   * 資格情報の経路を常設の説明文で固定せず、**プロファイルを登録するときに
+//     選択中の経路をダイアログで確認する**。
 //     ⇒ このシートは 2 ページ構成。保存を押すと資格情報の確認ページへ進み、
 //       そこで確認してから初めて保存が確定する。
 //
-// ★ パスワードはこのシートでは受け取らない。受け取れないからではなく、
-//   **受け取っても置く場所が無い**（拡張は root で System キーチェーンを読み、
-//   アプリはサンドボックス下の非 root なのでそこに書けない）。入力欄を出すのは嘘になる。
+// ★ パスワードはこのシートでは受け取らない。経路ごとに保管・運搬の場所が違うため、
+//   この画面では選択中の経路に対応した安全な登録方法だけを案内する。
 
 import AppKit
 import SSTPCore
@@ -203,6 +202,8 @@ struct ProfileEditorSheet: View {
 
     @ViewBuilder
     private func credentialConfirmation(_ profile: ConnectionProfile?) -> some View {
+        let strategy = CredentialStrategyStore.current
+
         VStack(alignment: .leading, spacing: 14) {
             Label("資格情報の登録が必要です", systemImage: "key.fill")
                 .font(.headline)
@@ -211,9 +212,7 @@ struct ProfileEditorSheet: View {
             //   SwiftUI の `Text` が Markdown を解釈するのは**コンパイル時の文字列
             //   リテラル**のときだけで、`+` で連結した実行時の String では
             //   記号がそのまま描かれる（実測: 画面に `**System キーチェーン**` と出た）。
-            Text("パスワードは macOS の System キーチェーンに置きます（この接続先に対して"
-                 + "一度だけ）。この App からは書き込めません — トンネルを動かすシステム拡張は"
-                 + "root で動き、App はサンドボックス下の非 root だからです。")
+            Text(CredentialSetupInstructions.explanation(for: strategy))
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -223,7 +222,8 @@ struct ProfileEditorSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(alignment: .top, spacing: 8) {
-                Text(command(for: profile))
+                Text(CredentialSetupInstructions.command(
+                    for: strategy, profile: profile, toolPath: CredentialToolLocation.displayPath))
                     .font(.system(.footnote, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(8)
@@ -232,7 +232,10 @@ struct ProfileEditorSheet: View {
                         .fill(Color.primary.opacity(0.06)))
                 Button(copied ? "コピーしました" : "コピー") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(command(for: profile), forType: .string)
+                    NSPasteboard.general.setString(
+                        CredentialSetupInstructions.command(
+                            for: strategy, profile: profile, toolPath: CredentialToolLocation.displayPath),
+                        forType: .string)
                     copied = true
                 }
                 .disabled(profile == nil)
@@ -264,11 +267,6 @@ struct ProfileEditorSheet: View {
         .padding(20)
     }
 
-    private func command(for profile: ConnectionProfile?) -> String {
-        let user = profile?.username ?? ""
-        return "sudo \(CredentialToolLocation.displayPath) --install --user \(user)"
-    }
-
     // MARK: - 部品
 
     private func labelled<Content: View>(_ title: String,
@@ -279,6 +277,72 @@ struct ProfileEditorSheet: View {
                 .frame(width: 72, alignment: .trailing)
             content()
             Spacer(minLength: 0)
+        }
+    }
+}
+
+/// 資格情報の登録案内を、確認ページと接続ログで同じ選択から組み立てる。
+///
+/// パスワードそのものはここへ渡さない。表示するコマンドはどの経路でも秘密を
+/// argv に含めず、ユーザー名は POSIX shell の単一引用符で囲む。
+enum CredentialSetupInstructions {
+
+    static func explanation(for strategy: CredentialStrategy) -> String {
+        switch strategy {
+        case .systemKeychain:
+            return "System キーチェーン経路は無効です。root 専用ファイルを使用してください。"
+        case .rootFile:
+            return "パスワードは root 専用の 0600 ファイルに置きます（この接続先に対して一度だけ）。"
+                + "トンネルを動かすシステム拡張が読み取ります。保存時の暗号化はなく、FileVault が"
+                + "ディスク全体を守ります。"
+        case .appSupplied:
+            return "接続時のアプリからの資格情報受け渡しは v22 では無効です。"
+        }
+    }
+
+    static func logLine(for strategy: CredentialStrategy) -> String {
+        switch strategy {
+        case .systemKeychain:
+            return "System キーチェーン経路は無効です。"
+        case .rootFile:
+            return "資格情報は root 専用ファイルから拡張が読みます。"
+        case .appSupplied:
+            return "接続時のアプリからの資格情報受け渡しは v22 では無効です。"
+        }
+    }
+
+    static func command(for strategy: CredentialStrategy,
+                        profile: ConnectionProfile?,
+                        toolPath: String) -> String {
+        let username = shellQuote(profile?.username ?? "")
+        switch strategy {
+        case .systemKeychain:
+            return "（無効な資格情報経路）"
+        case .rootFile:
+            return "sudo \(safeExecutable(toolPath)) --install-file --user \(username)"
+        case .appSupplied:
+            return "（v22では無効な資格情報経路）"
+        }
+    }
+
+    /// POSIX shell の単一引用符。`'` は引用を閉じ、エスケープして再開する。
+    /// 改行や shell メタ文字を含むユーザー名も、1 個の引数として解釈される。
+    static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func safeExecutable(_ value: String) -> String {
+        safeWord(value) ? value : shellQuote(value)
+    }
+
+    private static func safeWord(_ value: String) -> Bool {
+        !value.isEmpty && value.unicodeScalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 0x2D, 0x2E, 0x2F, 0x30...0x39, 0x41...0x5A, 0x5F, 0x61...0x7A:
+                return true
+            default:
+                return false
+            }
         }
     }
 }

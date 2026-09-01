@@ -9,7 +9,8 @@
 //       unit/ppp/auth/ChapField.kt:8-28
 //
 // 秘密の扱い（W1-7a）: `init` で `CredentialProvider.withSecret` を**ちょうど 1 回**呼び、
-// 直後に `MSCHAPv2.ntPasswordHash` で 16 バイトの `NTHash` に落とす。以降パスワードは存在しない。
+// 直後に `MSCHAPv2.ntPasswordHash` で 16 バイトの credential-equivalent な `NTHash` に落とす。
+// 平文パスワードは以降存在しないが、派生値もセッション終了時まで保護対象である。
 //
 // リレーへの態度（CONTEXT §4.1 / §0）: 外側 TLS はリレーが終端するので、
 // **Success の Authenticator Response を検証することがサーバ認証の全て**。ここを省くと
@@ -17,7 +18,7 @@
 
 import Foundation
 
-public struct MSCHAPv2Authenticator: Authenticator {
+public struct MSCHAPv2Authenticator: Authenticator, SensitiveStateClearable {
     public let pppProtocol: PPPProtocol = .chap
 
     /// MS-CHAPv2 の CHAP algorithm 値（LCP の Authentication-Protocol オプションで交渉される）。
@@ -25,24 +26,30 @@ public struct MSCHAPv2Authenticator: Authenticator {
     /// 出典は PPPCHAPAlgorithm（seam）。ここでは再定義せず転送する。
     public static let chapAlgorithm: UInt8 = PPPCHAPAlgorithm.msCHAPv2
 
-    private let userNameBytes: [UInt8]
-    private let ntHash: NTHash
+    private var userNameBytes: [UInt8]
+    private var ntHash: NTHash
     private let random: any RandomSource
 
     /// Challenge を受けて初めて確定する状態。`nil` のうちは Success/Failure を受理しない。
     private var pending: Pending?
 
     private struct Pending {
-        let identifier: UInt8
-        let authenticatorChallenge: [UInt8]
-        let peerChallenge: [UInt8]
-        let ntResponse: [UInt8]
+        var identifier: UInt8
+        var authenticatorChallenge: [UInt8]
+        var peerChallenge: [UInt8]
+        var ntResponse: [UInt8]
+
+        mutating func zeroize() {
+            for i in authenticatorChallenge.indices { authenticatorChallenge[i] = 0 }
+            for i in peerChallenge.indices { peerChallenge[i] = 0 }
+            for i in ntResponse.indices { ntResponse[i] = 0 }
+        }
     }
 
     public init(credentials: any CredentialProvider, random: any RandomSource) throws(AuthFailure) {
         self.userNameBytes = Array(credentials.username.utf8)
         self.random = random
-        // 秘密に触るのはこの 1 回だけ。以降は NTHash（非秘密の中間値）で回す。
+        // 秘密に触るのはこの 1 回だけ。以降は credential-equivalent な NTHash で回す。
         do {
             self.ntHash = try credentials.withSecret { (secret: borrowing SecretBytes) -> NTHash in
                 MSCHAPv2.ntPasswordHash(secret)
@@ -63,19 +70,20 @@ public struct MSCHAPv2Authenticator: Authenticator {
         case Code.challenge:
             return try handleChallenge(identifier: frame.identifier, body: frame.body)
         case Code.success:
-            guard let pending else {
+            guard self.pending != nil else {
                 // 検証材料が無い状態の Success は受理しない（fail-closed）。
                 throw .malformedFrame(reason: "Challenge の前に Success が来た")
             }
-            guard frame.identifier == pending.identifier else { return .ignore }
-            return try handleSuccess(pending: pending, body: frame.body)
+            guard self.pending?.identifier == frame.identifier else { return .ignore }
+            return try handleSuccess(body: frame.body)
         case Code.failure:
-            guard let pending, frame.identifier == pending.identifier else {
-                if pending == nil {
-                    throw .malformedFrame(reason: "Challenge の前に Failure が来た")
-                }
-                return .ignore
+            guard self.pending != nil else {
+                throw .malformedFrame(reason: "Challenge の前に Failure が来た")
             }
+            guard self.pending?.identifier == frame.identifier else { return .ignore }
+            guard var spent = self.pending else { return .ignore }
+            self.pending = nil
+            spent.zeroize()
             throw Self.classifyFailure(body: frame.body)
         case Code.response:
             // クライアントが Response を受けることはない（サーバ役は実装しない）。
@@ -88,6 +96,11 @@ public struct MSCHAPv2Authenticator: Authenticator {
     // MARK: - Challenge → Response（RFC 2759 §4 / §8.1）
 
     private mutating func handleChallenge(identifier: UInt8, body: [UInt8]) throws(AuthFailure) -> AuthStep {
+        // Do not leave a prior challenge's response alive while replacing it.
+        if var previous = pending {
+            self.pending = nil
+            previous.zeroize()
+        }
         // RFC 1994 §4.1: value-size(1) | value | name
         guard let valueSize = body.first else {
             throw .malformedFrame(reason: "Challenge に value-size が無い")
@@ -102,11 +115,12 @@ public struct MSCHAPv2Authenticator: Authenticator {
         // name（サーバ名）は診断用途しかないので読み捨てる。
 
         let peerChallenge = try random.randomBytes(16)
-        let ntResponse = MSCHAPv2.generateNTResponse(
+        var ntResponse = MSCHAPv2.generateNTResponse(
             authenticatorChallenge: authenticatorChallenge,
             peerChallenge: peerChallenge,
             userName: userNameBytes,
             ntHash: ntHash)
+        defer { for i in ntResponse.indices { ntResponse[i] = 0 } }
 
         // RFC 2759 §4: Peer-Challenge[16] | Reserved[8]=0 | NT-Response[24] | Flags[1]=0
         var value = [UInt8]()
@@ -133,7 +147,14 @@ public struct MSCHAPv2Authenticator: Authenticator {
 
     // MARK: - ★ Success → サーバ Authenticator Response の検証（RFC 2759 §5 / §8.7）★
 
-    private func handleSuccess(pending: Pending, body: [UInt8]) throws(AuthFailure) -> AuthStep {
+    private mutating func handleSuccess(body: [UInt8]) throws(AuthFailure) -> AuthStep {
+        // Drop the stored copy before mutating the local copy, otherwise
+        // copy-on-write could leave the old response uncleared.
+        guard var pending = self.pending else {
+            throw .malformedFrame(reason: "Challenge の前に Success が来た")
+        }
+        self.pending = nil
+        defer { pending.zeroize() }
         let received = try Self.extractAuthenticatorResponse(body)
         let expected = AuthenticatorResponse(computed: MSCHAPv2.generateAuthenticatorResponse(
             ntHash: ntHash,
@@ -145,9 +166,16 @@ public struct MSCHAPv2Authenticator: Authenticator {
         // 唯一の比較経路。定数時間。一致しなければ**必ず中断**する。
         guard received.matches(expected) else { throw .serverAuthenticatorMismatch }
 
-        let keys = MPPE.getMppeKeys(ntHash: ntHash, ntResponse: pending.ntResponse, isServer: false)
-        return .succeeded(AuthSuccess(
-            mppeKeys: MPPEKeyPair(sendKey: keys.sendKey, recvKey: keys.recvKey)))
+        var keys = MPPE.getMppeKeys(ntHash: ntHash, ntResponse: pending.ntResponse, isServer: false)
+        // MPPEKeyPair takes ownership of the returned key values. Clear the
+        // temporary tuple after that copy; copy-on-write keeps the returned
+        // pair intact while its former local storage is scrubbed best-effort.
+        defer {
+            Self.zeroize(&keys.sendKey)
+            Self.zeroize(&keys.recvKey)
+        }
+        let keyPair = MPPEKeyPair(sendKey: keys.sendKey, recvKey: keys.recvKey)
+        return .succeeded(AuthSuccess(mppeKeys: keyPair))
     }
 
     /// RFC 2759 §5: Success の message は空白区切りのフィールド列で、`S=<40 hex>` を含む。
@@ -193,6 +221,21 @@ public struct MSCHAPv2Authenticator: Authenticator {
     /// 診断用。ユーザー名の中身も challenge の値も出さない。
     public func redactedSummary() -> String {
         "MSCHAPv2(user.len=\(userNameBytes.count), pending=\(pending != nil))"
+    }
+
+    mutating func clearSensitiveState() {
+        ntHash.zeroize()
+        for i in userNameBytes.indices { userNameBytes[i] = 0 }
+        if var pending = self.pending {
+            self.pending = nil
+            pending.zeroize()
+        }
+    }
+
+    private static func zeroize(_ bytes: inout [UInt8]) {
+        for index in bytes.indices {
+            bytes[index] = 0
+        }
     }
 }
 

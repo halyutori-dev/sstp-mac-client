@@ -14,12 +14,25 @@ import Foundation
 /// RFC 3079 の MasterSendKey / MasterReceiveKey（各 16 バイト）。
 /// これ自体は秘密材料だが、パスワードではない（W1-9 が HLAK を作るのに使う）。
 public struct MPPEKeyPair: Sendable, Equatable {
-    public let sendKey: [UInt8]
-    public let recvKey: [UInt8]
+    // These are credential-derived secrets, not ordinary protocol metadata.
+    // Keep mutable local storage so the owning session can erase it when the
+    // last protocol use is complete. Copies made by crypto/framework APIs are
+    // outside this type's ability to erase and are not claimed to be cleared.
+    private var sendStorage: [UInt8]
+    private var recvStorage: [UInt8]
+
+    public var sendKey: [UInt8] { sendStorage }
+    public var recvKey: [UInt8] { recvStorage }
+
     public init(sendKey: [UInt8], recvKey: [UInt8]) {
         precondition(sendKey.count == 16 && recvKey.count == 16, "MPPE 鍵は各 16 バイト")
-        self.sendKey = sendKey
-        self.recvKey = recvKey
+        self.sendStorage = sendKey
+        self.recvStorage = recvKey
+    }
+
+    mutating func zeroize() {
+        for i in sendStorage.indices { sendStorage[i] = 0 }
+        for i in recvStorage.indices { recvStorage[i] = 0 }
     }
 }
 
@@ -76,6 +89,12 @@ public protocol Authenticator {
     mutating func start() throws(AuthFailure) -> AuthStep?
     /// 受信した PPP ペイロード（封筒を外した後）を 1 つ処理する。
     mutating func receive(_ payload: [UInt8]) throws(AuthFailure) -> AuthStep
+}
+
+/// Internal lifecycle hook for authenticators that retain derived credential
+/// material. It is intentionally not part of the public protocol surface.
+protocol SensitiveStateClearable: Authenticator {
+    mutating func clearSensitiveState()
 }
 
 // MARK: - 共通のフレームヘッダ読み取り

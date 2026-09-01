@@ -21,7 +21,7 @@ public enum MSCHAPv2 {
     ///
     /// **W1-7a: this is the ONE AND ONLY function in `Sources/` that touches a
     /// secret directly.** Everything downstream works from the 16-byte
-    /// `NTHash`, which is a non-secret intermediate. A Swift `String` is
+    /// `NTHash`, which is a credential-equivalent derived secret. A Swift `String` is
     /// heap-allocated and cannot be reliably zeroed, so no password ever
     /// crosses this boundary as a `String`; `SecretBytes.withUTF16LEBytes`
     /// wipes its temporary buffer on the way out.
@@ -31,14 +31,18 @@ public enum MSCHAPv2 {
     /// not by a source grep (a grep is defeated by renaming the label).
     public static func ntPasswordHash(_ secret: borrowing SecretBytes) -> NTHash {
         NTHash(secret.withUTF16LEBytes { utf16le in
-            MD4.hash(Array(utf16le.bindMemory(to: UInt8.self)))
+            var encoded = Array(utf16le.bindMemory(to: UInt8.self))
+            defer { zeroize(&encoded) }
+            return MD4.hash(encoded)
         })
     }
 
     /// HashNtPasswordHash: MD4 over the 16-byte PasswordHash.
     /// Returns PasswordHashHash, the input to RFC 3079 key derivation.
     public static func hashNtPasswordHash(_ ntHash: NTHash) -> [UInt8] {
-        MD4.hash(ntHash.bytes)
+        var bytes = ntHash.bytes
+        defer { zeroize(&bytes) }
+        return MD4.hash(bytes)
     }
 
     // MARK: - §8.2 ChallengeHash
@@ -64,11 +68,16 @@ public enum MSCHAPv2 {
     public static func challengeResponse(challenge: [UInt8], ntHash: NTHash) -> [UInt8] {
         precondition(challenge.count == 8)
         var zPasswordHash = ntHash.bytes
-        zPasswordHash.append(contentsOf: [UInt8](repeating: 0, count: 5)) // 16 -> 21
+        defer { zeroize(&zPasswordHash) }
+        var padding = [UInt8](repeating: 0, count: 5)
+        defer { zeroize(&padding) }
+        zPasswordHash.append(contentsOf: padding) // 16 -> 21
         var response = [UInt8]()
         for chunkStart in stride(from: 0, to: 21, by: 7) {
-            let sevenRaw = Array(zPasswordHash[chunkStart..<(chunkStart + 7)])
-            let key8 = DES.parityAdjust(sevenRaw)
+            var sevenRaw = Array(zPasswordHash[chunkStart..<(chunkStart + 7)])
+            defer { zeroize(&sevenRaw) }
+            var key8 = DES.parityAdjust(sevenRaw)
+            defer { zeroize(&key8) }
             response.append(contentsOf: DES.encryptBlock(key: key8, block: challenge))
         }
         return response
@@ -108,24 +117,31 @@ public enum MSCHAPv2 {
         authenticatorChallenge: [UInt8], userName: [UInt8]
     ) -> String {
         precondition(ntResponse.count == 24)
-        let passwordHashHash = hashNtPasswordHash(ntHash)
+        var passwordHashHash = hashNtPasswordHash(ntHash)
+        defer { zeroize(&passwordHashHash) }
 
         var d1 = Data()
+        defer { zeroize(&d1) }
         d1.append(contentsOf: passwordHashHash)
         d1.append(contentsOf: ntResponse)
         d1.append(contentsOf: magic1)
-        let digest1 = Array(Insecure.SHA1.hash(data: d1)) // 20 bytes
+        var digest1 = Array(Insecure.SHA1.hash(data: d1)) // 20 bytes
+        defer { zeroize(&digest1) }
 
         let challenge = challengeHash(
             peerChallenge: peerChallenge, authenticatorChallenge: authenticatorChallenge, userName: userName)
 
         var d2 = Data()
+        defer { zeroize(&d2) }
         d2.append(contentsOf: digest1)
         d2.append(contentsOf: challenge)
         d2.append(contentsOf: magic2)
-        let digest2 = Array(Insecure.SHA1.hash(data: d2)) // 20 bytes
+        var digest2 = Array(Insecure.SHA1.hash(data: d2)) // 20 bytes
+        defer { zeroize(&digest2) }
 
         let hex = digest2.map { String(format: "%02X", $0) }.joined()
+        // `hex` is the RFC authenticator response returned to the caller and
+        // sent on the wire; its lifetime is caller-owned and cannot be wiped here.
         return "S=" + hex
     }
 
@@ -135,4 +151,15 @@ public enum MSCHAPv2 {
     // `SecretBytes.withUTF16LEBytes` (Seam.swift), which zeroes its scratch
     // buffer; `SecretHygieneTests` pins that encoding THROUGH `ntPasswordHash`
     // rather than against a copy of the conversion.
+
+    /// Best-effort clearing for local mutable copies. Inputs remain caller-owned,
+    /// and returned hashes/responses remain caller- or wire-owned. Copies made
+    /// inside MD4/DES/CryptoKit are outside this type's ability to erase.
+    private static func zeroize(_ bytes: inout [UInt8]) {
+        for i in bytes.indices { bytes[i] = 0 }
+    }
+
+    private static func zeroize(_ data: inout Data) {
+        data.resetBytes(in: data.startIndex..<data.endIndex)
+    }
 }

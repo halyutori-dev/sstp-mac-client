@@ -119,18 +119,15 @@ struct SettingsView: View {
 
     /// 資格情報の経路の選択。
     ///
-    /// ★ なぜ画面に出すか: M1 の実測で「System キーチェーンはこの Mac の全 OS
-    ///   ユーザーから読める」ことが確定した。対処案は 2 つあり、**どちらが実機で
-    ///   動くかは probe ビルドでは測れない**（notarize されていない拡張は有効化
-    ///   できない。実測 2026-08-31）。だから両方を出荷版に入れ、ここで切り替えて
-    ///   比べられるようにしてある。
+    /// ★ System キーチェーンは全 OS ユーザーから読め、appSupplied の provider-message
+    ///   は実機で届かなかったため、v22 の production 選択肢は rootFile だけに固定する。
     @ViewBuilder
     private var credentialStrategySection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("パスワードの保管場所").font(.headline)
 
             Picker("経路", selection: $strategy) {
-                ForEach(CredentialStrategy.allCases, id: \.self) { s in
+                ForEach(CredentialStrategy.availableCases, id: \.self) { s in
                     Text(s.displayName).tag(s)
                 }
             }
@@ -158,13 +155,6 @@ struct SettingsView: View {
                 if strategy == .rootFile {
                     Label("保存時の暗号化はありません（FileVault が全体を守ります）。"
                           + "設定はターミナルから: sudo sstpcred --install-file --user <名前>",
-                          systemImage: "info.circle")
-                        .foregroundStyle(.secondary)
-                }
-                if strategy == .appSupplied {
-                    Label("パスワードはあなたのログインキーチェーンから読みます。"
-                          + "設定はターミナルから: security add-generic-password "
-                          + "-a <名前> -s sstp-live -w",
                           systemImage: "info.circle")
                         .foregroundStyle(.secondary)
                 }

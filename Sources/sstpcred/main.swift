@@ -17,9 +17,16 @@
 import Foundation
 import Security
 import SSTPCore
+import Darwin
 
 let service = "com.ratrun.sstpclient.vpn"
 let systemKeychainPath = "/Library/Keychains/System.keychain"
+
+/* RootCredentialFileStore owns the file publish/read/remove implementation. */
+func installCredentialFile(path: String, username: String, secret: [UInt8]) throws {
+    try RootCredentialFileStore().install(path: path, username: username, secret: secret)
+}
+
 
 func die(_ message: String, _ code: Int32 = 1) -> Never {
     FileHandle.standardError.write(Data(("ERROR " + message + "\n").utf8))
@@ -174,7 +181,17 @@ case "--probe-credential-paths":
         let dir = (path as NSString).deletingLastPathComponent
         do {
             try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
+                                                    attributes: [.posixPermissions: 0o700,
+                                                                 .ownerAccountID: 0,
+                                                                 .groupOwnerAccountID: ExtendedACL.wheelGID() ?? 0])
+            let attrs = try FileManager.default.attributesOfItem(atPath: dir)
+            let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+            let owner = (attrs[.ownerAccountID] as? NSNumber)?.intValue ?? -1
+            let group = (attrs[.groupOwnerAccountID] as? NSNumber)?.intValue ?? -1
+            guard mode == 0o700, owner == 0, group == Int(ExtendedACL.wheelGID() ?? gid_t.max) else {
+                say("  SKIP \(dir): 親ディレクトリの mode/uid/gid が想定外")
+                continue
+            }
         } catch {
             say("  SKIP dir=\(dir) を作れない: \(error.localizedDescription)")
             continue
@@ -254,9 +271,9 @@ case "--install-file":
         ⚠️  この資格情報は **root 専用ファイル**に置きます。
             置き場所の候補（拡張が読めた最初のものが使われます）:
         \(CredentialFilePaths.candidateDirectories.map { "              \($0)" }.joined(separator: "\n"))
-            ファイル名: \(CredentialFilePaths.credentialFileName)  mode 0600 uid 0
+            ファイル名: \(CredentialFilePaths.credentialFileName)  mode 0600 uid 0 gid wheel extended ACLなし
 
-            非 root からは読めません（POSIX DAC がカーネルで強制します）。
+            root:wheel・0600・親ディレクトリ検査・extended ACL なしを満たす場合だけ、root の読み手が採用します。
             ただし**保存時の暗号化はありません**（平文。FileVault が全体を守りますが、
             バックアップは露出面になります）。docs/limitations.md を参照。
 
@@ -271,66 +288,37 @@ case "--install-file":
         die("パスワードが \(fileSecret.count) バイトしかない。取り違えの可能性が高いので保存しない。", 65)
     }
 
-    var record: [UInt8]
-    do {
-        record = try CredentialFileRecord.encode(username: account, secret: fileSecret)
-    } catch {
-        die("資格情報を組めなかった: \(error)")
-    }
-    defer { for i in record.indices { record[i] = 0 } }
-
     var written: [String] = []
+    guard let wheel = ExtendedACL.wheelGID() else {
+        die("wheel グループを取得できないため保存しない", 1)
+    }
     for dir in CredentialFilePaths.candidateDirectories {
         let path = "\(dir)/\(CredentialFilePaths.credentialFileName)"
         do {
             try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
+                                                    attributes: [.posixPermissions: 0o700,
+                                                                 .ownerAccountID: 0,
+                                                                 .groupOwnerAccountID: wheel])
+            let attrs = try FileManager.default.attributesOfItem(atPath: dir)
+            let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+            let owner = (attrs[.ownerAccountID] as? NSNumber)?.intValue ?? -1
+            let group = (attrs[.groupOwnerAccountID] as? NSNumber)?.intValue ?? -1
+            guard mode == 0o700, owner == 0, group == Int(wheel) else {
+                say("  SKIP \(dir): 親ディレクトリの mode/uid/gid が想定外")
+                continue
+            }
         } catch {
             say("  SKIP \(dir): ディレクトリを作れない（\(error.localizedDescription)）")
             continue
         }
-        let tmp = path + ".tmp"
-        // 0600 で作る。作成時から閉じる。
-        guard FileManager.default.createFile(atPath: tmp, contents: Data(record),
-                                             attributes: [.posixPermissions: 0o600,
-                                                          .ownerAccountID: 0,
-                                                          .groupOwnerAccountID: 0]) else {
-            say("  SKIP \(path): 一時ファイルを作れない")
-            continue
-        }
-        try? FileManager.default.removeItem(atPath: path)
         do {
-            try FileManager.default.moveItem(atPath: tmp, toPath: path)
+            try installCredentialFile(path: path, username: account, secret: fileSecret)
+            say("  OK   \(path) mode=600 uid=0 gid=wheel extended-acl=none secret.len=\(fileSecret.count)")
+            written.append(path)
         } catch {
-            say("  SKIP \(path): rename できない（\(error.localizedDescription)）")
-            try? FileManager.default.removeItem(atPath: tmp)
-            continue
+            // Error descriptions are case names only; never print credential bytes.
+            say("  SKIP \(path): \(error)")
         }
-        // ★ 読み戻して確かめる。権限も中身も。
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        let perm = (attrs?[.posixPermissions] as? NSNumber)?.intValue ?? -1
-        let uid = (attrs?[.ownerAccountID] as? NSNumber)?.intValue ?? -1
-        guard perm == 0o600, uid == 0 else {
-            say("  FAIL \(path): mode=\(String(perm, radix: 8)) uid=\(uid)（0600/0 を期待）")
-            continue
-        }
-        guard var back = FileManager.default.contents(atPath: path).map({ [UInt8]($0) }) else {
-            say("  FAIL \(path): 書いた直後に読み戻せない")
-            continue
-        }
-        defer { for i in back.indices { back[i] = 0 } }
-        do {
-            let (u, s) = try CredentialFileRecord.decode(back, path: path, expectedUsername: account)
-            guard u == account, s.count == fileSecret.count else {
-                say("  FAIL \(path): 読み戻した資格情報が一致しない")
-                continue
-            }
-        } catch {
-            say("  FAIL \(path): 読み戻しの検証に失敗（\(error)）")
-            continue
-        }
-        say("  OK   \(path) mode=600 uid=0 secret.len=\(fileSecret.count)")
-        written.append(path)
     }
 
     guard !written.isEmpty else {
@@ -349,13 +337,22 @@ case "--remove-file":
         die("root で実行してください: sudo \(CommandLine.arguments[0]) --remove-file", 77)
     }
     var removed = 0
+    var failures = 0
+    let store = RootCredentialFileStore()
     for dir in CredentialFilePaths.candidateDirectories {
         let path = "\(dir)/\(CredentialFilePaths.credentialFileName)"
-        if FileManager.default.fileExists(atPath: path) {
-            try? FileManager.default.removeItem(atPath: path)
-            say("  removed \(path)")
+        let result = store.removeArtifacts(at: path)
+        for target in result.removed {
+            say("  removed \(target)")
             removed += 1
         }
+        for target in result.failures {
+            say("  FAIL \(target): 削除または存在確認に失敗")
+            failures += 1
+        }
+    }
+    if failures > 0 {
+        die("資格情報ファイルの削除に失敗した（\(failures) 件）", 1)
     }
     say(removed > 0 ? "資格情報ファイルを削除した（\(removed) 件）" : "資格情報ファイルは無かった")
     exit(0)

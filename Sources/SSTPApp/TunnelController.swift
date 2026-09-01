@@ -13,10 +13,9 @@
 //   どちらも「対象は動いているのに観測器が沈黙する」最悪の壊れ方だった。
 //   重いが、毎回取り直せば黙って壊れない。
 //
-// ★ 資格情報はこのアプリでは**設定できない**。拡張は root で動くので System
-//   キーチェーンを読み、アプリはサンドボックス下の非 root なのでそこに書けない。
-//   導入は `sudo build/sstpcred --install --user <name>` （一度だけ）。
-//   だから接続失敗時に「資格情報が無い」ことを名指しで出せるようにしてある。
+// ★ v22 の production credential lane は root 専用ファイルだけ。旧 System キーチェーン
+//   と実機で成立しなかった appSupplied 値は保存時に root-file へ明示移行し、接続中に
+//   別経路へ暗黙 fallback しない。
 
 import Foundation
 @preconcurrency import NetworkExtension
@@ -69,13 +68,11 @@ final class TunnelController: ObservableObject {
     @Published private(set) var configuredProfileID: UUID?
     @Published private(set) var lastErrorText: String?
 
-    /// 資格情報をどこから得るか。**既定は漏れない側**。
+    /// 資格情報をどこから得るか。v22 production は rootFile のみ。
     ///
     /// ★ M1 の実測で `systemKeychain` はこの Mac の全 OS ユーザーから読めることが
-    ///   確定したので、既定にしてはならない。`rootFile` は on-demand 不在でも
-    ///   成立し、`appSupplied` は機械全体で共有される保管場所を使わない。
-    ///   どちらが動くかは実機での比較で決める（両方実装してある）。
-    ///   切り替えは設定画面から行う（`CredentialStrategyStore` が永続化する）。
+    ///   確定し、appSupplied の provider-message も実機で届かなかったため、
+    ///   旧設定は `CredentialStrategyStore` が rootFile へ移行する。
     var credentialStrategy: CredentialStrategy { CredentialStrategyStore.current }
     /// 拡張への問い合わせが**どう転んだか**。検証用（届かない理由を推測しないため）。
     @Published private(set) var lastProviderQueryDetail: String?
@@ -138,43 +135,11 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// 案 C で読む login キーチェーンの service 名。
-    ///
-    /// ★ アプリが**利用者として**読める場所。拡張（root）からは読めない
-    ///   （実測 -25300）。それが案 C の要点で、cross-user 境界はここで閉じる。
-    static let loginKeychainService = DefaultEndpoint.keychainService   // "sstp-live"
-
-    /// 案 C の運搬用に資格情報を framing する。
-    ///
-    /// ★ 秘密は `[UInt8]` のまま扱い、`String` に載せない（載せると消去できない）。
-    ///   取得元はアプリの login キーチェーン（`AppKeychainCredentialProvider`）。
-    ///   ここは**利用者として動く**プロセスなので読める（拡張は root なので読めない
-    ///   ＝それが案 C の要点）。
-    ///
-    /// ★ 正直に書く: 返した配列は呼び出し側が defer でゼロ消去するが、
-    ///   `startVPNTunnel(options:)` へ渡した後の**OS 側の複製は消せない**。
-    static func frameCredentialForOptions(username: String) throws -> [UInt8] {
-        let account = username.isEmpty ? DefaultEndpoint.user : username
-        let provider = try AppKeychainCredentialProvider(
-            service: Self.loginKeychainService, account: account)
-        return try provider.withSecret { secret -> [UInt8] in
-            // `SecretBytes` は借用アクセスのみ。ここで作る一時配列は必ず消す。
-            try secret.withBytes { raw -> [UInt8] in
-                var bytes = [UInt8](repeating: 0, count: raw.count)
-                defer { for i in bytes.indices { bytes[i] = 0 } }
-                for i in 0..<raw.count { bytes[i] = raw[i] }
-                return try ProviderMessage.encodeCredential(username: account, secret: bytes)
-            }
-        }
-    }
-
     /// 払い出されたアドレスを**アプリが独立に観測する**。
     ///
-    /// ★ 拡張に報告させる経路は 3 つとも実測で潰れた（`TunnelInterfaceWitness` の
-    ///   ヘッダに詳細）。要点だけ: 共有 UserDefaults は root のコンテナに落ちる、
-    ///   `sendProviderMessage` は届かない、root でもファイルは EPERM（拡張の sandbox）。
-    ///   ⇒ 報告を待たず、utun に**実際に載っている**アドレスを見る。
-    ///     自己申告より強い証拠でもある。
+    /// ★ 拡張の内部状態は実機配送が未証明なため、報告を待たず、utun に**実際に
+    ///   載っている**アドレスを見る。共有 UserDefaults は root のコンテナに落ち、
+    ///   拡張 sandbox からファイルを書けないことも確認済みで、独立観測の方が強い。
     ///
     /// どの utun が自分のものかは、接続開始前に取った一覧との差分で決める。
     /// 曖昧なら**入れない**（画面は「範囲不明」と言う）。
@@ -211,9 +176,10 @@ final class TunnelController: ObservableObject {
 
     // MARK: - 接続
 
-    /// 構成を書いてトンネルを開始する。**資格情報はここでは扱わない**
-    /// （System キーチェーンに置く必要があり、それは root の作業）。
-    func connect(_ endpoint: Endpoint) async throws {
+    /// 構成を書いてトンネルを開始する。資格情報の経路は設定から一度だけ捕捉する。
+    /// 呼び出し側が捕捉済みの値を渡した場合は、ログと開始要求の経路を一致させる。
+    func connect(_ endpoint: Endpoint,
+                 credentialStrategy: CredentialStrategy? = nil) async throws {
         guard !endpoint.host.isEmpty else { throw Failure.invalidEndpoint("ホストが空") }
         guard !endpoint.username.isEmpty else { throw Failure.invalidEndpoint("ユーザー名が空") }
         guard (1...65535).contains(endpoint.port) else {
@@ -221,6 +187,12 @@ final class TunnelController: ObservableObject {
         }
         guard ["all", "vpn-subnet", "none"].contains(endpoint.routes) else {
             throw Failure.invalidEndpoint("routes=\(endpoint.routes)")
+        }
+        // Capture once. Preferences and provider startup must describe the same lane;
+        // a mutable setting must not be read again after saving the configuration.
+        let selectedStrategy = credentialStrategy ?? self.credentialStrategy
+        guard CredentialStrategy.availableCases.contains(selectedStrategy) else {
+            throw Failure.start("資格情報経路は root-file のみ有効です")
         }
 
         let managers: [NETunnelProviderManager]
@@ -238,18 +210,20 @@ final class TunnelController: ObservableObject {
         proto.providerBundleIdentifier = Self.tunnelBundleIdentifier
         proto.serverAddress = endpoint.host
         proto.username = endpoint.username
-        // ★ providerConfiguration は ただの plist。**パスワードを入れてはならない。**
+        // No credential-bearing NetworkExtension field is used.  In
+        // particular, clear a legacy persistent reference even if an old
+        // configuration selected the retired system-keychain lane.
+        proto.passwordReference = nil
+        // ★ providerConfiguration は ただの plist。資格情報や旧キーチェーンの
+        //   service/reference を入れてはならない。
         proto.providerConfiguration = [
             "host": endpoint.host,
             "port": NSNumber(value: endpoint.port),
             "sni": endpoint.sni.isEmpty ? endpoint.host : endpoint.sni,
             "auth": "mschapv2",
-            "keychainService": VPNCredentialStore.service,
             "routes": endpoint.routes,
-            // ★ 資格情報の経路。**ここが唯一の受け渡し点**
-            //   （sendProviderMessage は実測でこの拡張に届かない）。
-            //   拡張側は未知の値を fail-closed 側へ倒す。
-            CredentialStrategy.configurationKey: credentialStrategy.rawValue,
+            // ★ 資格情報の経路。v22 production は root-file 固定。
+            CredentialStrategy.configurationKey: selectedStrategy.rawValue,
         ]
         if let id = endpoint.profileID {
             var conf = proto.providerConfiguration ?? [:]
@@ -275,34 +249,17 @@ final class TunnelController: ObservableObject {
         // ★ **開始の直前**に基準を取る。ここより後で取ると自分の utun が
         //   「前からあった」側に入り、永久に特定できなくなる。
         interfacesBeforeConnect = TunnelInterfaceWitness.current()
+        var startedSession: NETunnelProviderSession?
         do {
-            // ★ 案 C: 秘密を接続時に渡す。**機械全体で共有される保管場所を使わない。**
-            //   `sendProviderMessage` は実測でこの拡張に届かないので、
-            //   `startVPNTunnel(options:)` が唯一の運搬路である。
-            //
-            //   ★ 正直に書く: options は XPC を越えて OS が保持するので、
-            //     こちら側で `Data` をゼロ消去しても**渡した先の複製は消せない**。
-            //     消せるのは自分が作ったバッファまで。それ以上は主張しない。
-            if credentialStrategy == .appSupplied,
-               let session = manager.connection as? NETunnelProviderSession {
-                var framed: [UInt8] = []
-                defer { for i in framed.indices { framed[i] = 0 } }
-                do {
-                    framed = try Self.frameCredentialForOptions(username: endpoint.username)
-                } catch {
-                    throw Failure.start("資格情報を用意できなかった: \(error.localizedDescription)")
-                }
-                var payload = Data(framed)
-                defer { payload.resetBytes(in: 0..<payload.count) }
-                try session.startVPNTunnel(options: [
-                    ProviderMessage.optionsKey: payload as NSData,
-                ])
-            } else {
-                try manager.connection.startVPNTunnel()
-            }
-        } catch let f as Failure {
-            throw f
+            startedSession = manager.connection as? NETunnelProviderSession
+            try manager.connection.startVPNTunnel()
         } catch {
+            // startVPNTunnel can return before the provider handshake/ACK is
+            // known. Once it has succeeded, every later failure must stop the
+            // same session before the error escapes.
+            startedSession?.stopVPNTunnel()
+            if error is CancellationError { throw error }
+            if let f = error as? Failure { throw f }
             throw Failure.start(error.localizedDescription)
         }
         configuredRoutes = endpoint.routes

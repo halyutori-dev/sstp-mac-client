@@ -22,7 +22,51 @@
 **2026-08-30 に実測した。非 root プロセスが秘密を読めた。**
 
 VERDICT: READABLE
-RESOLUTION: UNRESOLVED
+RESOLUTION: RESOLVED
+
+### 2026-09-01 解決証拠（v22 rootFile 出荷 lane）
+
+M1 の `READABLE` は System キーチェーン機構についての歴史的な測定結果として維持する。
+製品の資格情報保管・実行経路からこの機構を除去したことを、notarized 実機測定と独立の
+読み取り検査で確認した。
+
+* v21 notarized submission `90567805-8c1e-4088-b2dc-32a0b317d54f`、active `0.15.0/21`。
+  appSupplied は public marker 到達後も provider-message が一度も
+  `handleAppMessage` に届かず未成立だった。
+* rootFile は `/var/root/Library/Group Containers/2U5G544JTD.com.ratrun.sstpclient/`
+  の候補を provider が読み、`startTunnel completed`、`Connected`、heartbeat を最低180秒確認した。
+* rootFile の読み取り監査は root から次の形で実行した。引数は対象 OS ユーザー、VPN ユーザー、
+  サービス名を別々に指定した。
+
+  ```
+  sudo ./scripts/measure-m1-rootfile-cross-user.py \
+    --target-os-user macports --vpn-user test --service 'SSTP Client (spike)'
+  ```
+
+  `candidate_read_denied=true`、`identity_drop_ok=true`、`old_key_absent=true`、
+  `secret_absent=true`、`marker_absent=true`、`scutil_success=true`、
+  `connection_active=true`、`result=true` を得た。秘密、status 本文、ハッシュは表示・保存していない。
+  正本は tracked な `scripts/measure-m1-rootfile-cross-user.py` で、tmp 配下の旧パスは互換wrapperである。
+* `sstpcred --install-file` は1番目と3番目の候補へ `root:wheel`、0600、ACLなしで保存した。
+  2番目は親ディレクトリの metadata 不一致として SKIP になり、provider は1番目を採用した。
+* v22 production は rootFile 単一 lane。System Keychain と appSupplied は UI/runtime から除外し、
+  provider は explicit root-file 以外を接続前に拒否する。暗黙 fallback はない。
+
+### 2026-09-01 08:22 JST v22 最終 notarized 実機証拠
+
+* notarized v22（`0.15.0/22`）の system extension が active であることを確認した。
+  root-file は `origin=explicit`、承認済み第1候補の読み出し、`CALL_CONNECTED`、
+  `startTunnel completed`、`Connected` を確認した。heartbeat は `n=42`、
+  `alive_for=210s` まで連続し、同時間帯にSSTP-999/error/faultは無かった。試験接続停止後は
+  `Disconnected` へ復帰した。
+* canonical な `scripts/measure-m1-rootfile-cross-user.py` を root から実行し、
+  `candidate_read_denied`、`identity_drop_ok`、`old_key_absent`、`secret_absent`、
+  `marker_absent`、`scutil_success`、`connection_active`、`result` がすべて true だった。
+* Apple notarization submission `c7146f8f-e0b3-4699-9541-64c25b7a67ec` は
+  `Accepted`、`Ready for distribution`、issuesなしだった。最終ZIPは
+  `build/release-v22/SSTPClient-v22-notarized.zip` として生成した。
+* 監査結果のboolean出力にはusernameを含めない。秘密値、VPN status本文、ハッシュは
+  表示・保存・本記録への掲載をしていない。
 
 ### 実測の条件と結果（2026-08-30）
 
@@ -69,6 +113,62 @@ sudo SSTP_M1_AS_USER=macports ./scripts/measure-m1-keychain-acl.sh
 
 ⇒ **この Mac のどの OS ユーザーからでも、標準の OS ツール 1 本で VPN パスワードを
 読み出せる。** cross-user 境界は実質存在しない。これが M1 の確定した結論である。
+
+### 2026-08-31 Path C 実機機能証拠（v18履歴・現行仕様とは分離）
+
+M1 の判定は変わらない。以下は Developer ID 公証済み v18 で Path C の機能を確認した
+履歴であり、cross-user 境界を閉じた証拠ではない。
+
+* 公証受理 ID は `df3a4a1b-62e1-472e-bc3d-5dca11ad7985`。Developer ID 公証済み v18 の
+  sysex は `activated enabled` になった。
+* `app-supplied` を明示選択し、`origin=explicit`、`closesCrossUser=true` を記録した。
+  `startVPNTunnel(options:)` の options は present で、資格情報を受領した。
+* 拡張側は MS-CHAPv2 `AUTH ok`、`IPCP opened`、`startTunnel completed`、heartbeat を
+  記録した。macOS の `scutil` も `Connected` を示した。
+* 秘密本文を出力せず、login キーチェーンに
+  `service=sstp-live` / `account=test` の項目が存在することを確認した。
+* ユーザーの明示承認を受け、旧 System キーチェーンの
+  `service=com.ratrun.sstpclient.vpn` / `account=test` を削除した。削除後の lookup は
+  `rc=44` だった。
+* 削除後に切断して再接続し、別の新セッションで再び Path C の資格情報受領、`AUTH ok`、
+  `startTunnel completed`、heartbeat を確認した。再接続後も `scutil Connected` と旧項目
+  lookup `rc=44` を確認した。
+* ソース v19 では非 System 経路へ保存する前に `passwordReference=nil` とする変更を入れ、
+  Focused `CredentialPathPinTests` は 9/9 成功した。これは実装・機能側の履歴であり、
+  cross-user 閉鎖の実証ではない。
+
+この履歴は当時の評価を残したもの。後日の v22 rootFile 実機測定による現行経路の
+解決証拠は、ファイル冒頭の解決記録に分離している。
+
+### 2026-08-31 Path C 正式 v19 実機 QA（履歴・機能成功／安全性失敗）
+
+v18 の履歴を引き継ぎ、正式 v19 の配布物だけで同じ機能経路を再確認した。Apple 公証は
+`Accepted`、提出 ID は `b5b2f9b6-07f0-4c6f-9039-0bcfd9a5031b`、notary log は
+`statusSummary=Ready for distribution` かつ `issues=null` だった。最終 notarized ZIP の
+最終 notarized ZIP は、cross-user 安全性の失敗を確認したため隔離し、`DO NOT DISTRIBUTE`
+として扱う。
+
+* `/Applications/SSTP Client.app` と sysex はともに版 19。sysex は
+  `0.15.0/19 activated enabled` だった。旧 16/18 は `terminated` で、再起動時の
+  uninstall 待ちになっている。
+* 正式版 v19 だけを起動した状態で新規接続した。`startTunnel options=present`、
+  `credential strategy=app-supplied origin=explicit closesCrossUser=true`（設定上の記録）、
+  options からの資格情報受領、構成の `passwordRef=absent` を確認した。
+* 拡張側は `AUTH ok mschapv2`、`IPCP opened`、`CALL_CONNECTED`、
+  `startTunnel completed`、heartbeat を記録し、OS の接続状態は `Connected` だった。
+* System キーチェーンの `service=com.ratrun.sstpclient.vpn` / `account=test` は
+  lookup `rc=44` で不在、login キーチェーンの `service=sstp-live` / `account=test` は
+  lookup `rc=0` で存在した。秘密本文、ユーザー名の実値、接続先の実値は記録していない。
+* 接続中に別 OS ユーザー側で cross-user probe を実行したところ、内容を出力せずに
+  `sstp.credential.v1` の `cross-user-scutil-rc=0`、`credential-field-match-rc=0` を得た。
+  したがって、options transport は機能しても cross-user の可視性を閉じていない。
+* この結果を受け、VPN を切断し、アプリを終了した。正式 v19 の成果物は隔離状態を維持し、
+  `DO NOT DISTRIBUTE` とする。
+
+証拠採取時の `scutil --nc status` は詳細出力を保存せず、接続判定の `Connected` だけを
+採用する。詳細には資格情報 transport data が現れ得るためである。今回は別 OS ユーザー側の
+probe で一致判定だけを取得した。この結果は OS/XPC を越えた複製を消去できないという既存の
+制約（下記「ゼロ消去の限界」）とも整合する。
 
 ### 機構（2026-08-30 実測）
 
@@ -149,20 +249,21 @@ R4-1 は「READABLE なら **ACL を再設計**して解決する」を対処と
 上の実測で **ACL 再設計は対処にならない**ことが確定した。対処方針そのものを
 差し替える必要がある。
 
-### 代替案と、その実現可能性の状態
+### 代替案と、その実現可能性の状態（旧案の比較・履歴）
 
 | 案 | cross-user を閉じるか | 実現可能性 | 失うもの / 制約 |
 |---|---|---|---|
 | **A. root 所有 0600 のファイル** | 閉じる（root だけが読める） | **高**。権限は直接測れる。`sstpcred` は既に root なので書き込み経路の変更は小さい | キーチェーンの保存時暗号化と Keychain Access からの管理性。平文がディスクに載る（FileVault は全体暗号化だが、バックアップ経路は別途要注意） |
 | **B. Data Protection キーチェーン + アクセスグループ** | 閉じる見込み（コード同一性で絞る） | **未確認**。root のシステム拡張が、ユーザ keybag に紐づく data-protection キーチェーンの項目へアクセスできるか。書き込み側の entitlement も要る（`sstpcred` は entitlement を持たない素の root ツールなので、書き込みを署名済みアプリ側へ移す必要がある） | 未確認のまま着手すると、また効かない対処に時間を使う ⇒ **先にスパイクで実測すべき** |
-| **C. アプリが接続時に渡す（`startVPNTunnel(options:)`）** | 閉じる（秘密をユーザのログインキーチェーンに置ける） | **中**。API は存在する。現状 `TunnelController.swift:236` が `startVPNTunnel()` を**オプションなし**で呼んでいるだけで、「options が nil」は OS の制約ではない | **ログインユーザ不在での VPN（on-demand・起動時接続）ができなくなる。** アプリが動いていないと秘密を渡せない。加えて拡張が System キーチェーンへフォールバックしないようにする必要がある（残すと穴が残る） |
+| **C. アプリが接続時に渡す（`startVPNTunnel(options:)`）** | options transport 自体は機能するが、cross-user 閉鎖は未達 | **正式 v19 の実機で機能成立を確認**（2026-08-31、公証・QA済み）。ただし接続中の独立 probe が `cross-user-scutil-rc=0` / `credential-field-match-rc=0` となり、安全性は失敗。v18の機能確認は履歴として上記に残す | **ログインユーザ不在での VPN（on-demand・起動時接続）はできない。** アプリが動いていないと秘密を渡せない。今回の製品は on-demand を無効化しており、明示起動・アプリ主導再接続が要件である |
 
-★ `PacketTunnelProvider.swift` の「`startTunnel(options:)` が nil であることを実測済み」
-という記述は観測として正しいが、**OS が nil を返す**という意味に読まれうる。
-実際はアプリが `startVPNTunnel()` をオプションなしで呼んでいるためである。
-案 C はこの記述だけを根拠に閉じてはならない。
+★ 旧記録にあった `PacketTunnelProvider.swift` の「`startTunnel(options:)` が nil」という
+観測は、アプリが `startVPNTunnel()` をオプションなしで呼んでいた時点のものである。OS の
+制約ではなく、Path C 実装後の公証済み v18 と正式 v19 の両方で options present と資格情報受領を
+実測した。ただし正式 v19 の独立 probe で cross-user 可視性が確認され、採用・出荷の安全証拠には
+ならなかった。
 
-## M2 — 対処案 A / C を**両方とも出荷版に実装した**（比較は実機で行う）
+## M2 — v22 rootFile 実機解決（現行）
 
 ★ 方針転換（2026-08-31）: probe ビルドで測る計画は**原理的に成立しない**と判明した。
 `SSTP_PROBES=1` は secure timestamp を外すので notarize できず、notarize されていない
@@ -170,39 +271,37 @@ R4-1 は「READABLE なら **ACL を再設計**して解決する」を対処と
 `spctl: rejected source=Unnotarized Developer ID`）。`systemextensionsctl developer` は
 SIP 有効下では使えない。⇒ **拡張側の挙動は probe ビルドでは一度も測れない。**
 
-そこで**両案を出荷版に実装し、設定 1 つで切り替えて比べる**形にした。
-「測定」と「実装」が同じコードになるので、測るために別物を作る必要がない。
+v22では rootFile を唯一の production lane として採用した。v18/v19 の appSupplied
+実機結果は機能履歴として保持するが、現行 UI/runtime からは除外し、設定で切り替えない。
+rootFile の独立読み取り監査と notarized provider 実機結果を出荷判定の根拠にする。
 
 ### 実装したもの
 
 | 要素 | 場所 | 役割 |
 |---|---|---|
 | 経路の型 | `SSTPCore/CredentialStrategy.swift` | `systemKeychain` / `rootFile` / `appSupplied`。**未知の値は fail-closed 側へ倒す**（漏れる経路を既定にしない） |
-| 経路の受け渡し | `providerConfiguration[credentialStrategy]` | アプリ → 拡張で**実測で届く唯一の経路**（`sendProviderMessage` は届かない） |
+| 経路の受け渡し | `providerConfiguration[credentialStrategy]` | アプリ → 拡張。v22 は explicit `root-file` のみ受理 |
 | 経路の永続化 | `SSTPApp/CredentialStrategyStore.swift` | App Group のファイル + 読み戻し確認（`UserDefaults` は跨プロセスで消える実測があるので使わない） |
-| 切替 UI | `SSTPApp/SettingsView.swift` | 選んだ経路の性質（cross-user を閉じるか / ログイン不在で動くか）を**そのまま**表示する |
-| 案 A の書き手 | `sstpcred --install-file` | 0600 root:wheel で**作成時から**閉じる。temp + atomic rename。**読み戻して検証** |
-| 案 A の読み手 | `SSTPTunnel/RootFileCredentials.swift` | 候補を順に試し、**どのパスで読めたかを記録**。権限が 0600 root でないファイルは使わない（注入経路になる） |
+| 切替 UI | `SSTPApp/SettingsView.swift` | rootFile のみを表示。legacy lane は選択不可 |
+| rootFile の書き手 | `sstpcred --install-file` | 0600 root:wheel で**作成時から**閉じる。temp + atomic rename。**読み戻して検証** |
+| rootFile の読み手 | `SSTPTunnel/RootFileCredentials.swift` | 候補を順に試し、権限が 0600 root でないファイルは使わない |
 | ファイル形式 | `SSTPCore/CredentialFileRecord.swift` | `ProviderMessage` の framing を再利用（上限・非空検査・username 照合を共有） |
-| 案 C の運搬 | `TunnelController` → `startVPNTunnel(options:)` | `ProviderMessage.optionsKey` に framing 済みバイト列。秘密は `String` に載せない |
-| 案 C の受け | `PacketTunnelProvider.startTunnel(options:)` | 既にある `inbox` へ入れる（受け皿は元からあり、動く transport が無かっただけ） |
+| 旧 appSupplied の運搬/受け | `startVPNTunnel(options:)` / `startTunnel(options:)` | v21でprovider-message未達を確認。v22 production runtimeから除外 |
 
-### 比べ方（実機）
+### 実機記録の読み方と現状
 
-出荷版（notarize 済み）を 1 つ作れば、設定画面の「パスワードの保管場所」で切り替えて
-両方試せる。拡張はどちらを使ったか・成功したか・失敗した理由をログに残す:
+v22出荷版の「パスワードの保管場所」は rootFile 単一 lane。旧 lane を設定で切り替えない。
+provider は explicit root-file 以外を接続前に拒否し、別経路へ暗黙 fallback しない。
 
 ```
 log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' \
   | grep -E '資格情報'
 ```
 
-* 案 A: `資格情報ファイルの試行: <path> OK | <path> unreadable(errno=1) | …`
-  ⇒ `OK` が付いたパスが sysex の sandbox が通す置き場。全部 errno なら案 A は不成立。
-* 案 C: `options から資格情報を受け取った user.len=… secret.len=…`
-  ⇒ これが出れば `startVPNTunnel(options:)` は sysex に届く。出なければ案 C は不成立。
+* rootFile: `startTunnel completed`、`Connected`、heartbeat と独立監査の全boolean成功を確認する。
+* 旧 appSupplied: v21でpublic marker到達後のprovider-message未達を確認したため、現行では使用しない。
 
-### Fable の設計レビューで取り込んだ改善（Opus 5 が一次資料で検証したもの）
+### Fable の設計レビューで取り込んだ改善（旧実装の履歴）
 
 | 指摘 | 検証 | 対応 |
 |---|---|---|
@@ -210,9 +309,9 @@ log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' \
 | `stat` → `open` は TOCTOU | 正しい。検査と読み出しの間に差し替えられる | `open(O_RDONLY\|O_NOFOLLOW\|O_CLOEXEC)` → `fstat(fd)` の順に変更。symlink 経由のすり替えも塞いだ |
 | 通常ファイル要求が無い | 正しい。FIFO を置かれると read が永久にブロックし「無言で止まる」 | `S_ISREG` を要求 |
 | エラー文に**ファイルの先頭バイト**が載る | 正しい。`badVersion(UInt8)` の付随値はファイルの 1 バイト目。生パスワードを誤って置かれたら漏れる | 付随値を落として **case 名だけ**にした |
-| 経路間フォールバックを残すな | 正しい。(1) 漏れる経路へ戻りうる (2)「どの経路が動いたか」が曖昧になり比較の記録にならない | 死んだ `passwordReference` 経路を削除し、待ち受けを `appSupplied` 限定に。pin で復活を止める |
+| 経路間フォールバックを残すな | 正しい。(1) 漏れる経路へ戻りうる (2)「どの経路が動いたか」が曖昧になり比較の記録にならない | v22で死んだ `passwordReference` 経路と旧 appSupplied runtimeを除去し、explicit root-file以外をpinで拒否 |
 | `origin=explicit\|fallback` を出せ | 正しい。「設定がそうだった」と「壊れて倒れた」は別の事実 | `CredentialStrategy.Resolution` を追加し、拡張が両方を記録する |
-| C の待ちが 20 秒は長い | 正しい。options 経由なら `startTunnel` 入口で同期的に届いている | 2 秒へ短縮 |
+| C の待ちが 20 秒は長い | v20時点の指摘 | v21実機でprovider-message未達を確認し、v22ではlane自体をproductionから除外 |
 
 Fable の推奨のうち**採らなかった**もの:
 
@@ -225,13 +324,16 @@ Fable の推奨のうち**採らなかった**もの:
   到達性が未確認。今回は unified log を契約とし、`providerFailureReason` は
   空のままにしておく（「経路が見つかるまでは知らないと言う」既存の姿勢のまま）。
 
-### 正直に書く: ゼロ消去の限界
+### 正直に書く: ゼロ消去の限界（旧 appSupplied の履歴）
 
-案 C は `startVPNTunnel(options:)` で秘密を渡す。アプリ側は自分が作ったバッファを
-ゼロ消去するが、**XPC を越えて OS が保持した複製は消せない**。消せるのは自分の
-バッファまでで、それ以上は主張しない。
+旧案 C は `startVPNTunnel(options:)` で秘密を渡す設計だった。アプリ側は自分が作った
+バッファをゼロ消去しても、**XPC を越えて OS が保持した複製は消せない**。この設計は
+v22 production runtimeから除外され、秘密をstart optionsへ載せる現行仕様は存在しない。
 
-## M2（旧）— 対処案 A / C の可否（probe で測る計画。上記のとおり成立しなかった）
+## M2（旧履歴）— 対処案 A / C の可否（probe で測る計画）
+
+以下は v18〜v21 の検討・失敗を再現可能にするための履歴であり、現行 v22 の仕様や
+出荷判定を定義しない。現行の rootFile 解決証拠はファイル冒頭にある。
 
 M1 が READABLE で確定し、ACL 再設計が無効と分かったので、残る現実的な案は 2 つ。
 どちらも**未確認の前提が 1 つずつ**あり、それを 1 回のビルドと 1 回の接続で両方測れる
@@ -271,18 +373,17 @@ M1 が READABLE で確定し、ACL 再設計が無効と分かったので、残
 2. `/Library/Application Support/com.ratrun.sstpclient`
 3. `/var/db/com.ratrun.sstpclient`
 
-### M2-2 — `startVPNTunnel(options:)` は sysex に届くか（案 C の前提）
+### M2-2 — `startVPNTunnel(options:)` は sysex に届くか（v18/v19履歴）
 
-拡張には**既に「アプリからの受け取りを待つ」実装がある**
-（`PacketTunnelProvider` の `inbox.wait(until:)`、最大 20 秒）。動く transport が
-無いだけである。`sendProviderMessage` は実測で届かない（`docs/gui.md` 潰れた経路 2）。
-`NETunnelProviderSession.startVPNTunnel(options:)` は**一度も試していない** —
-アプリが `startVPNTunnel()` をオプションなしで呼んでいたため。
+当時、拡張には「アプリからの受け取りを待つ」実装があり、動く transport の有無が
+当時は未確認だった。`sendProviderMessage` は実測で届かず（`docs/gui.md` 潰れた経路 2）、
+公証済み v18/v19 の `startVPNTunnel(options:)` では options present と資格情報受領を確認した。
+しかし v21ではpublic marker後のprovider-message未達を確認し、appSuppliedは現行productionから除外した。
 
-ここで渡すのは**非秘密のマーカーだけ**。「届くか」が未確定のまま秘密を載せる経路は
-作らない。
+### 旧 probe 測定手順（現在は実施しない）
 
-### 測定の手順（1 回のビルド + 1 回の接続で両方測れる）
+以下は、probe ビルドが公証・有効化できないと判明する前の手順である。Path C の判定には
+使わず、上記の正式 v19 公証済み実機QAを v18/v19 の履歴証拠として参照する。
 
 ★ 先に一度だけ: リポジトリを移動したことがあるなら scratch を捨てる。
    scratch の module cache に旧絶対パスが残っていると、ソースが正しくても
@@ -329,55 +430,54 @@ sudo ./build/swiftpm/release/sstpcred --probe-credential-paths-clean
 
 | ログ | 意味 |
 |---|---|
-| `credential-path probe: path=… open=OK read=1` | そのパスは**案 A の置き場になる** |
-| すべて `open=FAIL errno=1`（EPERM） | 案 A は置き場が無い ⇒ 案 C か、root XPC helper へ |
-| `startTunnel options keys=sstp-probe-marker` | **案 C の配管が成立**する |
-| `options=nil` のまま | 案 C は配管ごと不成立 ⇒ 案 A へ倒す |
+| `credential-path probe: path=… open=OK read=1` | 旧 probe で、そのパスが**案 A の候補**だったことを示す |
+| すべて `open=FAIL errno=1`（EPERM） | 旧 probe では案 A の置き場が無いと判定する想定だった |
+| `startTunnel options keys=sstp-probe-marker` | 旧 probe で**案 C の配管が成立**したことを示す |
+| `options=nil` のまま | 旧 probe では案 C を不成立と判定する想定だった。正式 v19 実機結果とは異なる |
 
-### 案 A と案 C の選択（測定後の判断）
+### 案 A と案 C の選択（履歴）
 
 | | 読める主体 | OS が強制するか | ログイン不在での VPN | 保存時の暗号化 |
 |---|---|---|---|---|
 | **A** root 専用 0600 ファイル | root のみ | POSIX DAC（カーネル。直接測れる） | 成立する | **失う**（平文。FileVault 依存。バックアップは露出面） |
-| **C** 接続時にアプリが渡す | そのユーザのセッション（+ コード同一性 ACL） | login キーチェーンのユーザ分離 | **不成立** | 保つ |
+| **C** 接続時にアプリが渡す | そのユーザのセッション（+ コード同一性 ACL） | login キーチェーンのユーザ分離 | **機能は正式 v19 実機で成立。ただし cross-user 閉鎖は失敗（2026-08-31）** | 保つ |
 
 ★ 重要な前提の確認: **この製品は on-demand を意図的に切っている。**
 `TunnelController.swift` に
 「on-demand は入れない。人が明示的に起動したときだけ動く。」とあり
 `isOnDemandEnabled = false`。再接続も完全にアプリ主導（`SessionCoordinator` が
 `ReconnectPolicy` を持ち、拡張側に自律再接続は無い）。
-⇒ **「ログイン不在での VPN」は満たすべき要件ではない。** したがって
-両方の配管が成立するなら **案 C が優先**である（機械全体で共有される秘密を
-置き場所ごと無くせるうえ、保存時の暗号化も保てる）。
-案 A は、案 C の配管が成立しなかった場合の受け皿。
+⇒ v19 の Path C は採用経路・出荷経路とは認めない。v22では rootFile を採用し、
+独立読み取り監査と provider 実機測定を完了している。
 
-### 出荷ゲートへの影響
+### 出荷ゲートへの影響（v19時点の履歴）
 
-解決するまで出荷ゲートは notarize 可能な成果物の生成を止め続ける。
-`RESOLUTION` に `RESOLVED` を書けるのは、対処を入れて**再測定**した後だけ。
-現状は「未解決だが、未解決のまま出荷される経路は無い」状態である。
+System キーチェーン機構の M1 判定は READABLE のままであり、Path C の機能成功だけでは
+cross-user の可視性を閉じられなかった。したがって出荷ゲートは未解決として扱い、公証可能な
+成果物の生成を停止した。正式 v19 の成果物も `DO NOT DISTRIBUTE` として隔離した。
+v22の解決証拠はファイル冒頭に記録している。
 
-### 出荷ゲートの状態
+### 出荷ゲートの状態（v19時点の履歴）
 
-`READABLE` かつ `RESOLUTION` が解決済みでないので、**notarize 可能な成果物の生成は
-停止する**（`scripts/release-security-gate.sh` が rc=1 を返す）。これは正しい挙動。
-`RESOLVED` を書けるのは、原因を解消して**再測定**した後だけ。
+当時は未解決で、`scripts/release-security-gate.sh` は rc=1 を返した。v19は公証・接続機能には
+成功したが、独立 cross-user probe が失敗したためである。現行v22の解決証拠は冒頭に置く。
 
 ### 判定値
 
-* `READABLE` — 非 root に秘密が供される。OS ユーザー間の境界を満たさないため、ACL
-  を再設計し、実測で解決を確認するまで Developer ID / distribution の出荷を止める。
-  **← 2026-08-30 の実測はこれ。**
+* `READABLE` — 非 root に秘密が供される。System キーチェーン機構が cross-user readable
+  であるという 2026-08-30 の実測結果であり、Path C 解決後もこの機構の判定は変わらない。
 * `DENIED` — この測定条件では非 root に秘密が供されなかった。
 * `INCONCLUSIVE` — 測定器または許可が不足し、結論を出せなかった。
-  未確定のため出荷ゲートは停止する。
-* `RESOLUTION` = `RESOLVED` — `READABLE` の原因を解消した証拠をこの記録の近くに残した
-  場合だけ設定する。説明文を書き換えただけでは出荷ゲートを通してはならない。
+  当時は未確定のため出荷ゲートを停止した。
+* `RESOLUTION` = `RESOLVED` — `READABLE` の機構を偽って DENIED に変えるのではなく、
+  製品秘密を unsafe store の保管場所・実行経路から除去し、独立 cross-user probe でも
+  可視性が閉じた証拠をこの記録の近くに残した場合だけ設定する。v22 rootFile では、
+  冒頭の独立監査と notarized 実機測定がその条件を満たす。
 
-### install 時の挙動（出荷ゲートとは別）
+### install 時の挙動（旧 System キーチェーンの履歴）
 
-`sstpcred --install` は M1 の判定に**関係なく続行する**。復旧経路
-（新しい資格情報を保存する唯一の手段）を塞がないためで、配布物の出荷ゲートとは別の話。
+旧 `sstpcred --install` は M1 の判定に関係なく続行した。現行の導入は
+`sstpcred --install-file` による rootFile 保存であり、System キーチェーンを出荷経路にしない。
 
 ★ 実装状況を正確に書く（2 段に分かれている）:
 
@@ -386,13 +486,11 @@ sudo ./build/swiftpm/release/sstpcred --probe-credential-paths-clean
   root 権限の確認より**前**に出るので、非 root の試行でも見える。回帰は
   `scripts/test-sstpcred-warning.sh` が実バイナリを走らせて固定しており、文言だけでなく
   **「未実施の測定を実測したように書いていない」**ことも検査する。
-* **未実装** — 測定に基づく分岐。すなわち「install 時に非 root 可読性を実測し、
-  `READABLE` なら実測値を添えて警告、**判定不能なら die**（`--allow-unverified-acl`
-  明示時のみ続行）」は存在しない。これは WP12（M1 の実測結果が出てから着手する
-  条件付き work package）の仕事で、M1 が未実測の間は着手できない。
+* 現行 v22 では `--install-file` が root:wheel・0600・ACLなしを要求し、rootFile の
+  読み取り監査で候補の権限・接続中status・秘密漏洩なしを確認する。
 
-つまり現状の警告は「測っていないので、この Mac 上の任意のプロセスから読めるものとして
-扱え」という趣旨であり、`READABLE` を観測したことの報告ではない。
+M1 の `READABLE` は System キーチェーンの歴史的事実であり、v22 provider がその項目を
+読むことを意味しない。現行 production は rootFile 単一 lane である。
 
 ### 測定の実行方法
 
@@ -419,7 +517,7 @@ sudo ./scripts/measure-m1-keychain-acl.sh
   出荷ゲートが記録不正として止める）。
 
 `RESOLUTION` に `RESOLVED` を書けるのは、`READABLE` の原因を直して**再測定した人だけ**。
-測定スクリプトは常に `UNRESOLVED` を出す（自分で解決を主張しない）。
+v22では冒頭に独立測定の結果を記録している。
 
 判定表そのものは `--self-check`（root 不要・キーチェーンに触らない）で検査でき、
 `scripts/test.sh` がそれを毎回走らせる。

@@ -9,6 +9,96 @@ import XCTest
 
 final class ProviderMessageTests: XCTestCase {
 
+    func testEphemeralEnvelopeRoundTripsWithoutPuttingSecretInStartMarker() throws {
+        let sender = EphemeralCredentialSender()
+        let marker = sender.startMarker()
+        XCTAssertEqual(EphemeralCredentialSender.startMarkerKey, "sstp.session.start.v2")
+        XCTAssertEqual(marker.count, EphemeralCredentialSender.markerCount)
+        XCTAssertEqual(marker.count, 2 + 16 + 32)
+        XCTAssertFalse(String(decoding: marker, as: UTF8.self).contains("synthetic-password"))
+
+        let receiver = try EphemeralCredentialReceiver(marker: marker)
+        let secret = Array("synthetic-password-7Q4Z".utf8)
+        let envelope = try sender.seal(username: "synthetic-user", secret: secret,
+                                        providerPublicKey: Data(receiver.keyResponse().suffix(
+                                            EphemeralCredentialSender.publicKeyCount)))
+        XCTAssertNil(envelope.range(of: Data(secret)),
+                       "AEAD envelopeに資格情報の平文が残っている")
+        let opened = try receiver.open(envelope)
+        XCTAssertEqual(opened.username, "synthetic-user")
+        XCTAssertEqual(opened.secret, secret)
+        XCTAssertFalse(opened.duplicate)
+        let duplicate = try receiver.open(envelope)
+        XCTAssertTrue(duplicate.duplicate)
+        XCTAssertTrue(duplicate.secret.isEmpty, "ACK再送で資格情報を再配送している")
+
+        XCTAssertThrowsError(try receiver.open(envelope, expectedUsername: "other-user"))
+    }
+
+    func testCredentialWaitWindowsGiveSenderRoomToFailBeforeProvider() {
+        XCTAssertLessThan(EphemeralCredentialSender.senderExchangeTimeout,
+                          EphemeralCredentialSender.providerCredentialWait)
+    }
+
+    func testKeyRequestRequiresExactLengthAndCurrentNonce() throws {
+        let sender = EphemeralCredentialSender()
+        let receiver = try EphemeralCredentialReceiver(marker: sender.startMarker())
+        XCTAssertNoThrow(try receiver.keyResponse(to: sender.keyRequest()))
+
+        var wrongNonce = sender.keyRequest()
+        wrongNonce[2] ^= 0x01
+        XCTAssertThrowsError(try receiver.keyResponse(to: wrongNonce))
+
+        var trailing = sender.keyRequest()
+        trailing.append(0)
+        XCTAssertThrowsError(try receiver.keyResponse(to: trailing))
+    }
+
+    func testEphemeralEnvelopeRejectsTamperingAndWrongSession() throws {
+        let sender = EphemeralCredentialSender()
+        let receiver = try EphemeralCredentialReceiver(marker: sender.startMarker())
+        var envelope = try sender.seal(username: "u", secret: [1, 2, 3],
+                                       providerPublicKey: Data(receiver.keyResponse().suffix(
+                                           EphemeralCredentialSender.publicKeyCount)))
+        envelope[envelope.index(before: envelope.endIndex)] ^= 0x01
+        XCTAssertThrowsError(try receiver.open(envelope))
+
+        let otherSender = EphemeralCredentialSender()
+        var otherEnvelope = try otherSender.seal(username: "u", secret: [1],
+                                                  providerPublicKey: Data(receiver.keyResponse().suffix(
+                                                      EphemeralCredentialSender.publicKeyCount)))
+        otherEnvelope[2] ^= 0x01
+        XCTAssertThrowsError(try receiver.open(otherEnvelope))
+
+        let second = EphemeralCredentialSender()
+        let secondReceiver = try EphemeralCredentialReceiver(marker: second.startMarker())
+        let secondEnvelope = try second.seal(username: "u", secret: [9],
+                                              providerPublicKey: Data(secondReceiver.keyResponse().suffix(
+                                                  EphemeralCredentialSender.publicKeyCount)))
+        _ = try secondReceiver.open(secondEnvelope)
+        XCTAssertThrowsError(try secondReceiver.open(envelope), "別の暗号文を二通目として受け入れた")
+
+        // Same sender/receiver/session, but a newly sealed valid envelope.
+        // Replay acceptance must be limited to the exact first envelope.
+        let sameSessionReceiver = try EphemeralCredentialReceiver(marker: sender.startMarker())
+        let providerKey = Data(sameSessionReceiver.keyResponse().suffix(
+            EphemeralCredentialSender.publicKeyCount))
+        let first = try sender.seal(username: "u", secret: [7], providerPublicKey: providerKey)
+        let different = try sender.seal(username: "u", secret: [8], providerPublicKey: providerKey)
+        _ = try sameSessionReceiver.open(first)
+        XCTAssertThrowsError(try sameSessionReceiver.open(different),
+                             "同一 session の別 envelope を二通目として受け入れた")
+    }
+
+    func testReceiverRejectsOversizeEnvelopeBeforeParsing() throws {
+        let sender = EphemeralCredentialSender()
+        let receiver = try EphemeralCredentialReceiver(marker: sender.startMarker())
+        let oversize = Data(repeating: 0, count: EphemeralCredentialSender.maxEnvelope + 1)
+        XCTAssertThrowsError(try receiver.open(oversize)) { error in
+            XCTAssertEqual(error as? EphemeralCredentialTransportError, .tooLarge)
+        }
+    }
+
     func testRoundTripCarriesUsernameAndSecretByteForByte() throws {
         let secret: [UInt8] = Array("synthetic-pw-DO-NOT-LEAK".utf8)
         let wire = try ProviderMessage.encodeCredential(username: "test", secret: secret)

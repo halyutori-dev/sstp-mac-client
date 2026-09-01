@@ -1,13 +1,7 @@
 // CredentialInbox.swift — アプリから XPC 経路で届く資格情報の受け口。
 //
-// ★ なぜ要るか（実測で確定）: 拡張は **root (euid=0)** で動くので、アプリが login
-//   キーチェーンに置いた項目は解決できない（`errSecItemNotFound` -25300。参照自体は
-//   届いている: ref.len=135）。だから資格情報はアプリから NE の XPC で受け取る。
-//
-// ★ 既知の限界を隠さない: この経路は**アプリが動いているときだけ**成立する。
-//   on-demand や再接続でアプリ不在のまま起動された場合、ここは埋まらないので
-//   認証まで進めない。それを解くには System キーチェーン（root 権限）が要る。
-//   埋まらないときは**待って諦める**。「資格情報が無い」を「認証不要」に読み替えない。
+// ★ v22 production は root 専用ファイル経路だけを使う。この inbox は将来の
+//   provider-message 再検証用の隔離部品として残すが、現行 runtime からは到達不能。
 //
 // ★ 秘密はプロセス内のみ。ディスクにもログにも出さない。deinit でゼロ消去する。
 
@@ -33,7 +27,7 @@ final class InMemoryCredential: CredentialProvider {
     }
 }
 
-/// 受け口。`handleAppMessage` が置き、セッション開始側が取る。
+/// 受け口。`startTunnel(options:)` が置き、セッション開始側が取る。
 /// ロックで守った箱をポーリングする形にしてある（continuation + timeout より
 /// 明らかに正しく、拡張のライフサイクルで取りこぼしが起きない）。
 final class CredentialInbox {
@@ -43,6 +37,12 @@ final class CredentialInbox {
     /// アプリから届いた。既に入っていれば上書きする（再送を受け付ける）。
     func deliver(_ credential: InMemoryCredential) {
         lock.lock(); pending = credential; lock.unlock()
+    }
+
+    /// Discard a credential left by an earlier/aborted start. This is deliberately
+    /// idempotent so every provider lifecycle boundary can call it.
+    func clear() {
+        lock.lock(); pending = nil; lock.unlock()
     }
 
     private func take() -> InMemoryCredential? {

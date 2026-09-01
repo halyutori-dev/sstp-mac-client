@@ -48,7 +48,8 @@ enum AppCredentialError: Error, CustomStringConvertible {
         switch self {
         case .notFound(let service, let account):
             return "Keychain に項目がありません（service=\(service) / account=\(account)）。"
-                + "`security add-generic-password -a \(account) -s \(service) -w` で作成してください。"
+                + "`security add-generic-password -a \(CredentialSetupInstructions.shellQuote(account))"
+                + " -s \(CredentialSetupInstructions.shellQuote(service)) -U -w` で作成してください。"
         case .empty:
             return "Keychain の項目が空です。"
         case .unexpectedStatus(let status):

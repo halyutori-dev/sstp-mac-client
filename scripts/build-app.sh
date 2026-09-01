@@ -27,7 +27,20 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 REPO="$PWD"
 
-APP_NAME="SSTP Client"
+SHIPPING_APP_NAME="SSTP Client"
+# This is deliberately a purpose-specific switch.  Only the exact value 1
+# activates the M1 verification lane; all other values retain the shipping
+# behavior and its blocking gate.
+M1_LOCAL_VERIFICATION="${SSTP_M1_LOCAL_VERIFICATION:-0}"
+case "$M1_LOCAL_VERIFICATION" in
+  0|1) ;;
+  *) echo "SSTP_M1_LOCAL_VERIFICATION must be 0 or 1 (got '$M1_LOCAL_VERIFICATION')"; exit 1 ;;
+esac
+APP_NAME="$SHIPPING_APP_NAME"
+if [ "$M1_LOCAL_VERIFICATION" = "1" ]; then
+  # Never let a verification bundle replace the ordinary shipping artifact.
+  APP_NAME="$SHIPPING_APP_NAME (M1 verification)"
+fi
 EXECUTABLE="SSTPApp"                     # Info.plist の CFBundleExecutable と一致
 TUNNEL_TARGET="SSTPTunnel"               # SwiftPM のターゲット名（ドットは使えない）
 TUNNEL_ID="com.ratrun.sstpclient.tunnel" # bundle ID。**実行ファイル名もこれと同一**
@@ -50,6 +63,7 @@ if [ "$PROBES" = "1" ]; then
 else
   APP="$OUT_DIR/$APP_NAME.app"
 fi
+echo "  output app        : $APP"
 SCRATCH="${SSTP_SCRATCH_PATH:-$OUT_DIR/swiftpm}"
 SYSEX_DIR="$APP/Contents/Library/SystemExtensions"
 SYSEX="$SYSEX_DIR/$TUNNEL_ID.systemextension"
@@ -63,6 +77,29 @@ TUNNEL_PROFILE="$PROFILE_DIR/SSTPClient_Tunnel_DevID.provisionprofile"
 # checked-in record, not by a caller-supplied "resolved" fixture.
 SECURITY_MEASUREMENTS="$REPO/docs/security-measurements.md"
 RELEASE_SECURITY_GATE="$REPO/scripts/release-security-gate.sh"
+
+M1_OVERRIDE_ACTIVE=0
+M1_OVERRIDE_MARKER="$OUT_DIR/M1-OVERRIDE-DO-NOT-DISTRIBUTE"
+M1_GLOBAL_LOCK="$REPO/build/M1-LOCAL-VERIFICATION-ACTIVE-DO-NOT-DISTRIBUTE"
+M1_TRANSIENT_MUTEX="$REPO/build/.sstp-distributable-build-mutex"
+M1_MARKER_NAME="M1-OVERRIDE-DO-NOT-DISTRIBUTE"
+M1_BUNDLE_MARKER="$APP/Contents/Resources/$M1_MARKER_NAME.txt"
+M1_TRANSIENT_MUTEX_HELD=0
+M1_BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+M1_GATE_RECORD_LINES="$OUT_DIR/.m1-gate-record-lines.$$"
+M1_GATE_OUTPUT="$OUT_DIR/.m1-release-gate-output.$$"
+M1_HASH_BEFORE_FILE="$OUT_DIR/.m1-record-hash-before.$$"
+M1_HASH_AFTER_FILE="$OUT_DIR/.m1-record-hash-after.$$"
+M1_TRACKED_DIFF_FILE="${TMPDIR:-/tmp}/sstp-m1-tracked-diff.$$"
+cleanup_m1_record() {
+  rm -f "$M1_GATE_RECORD_LINES" "$M1_GATE_OUTPUT" \
+    "$M1_HASH_BEFORE_FILE" "$M1_HASH_AFTER_FILE" "$M1_TRACKED_DIFF_FILE"
+  if [ "$M1_TRANSIENT_MUTEX_HELD" = "1" ]; then
+    rmdir "$M1_TRANSIENT_MUTEX" >/dev/null 2>&1
+    M1_TRANSIENT_MUTEX_HELD=0
+  fi
+}
+trap cleanup_m1_record EXIT
 
 VARIANT="${SSTP_ENTITLEMENTS:-distribution}"
 case "$VARIANT" in
@@ -113,6 +150,112 @@ if [ "$PROBES" = "1" ]; then
   TIMESTAMP_MODE="off"
 fi
 
+M1_BUNDLE_VERSION=$(plutil -extract CFBundleVersion raw -o - "$TUNNEL_PLIST_SRC" 2>/dev/null)
+[ -n "$M1_BUNDLE_VERSION" ] || M1_BUNDLE_VERSION="unavailable"
+M1_GIT_COMMIT=$(git -C "$REPO" rev-parse HEAD 2>/dev/null)
+[ -n "$M1_GIT_COMMIT" ] || M1_GIT_COMMIT="unavailable"
+M1_GIT_DIRTY="unknown"
+git -C "$REPO" diff --quiet HEAD -- . >/dev/null 2>&1
+GIT_DIRTY_RC=$?
+if [ "$GIT_DIRTY_RC" -eq 0 ]; then
+  M1_GIT_DIRTY="no"
+elif [ "$GIT_DIRTY_RC" -eq 1 ]; then
+  M1_GIT_DIRTY="yes"
+fi
+M1_TRACKED_DIFF_HASH="unavailable"
+git -C "$REPO" diff HEAD -- . > "$M1_TRACKED_DIFF_FILE" 2>/dev/null
+GIT_DIFF_RC=$?
+if [ "$GIT_DIFF_RC" -eq 0 ]; then
+  M1_TRACKED_DIFF_HASH=$(shasum -a 256 "$M1_TRACKED_DIFF_FILE" 2>/dev/null)
+  HASH_RC=$?
+  if [ "$HASH_RC" -eq 0 ]; then
+    M1_TRACKED_DIFF_HASH="${M1_TRACKED_DIFF_HASH%% *}"
+  else
+    M1_TRACKED_DIFF_HASH="unavailable"
+  fi
+fi
+
+# Write a durable audit marker without changing the measurement record.  The
+# record lines are copied immediately after the gate runs and are kept byte
+# for byte (including indentation) for later review.
+write_m1_marker() {
+  local DEST="$1"
+  local TMP=""
+  # Do not follow or silently replace an unexpected marker target.  A regular
+  # existing marker is intentionally replaceable on a new verification run;
+  # symlinks and other non-regular objects are an abort condition.
+  if [ -L "$DEST" ] || { [ -e "$DEST" ] && [ ! -f "$DEST" ]; }; then
+    return 1
+  fi
+  TMP=$(mktemp "${DEST}.tmp.XXXXXX" 2>/dev/null)
+  local TMP_RC=$?
+  [ "$TMP_RC" -eq 0 ] || return 1
+  [ -f "$TMP" ] && [ ! -L "$TMP" ] || { rm -f "$TMP"; return 1; }
+  {
+    printf '%s\n' 'この成果物は M1 未解決のまま検証目的で作られた。配布してはならない。'
+    printf '%s\n' 'DO NOT DISTRIBUTE — M1 local verification artifact'
+    printf 'built-at: %s\n' "$M1_BUILD_TIME"
+    printf 'gate-exit: %s\n' "$M1_GATE_RC"
+    printf 'artifact: %s\n' "$APP"
+    printf 'configuration: sign=%s entitlements=%s probes=%s timestamp=%s\n' \
+      "$MODE" "$VARIANT" "$PROBES" "$TIMESTAMP_MODE"
+    printf 'bundle-version: %s\n' "$M1_BUNDLE_VERSION"
+    printf 'git-commit: %s\n' "$M1_GIT_COMMIT"
+    printf 'git-dirty: %s\n' "$M1_GIT_DIRTY"
+    printf 'tracked-diff-sha256: %s\n' "$M1_TRACKED_DIFF_HASH"
+    printf 'measurement-record-sha256-before-gate: %s\n' "$M1_RECORD_HASH_BEFORE"
+    printf 'measurement-record-sha256-after-gate: %s\n' "$M1_RECORD_HASH_AFTER_GATE"
+    printf '%s\n' '--- gate stdout+stderr ---'
+    cat "$M1_GATE_OUTPUT"
+    printf '%s\n' '--- 記録の判定行（このビルド時点）---'
+    cat "$M1_GATE_RECORD_LINES"
+  } > "$TMP"
+  local WRITE_RC=$?
+  [ "$WRITE_RC" -eq 0 ] || { rm -f "$TMP"; return "$WRITE_RC"; }
+  mv -f "$TMP" "$DEST"
+  local MOVE_RC=$?
+  [ "$MOVE_RC" -eq 0 ] || { rm -f "$TMP"; return "$MOVE_RC"; }
+  if [ ! -s "$DEST" ]; then
+    rm -f "$DEST"
+    return 1
+  fi
+  return 0
+}
+
+create_m1_global_lock() {
+  # The global lock is deliberately independent of SSTP_OUT_DIR.  A shipping
+  # build using another output directory must still see it.
+  if [ -L "$REPO/build" ] || { [ -e "$REPO/build" ] && [ ! -d "$REPO/build" ]; }; then
+    return 1
+  fi
+  mkdir -p "$REPO/build" || return 1
+  if [ -e "$M1_GLOBAL_LOCK" ] || [ -L "$M1_GLOBAL_LOCK" ]; then
+    return 1
+  fi
+  mkdir "$M1_GLOBAL_LOCK" || return 1
+  write_m1_marker "$M1_GLOBAL_LOCK/LOCK"
+  local LOCK_RC=$?
+  [ "$LOCK_RC" -eq 0 ] || return "$LOCK_RC"
+  return 0
+}
+
+acquire_m1_transient_mutex() {
+  if [ -L "$REPO/build" ] || { [ -e "$REPO/build" ] && [ ! -d "$REPO/build" ]; }; then
+    return 1
+  fi
+  mkdir -p "$REPO/build" || return 1
+  mkdir "$M1_TRANSIENT_MUTEX"
+  local MUTEX_RC=$?
+  if [ "$MUTEX_RC" -ne 0 ]; then
+    echo "  ⚠️⚠️  別の配布可能ビルドが実行中、または stale mutex が残っています: $M1_TRANSIENT_MUTEX"
+    echo "      fail closed。実行中でないことを確認してから、明示的に mutex directory を削除してください。"
+    echo "      rmdir \"$M1_TRANSIENT_MUTEX\""
+    return "$MUTEX_RC"
+  fi
+  M1_TRANSIENT_MUTEX_HELD=1
+  return 0
+}
+
 # Install-time ACL behavior remains warning/continue in sstpcred.  This is a
 # separate release gate: an unresolved READABLE or INCONCLUSIVE M1 result must
 # not become a shipped Developer ID artifact.
@@ -131,13 +274,96 @@ DISTRIBUTABLE=0
 if [ "$MODE" = "devid" ] && [ "$PROBES" = "0" ] && [ "$TIMESTAMP_MODE" != "off" ]; then
   DISTRIBUTABLE=1
 fi
+if [ "$M1_LOCAL_VERIFICATION" = "1" ]; then
+  [ "$MODE" = "devid" ] || die "SSTP_M1_LOCAL_VERIFICATION=1 は Developer ID 署名でのみ使えます"
+  [ "$VARIANT" = "distribution" ] || die "SSTP_M1_LOCAL_VERIFICATION=1 は distribution entitlements でのみ使えます"
+  [ "$PROBES" = "0" ] || die "SSTP_M1_LOCAL_VERIFICATION=1 は probe なしでのみ使えます"
+  [ "$TIMESTAMP_MODE" = "on" ] || die "SSTP_M1_LOCAL_VERIFICATION=1 は SSTP_TIMESTAMP=on でのみ使えます"
+  [ "$DISTRIBUTABLE" = "1" ] || die "SSTP_M1_LOCAL_VERIFICATION=1 の成果物が notarize 可能な構成ではありません"
+fi
+if [ "$DISTRIBUTABLE" = "1" ]; then
+  acquire_m1_transient_mutex
+  [ $? -eq 0 ] || die "配布可能ビルドの transient mutex を取得できない: $M1_TRANSIENT_MUTEX"
+fi
 if [ "$DISTRIBUTABLE" = "1" ]; then
   echo "  release gate: 対象（devid 署名 + secure timestamp + 非 probe = notarize 可能）"
   [ -f "$RELEASE_SECURITY_GATE" ] || die "release security gate が無い: $RELEASE_SECURITY_GATE"
-  bash "$RELEASE_SECURITY_GATE" "$SECURITY_MEASUREMENTS"
-  RC=$?
-  [ $RC -eq 0 ] || die "release security gate が出荷を拒否した（rc=${RC}）"
-  ok "release security gate: M1 の出荷条件を満たした"
+  mkdir -p "$OUT_DIR"
+  [ $? -eq 0 ] || die "release security gate の出力先を作成できない: $OUT_DIR"
+  shasum -a 256 "$SECURITY_MEASUREMENTS" > "$M1_HASH_BEFORE_FILE"
+  HASH_RC=$?
+  [ "$HASH_RC" -eq 0 ] || die "測定記録の SHA-256 を計算できない (rc=${HASH_RC})"
+  M1_RECORD_HASH_BEFORE=$(sed -E 's/[[:space:]].*$//' "$M1_HASH_BEFORE_FILE" 2>/dev/null)
+  [ -n "$M1_RECORD_HASH_BEFORE" ] || die "測定記録の SHA-256 が空（判定不能）"
+  bash "$RELEASE_SECURITY_GATE" "$SECURITY_MEASUREMENTS" 2>&1 | tee "$M1_GATE_OUTPUT"
+  GATE_STATUS=("${PIPESTATUS[@]}")
+  RC="${GATE_STATUS[0]}"
+  TEE_RC="${GATE_STATUS[1]}"
+  [ "$TEE_RC" -eq 0 ] || die "release security gate の出力を保存できない (tee rc=${TEE_RC})"
+  [ -s "$M1_GATE_OUTPUT" ] || die "release security gate の出力が空（判定不能）"
+  shasum -a 256 "$SECURITY_MEASUREMENTS" > "$M1_HASH_AFTER_FILE"
+  HASH_RC=$?
+  [ "$HASH_RC" -eq 0 ] || die "測定記録の SHA-256 再計算に失敗 (rc=${HASH_RC})"
+  M1_RECORD_HASH_AFTER_GATE=$(sed -E 's/[[:space:]].*$//' "$M1_HASH_AFTER_FILE" 2>/dev/null)
+  [ -n "$M1_RECORD_HASH_AFTER_GATE" ] || die "ゲート後の測定記録 SHA-256 が空（判定不能）"
+  [ "$M1_RECORD_HASH_BEFORE" = "$M1_RECORD_HASH_AFTER_GATE" ] \
+    || die "測定記録がゲート前後で変化した（変更は禁止）"
+  rm -f "$M1_HASH_BEFORE_FILE" "$M1_HASH_AFTER_FILE"
+  if [ "$RC" -ne 0 ]; then
+    # The gate always runs and prints its result.  This explicit, narrowly
+    # named lane is only for local verification of the remediation itself;
+    # it never edits VERDICT/RESOLUTION and leaves a durable marker.
+    if [ "$RC" -eq 1 ] && [ "$M1_LOCAL_VERIFICATION" = "1" ]; then
+      mkdir -p "$OUT_DIR"
+      [ $? -eq 0 ] || die "M1 検証印の出力先を作成できない: $OUT_DIR"
+      grep -E '^[[:space:]]*(VERDICT|RESOLUTION): ' "$SECURITY_MEASUREMENTS" > "$M1_GATE_RECORD_LINES"
+      RECORD_RC=$?
+      [ "$RECORD_RC" -eq 0 ] || [ "$RECORD_RC" -eq 1 ] \
+        || die "M1 記録の判定行を読み出せない (rc=${RECORD_RC})"
+      [ -s "$M1_GATE_RECORD_LINES" ] || die "M1 記録の判定行が空（判定不能）"
+      M1_GATE_RC="$RC"
+      grep -qF 'release security gate: BLOCKED' "$M1_GATE_OUTPUT"
+      [ $? -eq 0 ] || die "release security gate rc=1 だが canonical BLOCKED 判定が出ていない"
+      write_m1_marker "$M1_OVERRIDE_MARKER"
+      [ $? -eq 0 ] || die "M1 検証印を書けない: $M1_OVERRIDE_MARKER"
+      create_m1_global_lock
+      [ $? -eq 0 ] || die "M1 検証の global lock を作れない: $M1_GLOBAL_LOCK"
+      M1_OVERRIDE_ACTIVE=1
+      echo
+      echo "  SSTP_M1_LOCAL_VERIFICATION=1 — M1 が未解決のまま続行します。"
+      echo "        この成果物は対処の検証専用です。第三者配布・公開・常用インストールは禁止です。"
+      echo "        記録には触れていません（VERDICT/RESOLUTION は変更できません）。"
+      echo "        印（外側）: $M1_OVERRIDE_MARKER"
+      echo "        印（署名対象内）: $M1_BUNDLE_MARKER"
+      echo "        global lock: $M1_GLOBAL_LOCK"
+    else
+      if [ "$RC" -ne 1 ]; then
+        die "release security gate が予期しない rc=${RC} で出荷を拒否した"
+      fi
+      echo
+      echo "  ★ 対処を検証するためのビルドなら、検証レーンを使ってください:"
+      echo "       SSTP_M1_LOCAL_VERIFICATION=1 <同じコマンド>"
+      echo "     （記録には触れません。成果物に配布禁止の印が残ります）"
+      echo "     理由: 拡張の挙動は probe ビルドでは測れないため、検証には notarize 可能な版が必要です。"
+      die "release security gate が出荷を拒否した（rc=${RC}）"
+    fi
+  else
+    ok "release security gate: M1 の出荷条件を満たした"
+    if [ -e "$M1_OVERRIDE_MARKER" ] || [ -L "$M1_OVERRIDE_MARKER" ]; then
+      echo
+      echo "  ⚠️⚠️  過去の M1 検証ビルドの印が残っています: $M1_OVERRIDE_MARKER"
+      echo "      配布版を作る前に、検証成果物を撤去し、この印を意図的に削除してください。"
+      echo "      （自動では削除しません。削除後に配布版を作り直してください。）"
+      die "M1 検証ビルドの印が残っているため、配布版の作成を拒否した"
+    fi
+    if [ -e "$M1_GLOBAL_LOCK" ] || [ -L "$M1_GLOBAL_LOCK" ]; then
+      echo
+      echo "  ⚠️⚠️  M1 検証の global lock が残っています: $M1_GLOBAL_LOCK"
+      echo "      別の SSTP_OUT_DIR を指定しても、配布版の作成は許可されません。"
+      echo "      実測・記録更新・検証成果物の撤去後にだけ、内容を確認して明示的に削除してください。"
+      die "M1 検証の global lock が残っているため、配布版の作成を拒否した"
+    fi
+  fi
 else
   # なぜ対象外かを必ず名指しする（黙ってスキップすると「通った」と読める）。
   if [ "$MODE" != "devid" ]; then
@@ -148,7 +374,11 @@ else
     echo "  release gate: 対象外（SSTP_TIMESTAMP=off ⇒ notarize 不可。配布経路ではない）"
   fi
 fi
-
+if [ "$DISTRIBUTABLE" != "1" ] \
+   && { [ -e "$M1_OVERRIDE_MARKER" ] || [ -L "$M1_OVERRIDE_MARKER" ]; }; then
+  echo "  ⚠️⚠️  過去の M1 検証ビルドの印が残っています: $M1_OVERRIDE_MARKER"
+  echo "      配布版を作る前に、検証成果物を撤去して印を意図的に削除してください。"
+fi
 PROBE_MARKER="$OUT_DIR/PROBE-BUILD-DO-NOT-DISTRIBUTE"
 if [ "$PROBES" = "1" ]; then
   mkdir -p "$OUT_DIR"
@@ -453,6 +683,16 @@ if [ "$MODE" = "devid" ]; then
 fi
 ok "layout written"
 
+if [ "$M1_OVERRIDE_ACTIVE" = "1" ]; then
+  # This file is added before codesign so it is covered by the signed bundle's
+  # resource seal as well as by the durable marker beside the output.
+  [ -d "$APP/Contents/Resources" ] || die "署名前の M1 検証印用 Resources が無い: $APP/Contents/Resources"
+  write_m1_marker "$M1_BUNDLE_MARKER"
+  [ $? -eq 0 ] || die "M1 検証印を署名前のバンドルへ書けない: $M1_BUNDLE_MARKER"
+  ok "M1 verification marker embedded before signing"
+fi
+rm -f "$M1_GATE_RECORD_LINES"
+
 # ─────────────────────────────────────────────────────────────────────────
 step "成果物の検査（空のバンドルで成功を印字しない）"
 DEST_BIN="$APP/Contents/MacOS/$EXECUTABLE"
@@ -712,10 +952,54 @@ if [ "$PROBES" = "0" ]; then
                  || die "出荷版の probe フラグ拒否が exit ${RC}（64 を期待）"
 fi
 
+# 最後の自己検査後に、署名を独立してもう一度検証する。前段の検証が
+# PASS でも、その後の処理で bundle が変われば出荷してはならない。
+step "最終署名検証（app + system extension）"
+for FINAL_TARGET in "$APP" "$SYSEX"; do
+  codesign --verify --deep --strict --verbose=2 "$FINAL_TARGET" 2>&1 | sed 's/^/  | /'
+  FINAL_STATUS=("${PIPESTATUS[@]}")
+  FINAL_RC="${FINAL_STATUS[0]}"
+  FINAL_TEE_RC="${FINAL_STATUS[1]}"
+  [ "$FINAL_TEE_RC" -eq 0 ] || die "最終署名検証の出力処理に失敗した (rc=${FINAL_TEE_RC})"
+  [ "$FINAL_RC" -eq 0 ] || die "最終署名検証が失敗した: $FINAL_TARGET (rc=${FINAL_RC})"
+  ok "最終署名検証: $(basename "$FINAL_TARGET") exit 0"
+done
+if [ "$MODE" = "devid" ] && [ "$TIMESTAMP_MODE" != "off" ]; then
+  for FINAL_TARGET in "$APP" "$SYSEX"; do
+    FINAL_TS=$(codesign -dvvv "$FINAL_TARGET" 2>&1 | grep -c '^Timestamp=')
+    [ "$FINAL_TS" -ge 1 ] || die "最終署名検証で secure timestamp が無い: $FINAL_TARGET"
+    ok "最終署名検証: $(basename "$FINAL_TARGET") に secure timestamp あり"
+  done
+fi
+if [ "$M1_OVERRIDE_ACTIVE" = "1" ]; then
+  [ -f "$M1_BUNDLE_MARKER" ] && [ -s "$M1_BUNDLE_MARKER" ] \
+    || die "署名対象内の M1 検証印が最終成果物に無い: $M1_BUNDLE_MARKER"
+  M1_CODE_RESOURCES="$APP/Contents/_CodeSignature/CodeResources"
+  [ -f "$M1_CODE_RESOURCES" ] || die "app の CodeResources が無い: $M1_CODE_RESOURCES"
+  plutil -p "$M1_CODE_RESOURCES" 2>/dev/null | grep -qF "Resources/$M1_MARKER_NAME.txt"
+  M1_CODE_RC=$?
+  [ "$M1_CODE_RC" -eq 0 ] || die "M1 検証印が CodeResources に含まれていない"
+  ok "M1 verification marker is present in app CodeResources"
+fi
+
 echo "OK  $APP"
 echo "    署名: $MODE / entitlements: $VARIANT"
 echo
-if [ "$PROBES" = "1" ]; then
+if [ "$M1_OVERRIDE_ACTIVE" = "1" ]; then
+  M1_ZIP="$OUT_DIR/SSTPClient-M1-verification.zip"
+  echo "⚠️⚠️ これは M1 ローカル検証ビルドです。第三者配布・公開・常用インストールは禁止です。"
+  echo "    出力名に (M1 verification) を含み、外側と署名対象内の両方に配布禁止の印があります。"
+  echo "    M1 対処の実機検証に限り、この専用名の zip を notarize/staple できます。"
+  echo "      ditto -c -k --keepParent \"$APP\" \"$M1_ZIP\""
+  echo "      xcrun notarytool submit \"$M1_ZIP\" --keychain-profile \"SSTP-NOTARY\" --wait"
+  echo "      xcrun stapler staple \"$APP\""
+  echo "    global lock: $M1_GLOBAL_LOCK"
+  echo "    M1 の実測・記録更新・検証成果物の撤去が完了するまで、global lock は削除禁止です。"
+  echo "    marker内容を確認した後の明示的cleanup例:"
+  echo "      rm -f \"$M1_GLOBAL_LOCK/LOCK\" && rmdir \"$M1_GLOBAL_LOCK\""
+  echo "    検証が済み、出荷する場合は検証成果物を撤去して印を意図的に削除し、通常版を作り直してください。"
+  echo
+elif [ "$PROBES" = "1" ]; then
   echo "⚠️ これは probe 検証ビルドです。配布・notarize・常用インストールは禁止です。"
   echo
   echo "  ★ この版では **システム拡張を有効化できません**（実測 2026-08-31）:"

@@ -6,10 +6,9 @@
 //   読めるので気づけない）。同じ罠を踏まないよう、プロファイルと同じ
 //   「App Group コンテナ内のファイル + 読み戻し確認」の形にする。
 //
-// ★ 既定は**漏れない側**。M1 の実測で `systemKeychain` はこの Mac の全 OS ユーザーから
-//   読めることが確定しているので、既定にしてはならない。
-//   既定は `rootFile`（ログイン不在でも成立する側）とする。
-//   ⇒ 設定ファイルが無い・壊れている・未知の値のときも、ここへ倒れる。
+// ★ v22 の production lane は `rootFile` だけ。M1 の実測で `systemKeychain` はこの Mac
+//   の全 OS ユーザーから読め、実機で `appSupplied` の provider-message も届かなかった。
+//   保存済みの両 legacy 値は読み込み時に rootFile へ明示移行する。
 
 import Foundation
 import SSTPCore
@@ -31,17 +30,32 @@ enum CredentialStrategyStore {
     static var path: String { url?.path ?? "(コンテナが取れない)" }
 
     /// いまの選択。読めない・壊れている・未知の値なら `fallback`。
+    /// 保存済みのlegacy laneは rootFileへ書き戻して明示移行する。
     static var current: CredentialStrategy {
         guard let url,
               let raw = try? String(contentsOf: url, encoding: .utf8) else { return fallback }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return CredentialStrategy(rawValue: trimmed) ?? fallback
+        let resolution = CredentialStrategy.resolve(configuration: [
+            CredentialStrategy.configurationKey: trimmed
+        ])
+        if trimmed == CredentialStrategy.systemKeychain.rawValue
+            || trimmed == CredentialStrategy.appSupplied.rawValue {
+            // Do not keep retrying a known-broken lane on every launch. The
+            // write is best-effort; resolution still remains rootFile if the
+            // container is unavailable or read-only.
+            try? Data((CredentialStrategy.rootFile.rawValue + "\n").utf8)
+                .write(to: url, options: [.atomic])
+        }
+        return resolution.strategy
     }
 
     /// 選択を保存し、**書けたことを読み直して確かめる**。
     /// 失敗したら理由を返す（黙って捨てない）。
     @discardableResult
     static func save(_ strategy: CredentialStrategy) -> String? {
+        guard CredentialStrategy.availableCases.contains(strategy) else {
+            return "この資格情報経路は無効です。root-file を選択してください。"
+        }
         guard let url else { return "App Group コンテナが取れません。" }
         do {
             try Data((strategy.rawValue + "\n").utf8).write(to: url, options: [.atomic])

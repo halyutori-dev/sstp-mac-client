@@ -60,4 +60,19 @@ public struct AuthSession {
             throw error
         }
     }
+
+    /// Erase authenticator-owned derived material when the driver leaves the
+    /// session. The protocol existential otherwise keeps the authenticator alive.
+    mutating func clearSensitiveState() {
+        if var clearable = authenticator as? any SensitiveStateClearable {
+            clearable.clearSensitiveState()
+            authenticator = clearable
+        }
+        // A successful AuthSession also retains the derived MPPE result in its
+        // public state. Clear that copy before the session is released.
+        if case .succeeded(let success) = state, var keys = success.mppeKeys {
+            keys.zeroize()
+            state = .succeeded(AuthSuccess(mppeKeys: keys))
+        }
+    }
 }

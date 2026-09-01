@@ -2,7 +2,7 @@
 
 「まだ直していないバグ」は `known-issues.md`。こちらは**当面直さないと決めたもの**。
 
-## System キーチェーン資格情報は OS ユーザー単位の分離ではない
+## System キーチェーン資格情報は OS ユーザー単位の分離ではない（歴史的測定）
 
 資格情報の項目のキーは `(service, account)` で、`service` は**固定文字列**
 （`com.ratrun.sstpclient.vpn`）、`account` は `--user` の値である。
@@ -16,45 +16,39 @@
 ★ ここは以前 `(host, username)` と書かれていた（計画の記述を引き継いだもの）。
 実装に host は入っておらず、分離を過大に見せる誤りだったので実装を読み直して訂正した。
 
-非 root から秘密が読めるという M1 の測定結果が `READABLE` で未解決、または測定不能の
-`INCONCLUSIVE` の間、`build-app.sh` は **notarize 可能な成果物の生成を停止する**
+非 root から秘密が読めるという M1 の測定結果は歴史的事実として `READABLE` のまま記録する。
+現行 v22 は System キーチェーンを使用しないため、`build-app.sh` は独立の rootFile
+解決証拠と出荷ゲートの判定を使う。
 （対象の決め方は下の「出荷ゲートは『notarize 可能な成果物』を対象にする」を参照）。
 出荷を通すのは `DENIED`、または `READABLE` と解決済みマークの組み合わせだけ
 （正確な行形式は `docs/security-measurements.md`）。
 
-`sstpcred --install` は M1 の判定に**関係なく続行する**（復旧経路を塞がないため）。
-保存の前に「この資格情報はこの Mac の全 OS ユーザーで共有される」という**設計上つねに
-真な事実**を警告として出す（実装済み。`scripts/test-sstpcred-warning.sh` が実バイナリで固定）。
-★ 未実装: 測定に基づく分岐（install 時に非 root 可読性を実測し、判定不能なら die、
-`--allow-unverified-acl` で続行）。これは WP12 の仕事で、M1 が未実測の間は着手できない。
+旧 System キーチェーン項目は v22 の provider が読まず、接続経路にも使用しない。
+現行の資格情報導入は `sstpcred --install-file` による rootFile 保存で、root:wheel・0600・
+ACLなしを要求する。旧項目の READABLE 記録は、現行経路が安全になったことを示すものではなく、
+歴史的な保管方式の測定結果である。
 
 OS ユーザーごとの資格情報分離（uid を鍵導出へ加えることを含む）は、root のシステム
 拡張が対象ユーザーを知る方法を確認してから別途設計するため、本変更では実施しない。
 
-## 案 A（root 専用ファイル）の制限
+## 現行 rootFile の制限
 
 `credential.bin` は **1 組の (username, secret) しか持たない**。username の違う
 プロファイルを案 A で使うには、切り替えのたびに
 `sudo sstpcred --install-file --user <名前>` を実行し直す必要がある。
 一致しない資格情報は**名前付きエラーで拒否する**（黙って別の資格情報で認証を
-試すと、サーバ側でアカウントロックを招きうる）。案 C（接続時にアプリが渡す）は
-username ごとに項目を持てるのでこの制限は無い。
+試すと、サーバ側でアカウントロックを招きうる）。appSupplied は実機で成立しなかったため
+現行 UI/runtime から除外され、接続時の代替経路にはならない。
 
 また案 A は**保存時の暗号化を持たない**（0600 の平文）。非 root からは POSIX DAC が
 カーネルで守るが、FileVault の外へ出たコピー（バックアップ等）は露出面になる。
 
-## 案 C（接続時にアプリが渡す）の制限
+## 旧 appSupplied の実機結果（履歴）
 
-秘密は `startVPNTunnel(options:)` で XPC を越える。アプリは自分が作ったバッファを
-ゼロ消去するが、**OS 側に残った複製は消せない**（libxpc のシリアライズ、カーネルの
-Mach メッセージ、`nesessionmanager` の通過コピー）。消せるのは自分のバッファまでで、
-それ以上は主張しない。露出先は root デーモン／カーネルのメモリで、現状の
-securityd 経由の読み出しと**同じ露出クラス**である（保存時の露出は改善し、
-転送時の露出は悪化しない）。
-
-案 C は**アプリが動いているときだけ**成立する。この製品は on-demand を意図的に
-切っており（`isOnDemandEnabled = false`）再接続もアプリ主導なので、要件違反には
-ならない。
+v21 notarized 実機では public marker は start options に到達したが、provider-message は
+一度も `handleAppMessage` に届かなかった。従って appSupplied は機能 lane として未成立で、
+秘密を start options に載せる現行仕様は存在しない。暗号化 transport の型は将来検証用に
+残るが、v22 production runtime からは到達できない。
 
 ## 出荷ゲートは「notarize 可能な成果物」を対象にする
 

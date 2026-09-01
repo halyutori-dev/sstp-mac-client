@@ -6,9 +6,10 @@ import XCTest
 
 final class CredentialStrategyTests: XCTestCase {
 
-    func testAllThreeStrategiesExistAndRoundTrip() {
-        XCTAssertEqual(CredentialStrategy.allCases.count, 3)
-        for s in CredentialStrategy.allCases {
+    func testProductionStrategiesExcludeLegacySystemKeychain() {
+        XCTAssertEqual(CredentialStrategy.availableCases, [.rootFile])
+        XCTAssertEqual(CredentialStrategy.allCases.count, 3) // legacy decode sentinel remains
+        for s in CredentialStrategy.availableCases {
             XCTAssertEqual(CredentialStrategy(rawValue: s.rawValue), s)
             XCTAssertFalse(s.displayName.isEmpty)
         }
@@ -41,16 +42,19 @@ final class CredentialStrategyTests: XCTestCase {
 
     /// 正しい値は素直に通ること（逆方向の観測床。これが無いと「常に fallback」でも上が緑）。
     func testExplicitValuesAreHonoured() {
-        for s in CredentialStrategy.allCases {
+        for s in CredentialStrategy.availableCases {
             let got = CredentialStrategy.from(configuration: [
                 CredentialStrategy.configurationKey: s.rawValue,
             ])
             XCTAssertEqual(got, s, "明示した経路が通らない: \(s.rawValue)")
         }
-        // systemKeychain も**明示すれば**選べる（移行のため）。
+        // Legacy system-keychain values explicitly migrate to safe fallback.
         XCTAssertEqual(CredentialStrategy.from(configuration: [
             CredentialStrategy.configurationKey: "system-keychain",
-        ]), .systemKeychain)
+        ]), .rootFile)
+        XCTAssertEqual(CredentialStrategy.from(configuration: [
+            CredentialStrategy.configurationKey: "app-supplied",
+        ]), .rootFile)
     }
 
     /// ★ `origin` が「設定にあった」と「壊れていて倒れた」を区別すること。
@@ -58,7 +62,7 @@ final class CredentialStrategyTests: XCTestCase {
     ///   ログに `root-file` とだけ出ると、設定がそうだったのか、設定が壊れて
     ///   倒れたのかが分からない。比較の記録としては別の事実なので分ける。
     func testResolutionDistinguishesExplicitFromFallback() {
-        for s in CredentialStrategy.allCases {
+        for s in CredentialStrategy.availableCases {
             let r = CredentialStrategy.resolve(configuration: [
                 CredentialStrategy.configurationKey: s.rawValue,
             ])
@@ -66,6 +70,16 @@ final class CredentialStrategyTests: XCTestCase {
             XCTAssertTrue(r.wasExplicit, "明示した値が fallback 扱いになっている")
             XCTAssertEqual(r.origin, "explicit")
         }
+        let legacy = CredentialStrategy.resolve(configuration: [
+            CredentialStrategy.configurationKey: "system-keychain",
+        ])
+        XCTAssertEqual(legacy.strategy, .rootFile)
+        XCTAssertFalse(legacy.wasExplicit)
+        let retired = CredentialStrategy.resolve(configuration: [
+            CredentialStrategy.configurationKey: "app-supplied",
+        ])
+        XCTAssertEqual(retired.strategy, .rootFile)
+        XCTAssertFalse(retired.wasExplicit)
         for bad in ["", "nonsense", "SYSTEM-KEYCHAIN"] {
             let r = CredentialStrategy.resolve(configuration: [
                 CredentialStrategy.configurationKey: bad,

@@ -1,7 +1,8 @@
 #if SSTP_PROBES
 
-// VPNCredentialCommand.swift — `--set-credential`。パスワードを**標準入力から**受け取り、
-// アプリのアクセスグループの Keychain に入れ、その永続参照を VPN 構成に載せる。
+// VPNCredentialCommand.swift — probe-only legacy `--set-credential` command.
+// Production/runtime credential paths do not use this NetworkExtension reference;
+// v22 production reads the root-only credential file.
 //
 // ★ パスワードは argv に出さない（`ps` と shell history と transcript に残る）。
 //   ファイルにも書かない。stdin 一本。
@@ -83,7 +84,7 @@ enum VPNCredentialCommand {
                     "port": NSNumber(value: port),
                     "sni": sni,
                     "auth": authRaw,
-                    // 拡張が System キーチェーンを引くときのサービス名。
+                    // Legacy probe-only keychain service; production provider does not read it.
                     "keychainService": VPNCredentialStore.service,
                     // 経路の広さ。既定は VPN 内部レンジだけ（"all" にすると全通信が
                     // トンネルへ吸われる。データプレーンを検証する前にやらない）。

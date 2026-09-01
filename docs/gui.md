@@ -156,7 +156,7 @@ VPN クライアントではない。
 
 ---
 
-## 資格情報の置き場所（実測で 2 経路が潰れた結果）
+## 資格情報の置き場所（v22 出荷仕様）
 
 システム拡張は **root (euid=0) で動く**。これが資格情報の設計をほぼ決めてしまう。
 
@@ -239,44 +239,27 @@ NSUnderlyingError=… NSPOSIXErrorDomain Code=1 "Operation not permitted"
 log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' --style compact
 ```
 
-### 採用: System キーチェーン
+### 採用: rootFile（v22）
 
-root が読める暗号化された格納庫。plist に平文で置くより明確に良く、しかも
-**アプリが動いていなくても読める**ので on-demand と再接続でも成立する
-（`startTunnel(options:)` が nil であることは実測済みなので、これは要件）。
+出荷版の資格情報経路は root 専用 `credential.bin` の単一 lane。System キーチェーンは
+歴史的測定で非 root 可読だったため runtime から除外し、appSupplied も v21実機で
+provider-message未達だったため除外する。provider は explicit `root-file` 以外を接続前に
+拒否し、別経路へ暗黙 fallback しない。
 
-導入は**利用者の 1 回の管理者操作**が必要（アプリはサンドボックス下の非 root なので
-System キーチェーンに書けない）:
+導入は管理者操作で行う。パスワードは argv・履歴へ出さず、専用ツールが対話で受け取る:
 
 ```
-sudo security add-generic-password -a test -s com.ratrun.sstpclient.vpn -w -U -A /Library/Keychains/System.keychain
+sudo sstpcred --install-file --user test
 ```
 
-* `-w` に値を書かない → 対話で聞かれる。**argv に出さない**（`ps` と履歴に残るため）
-* `-U` 既存なら更新
-* `-A` ACL を絞らない。**トレードオフ**: 本来は `-T <拡張の実行ファイル>` で絞りたいが、
-  拡張の実体パスは `/Library/SystemExtensions/<UUID>/…` で**バージョン更新ごとに変わる**
-  ので、`-T` だと更新のたびに壊れる。
-  ★ 訂正（2026-08-30）: ここには「項目は root 専用の System キーチェーンにあるので
-  実質的な露出は root に限られる」と書いていたが、**実測で偽と判明した**。
-  非 root プロセスがこの形の項目を読めた（`docs/security-measurements.md`）。
-  出荷ゲートは notarize 可能な成果物の生成を止めている。
+`sstpcred --install-file` は root:wheel、0600、ACLなしで候補へ atomic に保存し、provider
+が利用できる候補を読み戻して検証する。候補が複数あっても同じrecordだけを有効とし、
+不一致やusername不一致は fail-closed で拒否する。
 
-削除:
-```
-sudo security delete-generic-password -s com.ratrun.sstpclient.vpn /Library/Keychains/System.keychain
-```
+旧 System キーチェーン項目が残っていても provider は読み取らない。不要なら管理者操作で
+削除できるが、現行接続の成立条件ではない。
 
-### 拡張が試す順序
-
-1. **System キーチェーン**（service + account）— 本筋
-2. `passwordReference`（アプリのアクセスグループ）— appex ならここが通る
-3. アプリからの XPC 受領 — 接続後の更新用
-
-どれも取れなければ**認証へ進まずに失敗する**。「資格情報が無い」を「認証不要」に
-読み替えない（fail-closed）。
-
-### 実測で判明: `security add-generic-password` では argv を避けられない
+### 旧 System キーチェーン導入手順（履歴）
 
 `-w` は **必ず次のトークンを値として食う**。実測:
 
@@ -289,21 +272,21 @@ security add-generic-password -a probe -s SVC -w -U -A <keychain>
 位置引数で最後なので**両立しない**（後ろに置くと Usage エラー）。
 `-w "$PW"` と書けば動くが、パスワードが argv に出る（`ps` と履歴）。
 
-⇒ 専用の管理ツール `sstpcred` を用意した。端末からエコーなしで読み、
-Security API で System キーチェーンへ直接書く。argv にもファイルにも履歴にも出さない。
+⇒ 旧 System キーチェーン向けに専用の管理ツール `sstpcred` を用意した。これは v22 の
+出荷経路ではない。現行は `--install-file` で rootFile に保存する。
 
 ```
 swift build -c release --product sstpcred
-sudo .build/release/sstpcred --install --user test    # パスワードは対話で聞かれる
-sudo .build/release/sstpcred --verify  --user test    # 存在と長さだけ表示
-sudo .build/release/sstpcred --remove  --user test
+sudo .build/release/sstpcred --install --user test    # 旧 System 経路（履歴）
+sudo .build/release/sstpcred --verify  --user test    # 旧 System 経路（履歴）
+sudo .build/release/sstpcred --remove  --user test    # 旧 System 経路（履歴）
 .build/release/sstpcred --selftest                   # API 経路の自己検査（root 不要）
 ```
 
-`--install` は 4 バイト未満を**拒否する**（"-U" のような取り違えを黙って保存しないため）。
-保存後に読み戻して長さの一致まで確認する（「保存できた」と「読み戻せる」は別）。
+旧 `--install` は 4 バイト未満を**拒否する**。現行の出荷導入は上記の
+`sudo sstpcred --install-file --user test` である。
 
-### ACL の罠（実測）
+### ACL の罠（旧 System キーチェーンの実測）
 
 `SecKeychainAddGenericPassword` が作る項目は **作成元アプリだけを信頼する ACL** を持つ。
 拡張は別バイナリなので読めず、キーチェーンは利用者に許可を求めようとするが拡張には

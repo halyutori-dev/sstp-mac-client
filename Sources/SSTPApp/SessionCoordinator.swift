@@ -23,7 +23,6 @@ enum DefaultEndpoint {
     static let host = "vpn624027891.vpnazure.net"
     static let port = 443
     static let user = "test"
-    static let keychainService = "sstp-live"
 }
 
 struct LadderLine: Identifiable, Sendable {
@@ -289,10 +288,8 @@ final class SessionCoordinator: ObservableObject {
             reconnect.resetForManualConnect()
             cancelReconnect(userInitiated: false)
         }
-        // ★ パスワードはこのアプリでは扱えない。拡張は root で動くので System
-        //   キーチェーンを読み、アプリはサンドボックス下の非 root なのでそこに書けない。
-        //   導入は一度だけ `sudo ./build/sstpcred --install --user <name>`
-        //   （プロファイル登録時のダイアログがこのコマンドを出す）。
+        // ★ パスワードはこのアプリでは直接扱わない。v22 production は
+        //   `CredentialStrategyStore.current` が選ぶ root 専用ファイルだけを使う。
         // ★ 自動再接続の試行ではログを消さない。
         //   消すと「切れました → 2 秒待って再接続します（1/5）」という**経緯が消え**、
         //   利用者から見ると勝手に繋ぎ直されただけになる。理由を渡す経路が無い以上、
@@ -303,7 +300,8 @@ final class SessionCoordinator: ObservableObject {
         store.beginConnecting(stage: .tls)
         append("接続開始 \(profile.name) — \(profile.destinationLabel) "
                + "auth=\(profile.auth.rawValue) routes=\(routesMode)")
-        append("資格情報は System キーチェーン (\(VPNCredentialStore.service)) から拡張が読みます。")
+        let selectedStrategy = CredentialStrategyStore.current
+        append(CredentialSetupInstructions.logLine(for: selectedStrategy))
 
         let endpoint = TunnelController.Endpoint(
             host: profile.host,
@@ -321,7 +319,7 @@ final class SessionCoordinator: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.tunnel.connect(endpoint)
+                try await self.tunnel.connect(endpoint, credentialStrategy: selectedStrategy)
                 self.append("トンネルの開始を要求しました。状態は毎秒読み直します。")
             } catch {
                 self.append("FAILED \(error)")
@@ -368,10 +366,9 @@ final class SessionCoordinator: ObservableObject {
             reconnect.registerConnected()
             finishReconnectAttempt(succeeded: true)
             if establishedAt == nil { establishedAt = .now }
-            // ★ アドレスと実際に入った経路は**拡張のプロセス内にしかない**ので、
-            //   `sendProviderMessage` で問い合わせた実測値を使う（`TunnelController`）。
-            //   届いていなければ「不明」と言う — 範囲を捏造しない
-            //   （画面に出した範囲を利用者は確かめる手段を持たない）。
+            // ★ アドレスと実際に入った経路は拡張の内部状態ではなく、
+            //   `TunnelController` が utun を独立観測した値だけを使う。
+            //   provider-message の実機配送は成立しないため、届かない報告を待たない。
             store.established(address: tunnel.assignedAddress ?? "不明（拡張から未受信）",
                               dns: [],
                               scope: tunnel.routeScope)
@@ -397,10 +394,8 @@ final class SessionCoordinator: ObservableObject {
                 //   ここで `finished()`（未接続）にすると、原因も出さずに
                 //   「押したけど何も起きなかった」ように見える。それは黙った失敗。
                 //   理由は拡張のプロセス内にしかないので、読み方を文言で示す。
-                // ★ 理由は拡張のプロセス内にしかない。渡す経路は 2 つ潰したうえで
-                //   「root が group container 内のファイルへ書く」に落ち着いた
-                //   （UserDefaults は /var/root 配下・`sendProviderMessage` は未達。
-                //   どちらも実測）。読めなければ**知らないと言う**。
+                // ★ 理由は拡張のプロセス内にしかない。共有報告経路は実機で
+                //   成立しなかったため、読めなければ**知らないと言う**。
                 //   適当なエラーコードで埋めると誤誘導する
                 //   （実測: 「サーバ側で SSTP が有効か確認してください」と出た）。
                 if let reason = tunnel.providerFailureReason {

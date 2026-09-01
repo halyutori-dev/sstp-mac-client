@@ -11,8 +11,9 @@
 //                       root であることと sandbox は別（実測: root でも利用者の
 //                       group container へ書くと EPERM）。
 //     C (.appSupplied)  接続時にアプリが渡す。秘密は利用者のキーチェーンに置く。
-//                       未確認: **startVPNTunnel(options:) が sysex に届くか。**
-//                       sendProviderMessage は届かないことが実測済み。
+//                       実機で provider-message が sysex に届かないことが再現したため、
+//                       v22 の production lane からは除外する。暗号化 transport の
+//                       コア型は将来の再検証用に残すが、runtime からは到達できない。
 //
 // ★ なぜ probe ビルドで測らないのか（実測 2026-08-31）:
 //   `SSTP_PROBES=1` は secure timestamp を外すので notarize できず、notarize されて
@@ -22,36 +23,40 @@
 //   ⇒ **拡張側の挙動は probe ビルドでは一度も測れない。**
 //     だから両方を出荷版に実装し、設定 1 つで切り替えて比べる。
 //
-// ★ 選択は `providerConfiguration` で運ぶ。アプリ ⇄ 拡張の経路のうち、
-//   実測で**届くことが分かっているのはこれだけ**である
-//   （`sendProviderMessage` は届かない。`docs/gui.md` 潰れた経路 2）。
+// ★ production の選択は rootFile のみ。`providerConfiguration` には経路名を載せるが、
+//   資格情報本体は root 専用ファイルから拡張が読む。旧 appSupplied/system-keychain
+//   値は resolve で rootFile に正規化し、接続中の暗黙 fallback は行わない。
 
 import Foundation
 
 /// 拡張が資格情報を得る経路。
 public enum CredentialStrategy: String, Sendable, Codable, CaseIterable {
 
-    /// 現状の経路。**この Mac の全 OS ユーザーから秘密が読める**（M1 = READABLE）。
-    /// 移行のための後方互換としてのみ残す。既定にしてはならない。
+    /// 旧構成を読み戻すためだけに残した値。出荷/runtime経路では無効で、
+    /// resolve は rootFile へ安全に移行する。
     case systemKeychain = "system-keychain"
 
     /// 案 A: root 専用 `0600` ファイル。拡張は root なので読める（はず）。
     /// ログイン不在でも成立する。保存時の暗号化は失う（FileVault 依存）。
     case rootFile = "root-file"
 
-    /// 案 C: 接続時にアプリが `startVPNTunnel(options:)` で渡す。
-    /// 秘密は機械全体で共有される場所に置かない。ログイン中のみ成立する。
+    /// 旧案 C: 接続開始後、アプリが ephemeral AEAD provider-message で渡す。
+    /// v22 の production lane では無効。暗号化 transport の将来再検証用に型だけ残す。
     case appSupplied = "app-supplied"
 
     /// `providerConfiguration` に載せるキー。
     public static let configurationKey = "credentialStrategy"
+
+    /// Production UI/runtime choice. Both legacy values remain decodable so
+    /// old configurations can be migrated, but only rootFile is selectable.
+    public static let availableCases: [CredentialStrategy] = [.rootFile]
 
     /// 画面と診断に出す名前。
     public var displayName: String {
         switch self {
         case .systemKeychain: return "System キーチェーン（全ユーザーから読める）"
         case .rootFile:       return "root 専用ファイル"
-        case .appSupplied:    return "接続時にアプリが渡す"
+        case .appSupplied:    return "接続時にアプリが渡す（v22では無効）"
         }
     }
 
@@ -99,7 +104,8 @@ public enum CredentialStrategy: String, Sendable, Codable, CaseIterable {
     /// `providerConfiguration` から読む。**未知の値は fail-closed 側へ倒す。**
     public static func resolve(configuration: [String: Any]) -> Resolution {
         guard let raw = configuration[configurationKey] as? String,
-              let parsed = CredentialStrategy(rawValue: raw) else {
+              let parsed = CredentialStrategy(rawValue: raw),
+              parsed == .rootFile else {
             return Resolution(strategy: fallbackForUnknownValue, wasExplicit: false)
         }
         return Resolution(strategy: parsed, wasExplicit: true)

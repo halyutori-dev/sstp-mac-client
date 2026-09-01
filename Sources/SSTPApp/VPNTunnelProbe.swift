@@ -116,16 +116,10 @@ enum VPNTunnelProbe {
         try manager.connection.startVPNTunnel()
         say("startVPNTunnel returned（「開始を要求した」だけ。到達は状態で見る）")
 
-        // ★ 資格情報を XPC 経路で拡張へ渡す。
-        //   拡張は root で動くのでアプリの login キーチェーンを解決できない（実測:
-        //   errSecItemNotFound -25300, euid=0）。参照は届くが読めないので、
-        //   **アプリが読んで送る**。プロセス内のみで、ディスクにもログにも出さない。
-        if let account = (manager.protocolConfiguration as? NETunnelProviderProtocol)?.username,
-           !account.isEmpty {
-            sendCredential(account: account)
-        } else {
-            say("username が構成に無いので資格情報は送らない（ACK 診断モードになる）")
-        }
+        // Probe builds stay credential-free. Production v22 reads the root-only
+        // file through the normal controller/provider lane; this probe must not
+        // recreate a retired provider-message transport.
+        say("probe は資格情報を渡さない（v22 production は root-file 経路のみ）")
 
         // 毎秒読み直す。自分が保持している connection の status は更新されないので、
         // **毎回 loadAllFromPreferences から取り直す**のが要点。
@@ -134,74 +128,6 @@ enum VPNTunnelProbe {
         timer.setEventHandler { Task { await tick() } }
         timer.resume()
         poll = timer
-    }
-
-    /// 拡張へ資格情報を送る。セッションがまだ受け付けない段があるので**再試行する**。
-    /// 送れたことではなく、拡張が「受領」と返したことを成功とみなす。
-    private static func sendCredential(account: String) {
-        var secret: [UInt8]
-        do {
-            secret = try VPNCredentialStore.readSecret(account: account)
-        } catch {
-            say("credential 読み出し失敗: \(error)")
-            return
-        }
-        let payload: Data
-        do {
-            payload = Data(try ProviderMessage.encodeCredential(username: account, secret: secret))
-        } catch {
-            say("credential の枠組み化に失敗: \(error)")
-            for i in secret.indices { secret[i] = 0 }
-            return
-        }
-        for i in secret.indices { secret[i] = 0 }   // 送る形にした後は即潰す
-        say("credential 送信を試行 payload.len=\(payload.count)")
-
-        // 500ms ごとに最大 20 回。拡張が起動して XPC を受けられるまで待つ。
-        // ★ 試行回数は**引数で運ぶ**。可変変数をクロージャで捕まえると Swift 6 で
-        //   データ競合として弾かれるし、実際に競合しうる。
-        attemptSend(payload: payload, attempt: 1, maxAttempts: 20)
-    }
-
-    private static func attemptSend(payload: Data, attempt: Int, maxAttempts: Int) {
-        Task {
-            do {
-                let ms = try await NETunnelProviderManager.loadAllFromPreferences()
-                guard let session = ms.first?.connection as? NETunnelProviderSession else {
-                    retry(payload: payload, attempt: attempt, maxAttempts: maxAttempts,
-                          why: "セッションが取れない")
-                    return
-                }
-                // ★ `sendProviderMessage` は**例外を投げずに nil 応答**を返すことがある
-                //   （拡張がまだ XPC を受けられない段）。実測でこれを踏んだ:
-                //   アプリは「応答=(nil)」で成功したつもりになり、拡張は 20 秒待って
-                //   「届かなかった」と諦めていた。**nil も失敗として再試行する。**
-                //   受領の証拠は「拡張が accepted と答えたこと」だけ。
-                try session.sendProviderMessage(payload) { response in
-                    let text = response.flatMap { String(data: $0, encoding: .utf8) }
-                    if let text, text.contains("accepted") {
-                        say("credential 受領を確認 attempt=\(attempt) 応答=\(text)")
-                    } else {
-                        retry(payload: payload, attempt: attempt, maxAttempts: maxAttempts,
-                              why: "応答=\(text ?? "(nil)")")
-                    }
-                }
-            } catch {
-                retry(payload: payload, attempt: attempt, maxAttempts: maxAttempts,
-                      why: error.localizedDescription)
-            }
-        }
-    }
-
-    private static func retry(payload: Data, attempt: Int, maxAttempts: Int, why: String) {
-        guard attempt < maxAttempts else {
-            say("credential 送信を諦めた（\(attempt) 回）: \(why)")
-            return
-        }
-        if attempt % 5 == 0 { say("credential 再試行中 attempt=\(attempt) 理由=\(why)") }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            attemptSend(payload: payload, attempt: attempt + 1, maxAttempts: maxAttempts)
-        }
     }
 
     private static func name(_ s: NEVPNStatus) -> String {

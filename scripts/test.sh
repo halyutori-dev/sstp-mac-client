@@ -30,6 +30,15 @@ RC=$?
 bash scripts/measure-m1-keychain-acl.sh --dry-run
 RC=$?
 [ $RC -eq 0 ] || { echo "FAIL: M1 measure dry-run が非 0 終了 (rc=$RC)"; exit 1; }
+# rootFile 実機測定スクリプトの全boolean/negative-detection fixture。
+# 実測モードは root と接続中のVPNを要求するが、self-test は host state に触れない。
+ROOTFILE_AUDIT_OUT="$(python3 scripts/measure-m1-rootfile-cross-user.py --self-test 2>&1)"; RC=$?
+echo "$ROOTFILE_AUDIT_OUT"
+[ $RC -eq 0 ] || { echo "FAIL: rootFile measure self-test が非 0 終了 (rc=$RC)"; exit 1; }
+for ROOTFILE_CHECK in fixture_positive identity_drop_failure disconnected old_key marker secret duplicate_equal duplicate_mismatch result; do
+  echo "$ROOTFILE_AUDIT_OUT" | grep -q "^${ROOTFILE_CHECK}=true$" \
+    || { echo "FAIL: rootFile measure self-test の ${ROOTFILE_CHECK} がtrueではない"; exit 1; }
+done
 # ★ 利用者のロケール（UTF-8）でシェルが死なないこと。
 #   bash 3.2 は UTF-8 で `$VAR` の直後の多バイト文字を変数名に食う。
 #   検証シェルはロケール未設定（C）だったので、この壊れ方を一度も踏まなかった。
