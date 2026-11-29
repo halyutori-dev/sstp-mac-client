@@ -90,6 +90,13 @@ final class TunnelController: ObservableObject {
             ?? "com.ratrun.sstpclient.tunnel"
     }
 
+    private func ownedManagers(_ managers: [NETunnelProviderManager]) -> [NETunnelProviderManager] {
+        managers.filter {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                == Self.tunnelBundleIdentifier
+        }
+    }
+
     // MARK: - 観測
 
     /// 毎秒読み直す。**通知に頼らない**（上のコメントの理由）。
@@ -112,7 +119,16 @@ final class TunnelController: ObservableObject {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             lastPolledAt = Date()
-            guard let m = managers.first else {
+            let owned = ownedManagers(managers)
+            guard ProviderManagerSelection.choose(
+                providerBundleIdentifiers: managers.map {
+                    ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                }, expected: Self.tunnelBundleIdentifier) != .ambiguous else {
+                status = .invalid
+                lastErrorText = "SSTPのVPN構成が複数あるため状態を確定できません。"
+                return
+            }
+            guard let m = owned.first else {
                 status = .invalid
                 configuredRoutes = "（構成なし）"
                 return
@@ -201,7 +217,14 @@ final class TunnelController: ObservableObject {
         } catch {
             throw Failure.save("既存構成の読み出し: \(error.localizedDescription)")
         }
-        let manager = managers.first ?? NETunnelProviderManager()
+        let owned = ownedManagers(managers)
+        guard ProviderManagerSelection.choose(
+            providerBundleIdentifiers: managers.map {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+            }, expected: Self.tunnelBundleIdentifier) != .ambiguous else {
+            throw Failure.save("SSTPのVPN構成が複数あるため選択できません")
+        }
+        let manager = owned.first ?? NETunnelProviderManager()
 
         // ★ 既存の protocolConfiguration を引き継ぐ。作り直すと、別経路で入れた
         //   passwordReference のような項目を黙って消してしまう。
@@ -267,10 +290,156 @@ final class TunnelController: ObservableObject {
         await pollOnce()
     }
 
+    /// Explicit Gate A experiment. The only credential-bearing field is the
+    /// persistent reference; providerConfiguration contains public metadata
+    /// and the explicit probe markers only. This is never called by normal
+    /// connect/reconnect and does not accept start options.
+    func startGateAProbe(_ endpoint: Endpoint, persistentReference: Data) async throws {
+        guard !endpoint.host.isEmpty else { throw Failure.invalidEndpoint("ホストが空") }
+        guard !endpoint.username.isEmpty else { throw Failure.invalidEndpoint("ユーザー名が空") }
+        guard (1...65535).contains(endpoint.port) else {
+            throw Failure.invalidEndpoint("ポート \(endpoint.port)")
+        }
+        guard ["all", "vpn-subnet", "none"].contains(endpoint.routes) else {
+            throw Failure.invalidEndpoint("routes=\(endpoint.routes)")
+        }
+        guard !persistentReference.isEmpty else {
+            throw Failure.start("Credential Agent の参照がありません")
+        }
+        guard let profileID = endpoint.profileID else {
+            throw Failure.start("プロファイル識別子がありません")
+        }
+
+        let managers: [NETunnelProviderManager]
+        do {
+            managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        } catch {
+            throw Failure.save("既存構成の読み出し: \(error.localizedDescription)")
+        }
+        let owned = ownedManagers(managers)
+        guard ProviderManagerSelection.choose(
+            providerBundleIdentifiers: managers.map {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+            }, expected: Self.tunnelBundleIdentifier) != .ambiguous else {
+            throw Failure.save("SSTPのVPN構成が複数あるため選択できません")
+        }
+        let manager = owned.first ?? NETunnelProviderManager()
+        let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol)
+            ?? NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = Self.tunnelBundleIdentifier
+        proto.serverAddress = endpoint.host
+        proto.username = endpoint.username
+        proto.passwordReference = persistentReference
+        proto.providerConfiguration = CredentialAgentGateA.providerConfiguration(
+            profileID: profileID, host: endpoint.host, port: endpoint.port,
+            sni: endpoint.sni, routes: endpoint.routes)
+        manager.protocolConfiguration = proto
+        manager.localizedDescription = "SSTP Client — Gate A"
+        manager.isEnabled = true
+        manager.isOnDemandEnabled = false
+
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            throw Failure.save(error.localizedDescription)
+        }
+
+        interfacesBeforeConnect = TunnelInterfaceWitness.current()
+        var startedSession: NETunnelProviderSession?
+        do {
+            startedSession = manager.connection as? NETunnelProviderSession
+            // Deliberately no options: Gate A carries metadata/reference only.
+            try manager.connection.startVPNTunnel()
+        } catch {
+            startedSession?.stopVPNTunnel()
+            if error is CancellationError { throw error }
+            throw Failure.start(error.localizedDescription)
+        }
+        configuredRoutes = endpoint.routes
+        configuredProfileID = endpoint.profileID
+        await pollOnce()
+    }
+
+    /// Explicit Gate B experiment. This writes only public routing metadata and
+    /// the current login UID; no password, Keychain reference, or provider
+    /// message is involved.
+    func startGateBProbe(_ endpoint: Endpoint) async throws {
+        guard !endpoint.host.isEmpty else { throw Failure.invalidEndpoint("ホストが空") }
+        guard !endpoint.username.isEmpty else { throw Failure.invalidEndpoint("ユーザー名が空") }
+        guard (1...65535).contains(endpoint.port) else {
+            throw Failure.invalidEndpoint("ポート \(endpoint.port)")
+        }
+        guard ["all", "vpn-subnet", "none"].contains(endpoint.routes) else {
+            throw Failure.invalidEndpoint("routes=\(endpoint.routes)")
+        }
+        guard let profileID = endpoint.profileID else {
+            throw Failure.start("プロファイル識別子がありません")
+        }
+        let userUID = UInt32(getuid())
+        guard userUID > 0 else { throw Failure.start("Gate BのUIDが不正です") }
+
+        let managers: [NETunnelProviderManager]
+        do {
+            managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        } catch {
+            throw Failure.save("既存構成の読み出し: \(error.localizedDescription)")
+        }
+        let owned = ownedManagers(managers)
+        guard ProviderManagerSelection.choose(
+            providerBundleIdentifiers: managers.map {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+            }, expected: Self.tunnelBundleIdentifier) != .ambiguous else {
+            throw Failure.save("SSTPのVPN構成が複数あるため選択できません")
+        }
+        let manager = owned.first ?? NETunnelProviderManager()
+        let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol)
+            ?? NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = Self.tunnelBundleIdentifier
+        proto.serverAddress = endpoint.host
+        proto.username = endpoint.username
+        proto.passwordReference = nil
+        proto.providerConfiguration = CredentialBrokerGateB.providerConfiguration(
+            profileID: profileID, host: endpoint.host, port: endpoint.port,
+            sni: endpoint.sni, routes: endpoint.routes, userUID: userUID)
+        manager.protocolConfiguration = proto
+        manager.localizedDescription = "SSTP Client — Gate B"
+        manager.isEnabled = true
+        manager.isOnDemandEnabled = false
+
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            throw Failure.save(error.localizedDescription)
+        }
+        interfacesBeforeConnect = TunnelInterfaceWitness.current()
+        var startedSession: NETunnelProviderSession?
+        do {
+            startedSession = manager.connection as? NETunnelProviderSession
+            try manager.connection.startVPNTunnel()
+        } catch {
+            startedSession?.stopVPNTunnel()
+            if error is CancellationError { throw error }
+            throw Failure.start(error.localizedDescription)
+        }
+        configuredRoutes = endpoint.routes
+        configuredProfileID = endpoint.profileID
+        await pollOnce()
+    }
+
     func disconnect() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            managers.first?.connection.stopVPNTunnel()
+            let owned = ownedManagers(managers)
+            guard ProviderManagerSelection.choose(
+                providerBundleIdentifiers: managers.map {
+                    ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                }, expected: Self.tunnelBundleIdentifier) != .ambiguous else {
+                lastErrorText = "SSTPのVPN構成が複数あるため切断できません。"
+                return
+            }
+            owned.first?.connection.stopVPNTunnel()
         } catch {
             lastErrorText = "切断要求に失敗: \(error.localizedDescription)"
         }

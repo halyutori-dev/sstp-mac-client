@@ -4,6 +4,9 @@
 set -uo pipefail
 FLOOR="${TEST_FLOOR:-22}"
 cd "$(dirname "$0")/.."
+bash scripts/test-gitignore-shell.sh
+RC=$?
+[ $RC -eq 0 ] || { echo "FAIL: gitignore shell test が非 0 終了 (rc=$RC)"; exit 1; }
 bash scripts/test-release-security-gate.sh
 RC=$?
 [ $RC -eq 0 ] || { echo "FAIL: R4-1 release security gate test が非 0 終了 (rc=$RC)"; exit 1; }

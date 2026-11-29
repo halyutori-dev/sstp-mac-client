@@ -9,3 +9,29 @@ build/
 
 # provisioning profile などローカル環境固有の資材（秘密ではないが source ではない）。
 tmp/
+
+# Local signing, notarization, and credential material. These patterns are
+# intentionally filename-based so the same protection applies when a caller
+# changes the temporary directory layout.
+*.p8
+*.p12
+*.provisionprofile
+*.mobileprovision
+*.key
+*.pem
+*.xcarchive
+*.dSYM
+*.dSYM.zip
+AuthKey_*.p8
+.env
+.env.*
+credential.bin
+
+# Conventional non-secret environment templates are the only exceptions.
+!.env.example
+!.env.sample
+!.env.template
+
+# There are deliberately no fixture exceptions for protected-looking names.
+# Synthetic fixtures must use a non-secret extension/encoded representation or
+# be individually force-added after review.

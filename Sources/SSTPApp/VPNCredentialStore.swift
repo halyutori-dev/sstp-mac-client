@@ -110,22 +110,6 @@ enum VPNCredentialStore {
         return d.count
     }
 
-    /// 秘密のバイト列を読む。**アプリだけが使う**（アプリは項目の作成者なので読める）。
-    /// 呼び出し側は使い終わったらゼロで潰す責任を持つ。
-    static func readSecret(account: String) throws -> [UInt8] {
-        var q = baseQuery(account: account)
-        q[kSecReturnData as String] = true
-        var out: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &out)
-        guard status == errSecSuccess else {
-            throw VPNCredentialStoreError.keychain("SecItemCopyMatching(data)", status)
-        }
-        guard let d = out as? Data, !d.isEmpty else {
-            throw VPNCredentialStoreError.keychain("空か型違い", errSecInternalError)
-        }
-        return [UInt8](d)
-    }
-
     static func delete(account: String) {
         SecItemDelete(baseQuery(account: account) as CFDictionary)
     }

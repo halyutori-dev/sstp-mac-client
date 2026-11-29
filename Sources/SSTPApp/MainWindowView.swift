@@ -28,6 +28,9 @@ struct MainWindowView: View {
     @ObservedObject var coordinator: SessionCoordinator
     @ObservedObject var installer: SystemExtensionInstaller
     @ObservedObject var profiles: ProfileStoreObject
+    @ObservedObject var credentialAgent: CredentialAgentRegistration
+    @ObservedObject var credentialAgentClient: CredentialAgentClient
+    @ObservedObject var credentialBroker: CredentialBrokerRegistration
 
     @Environment(\.openWindow) private var openWindow
 
@@ -72,6 +75,10 @@ struct MainWindowView: View {
         .sheet(item: $coordinator.editingProfile) {
             ProfileEditorSheet(draft: $coordinator.editingProfile,
                                onCommit: { profile in coordinator.commitProfile(profile) },
+                               tunnel: coordinator.tunnel,
+                               credentialAgent: credentialAgent,
+                               credentialAgentClient: credentialAgentClient,
+                               credentialBroker: credentialBroker,
                                initialPage: coordinator.sheetInitialPage)
         }
     }

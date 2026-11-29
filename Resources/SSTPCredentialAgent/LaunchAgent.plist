@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.ratrun.sstpclient.credential-agent</string>
+	<key>BundleProgram</key>
+	<string>Contents/Library/LoginItems/SSTP Credential Agent.app/Contents/MacOS/SSTPCredentialAgent</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>Contents/Library/LoginItems/SSTP Credential Agent.app/Contents/MacOS/SSTPCredentialAgent</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>MachServices</key>
+	<dict>
+		<key>2U5G544JTD.com.ratrun.sstpclient.credential-agent.xpc</key>
+		<true/>
+	</dict>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+</dict>
+</plist>

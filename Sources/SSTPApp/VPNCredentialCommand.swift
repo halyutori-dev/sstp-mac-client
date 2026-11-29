@@ -69,12 +69,22 @@ enum VPNCredentialCommand {
         Task {
             do {
                 let existing = try await NETunnelProviderManager.loadAllFromPreferences()
-                let manager = existing.first ?? NETunnelProviderManager()
+                let tunnelID = Bundle.main.object(forInfoDictionaryKey: "SSTPTunnelBundleIdentifier") as? String
+                    ?? "com.ratrun.sstpclient.tunnel"
+                let owned = existing.filter {
+                    ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == tunnelID
+                }
+                guard ProviderManagerSelection.choose(
+                    providerBundleIdentifiers: existing.map {
+                        ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                    }, expected: tunnelID) != .ambiguous else {
+                    say("FAILED SSTPのVPN構成が複数あるため選択できない")
+                    exit(1)
+                }
+                let manager = owned.first ?? NETunnelProviderManager()
                 let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol)
                     ?? NETunnelProviderProtocol()
-                proto.providerBundleIdentifier =
-                    Bundle.main.object(forInfoDictionaryKey: "SSTPTunnelBundleIdentifier") as? String
-                    ?? "com.ratrun.sstpclient.tunnel"
+                proto.providerBundleIdentifier = tunnelID
                 proto.serverAddress = host
                 proto.username = user
                 // ★ 平文ではなく**永続参照**を載せる。

@@ -34,6 +34,12 @@ import SSTPCore
 
 enum VPNTunnelProbe {
 
+    private enum ProbeError: Error { case ambiguousConfiguration }
+    private static var tunnelBundleIdentifier: String {
+        Bundle.main.object(forInfoDictionaryKey: "SSTPTunnelBundleIdentifier") as? String
+            ?? "com.ratrun.sstpclient.tunnel"
+    }
+
     private static func say(_ text: String) {
         print(text)
         fflush(stdout)
@@ -69,13 +75,19 @@ enum VPNTunnelProbe {
     }
 
     private static func start() async throws {
-        let tunnelID = Bundle.main.object(forInfoDictionaryKey: "SSTPTunnelBundleIdentifier") as? String
-            ?? "com.ratrun.sstpclient.tunnel"
+        let tunnelID = Self.tunnelBundleIdentifier
         say("probe: provider=\(tunnelID)")
 
         let existing = try await NETunnelProviderManager.loadAllFromPreferences()
         say("existing configurations: \(existing.count)")
-        let manager = existing.first ?? NETunnelProviderManager()
+        let owned = existing.filter {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == tunnelID
+        }
+        guard ProviderManagerSelection.choose(
+            providerBundleIdentifiers: existing.map {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+            }, expected: tunnelID) != .ambiguous else { throw ProbeError.ambiguousConfiguration }
+        let manager = owned.first ?? NETunnelProviderManager()
 
         // ★ 既存の protocolConfiguration を**引き継ぐ**。新しく作ると
         //   `--set-credential` が載せた passwordReference と username を消してしまい、
@@ -146,7 +158,14 @@ enum VPNTunnelProbe {
         let status: NEVPNStatus
         do {
             let ms = try await NETunnelProviderManager.loadAllFromPreferences()
-            guard let m = ms.first else {
+            let owned = ms.filter {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleIdentifier
+            }
+            guard ProviderManagerSelection.choose(
+                providerBundleIdentifiers: ms.map {
+                    ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                }, expected: Self.tunnelBundleIdentifier) != .ambiguous,
+                let m = owned.first else {
                 say("FAILED 構成が消えた"); exit(1)
             }
             status = m.connection.status
@@ -172,7 +191,10 @@ enum VPNTunnelProbe {
                 say("stopping")
                 do {
                     let ms = try await NETunnelProviderManager.loadAllFromPreferences()
-                    ms.first?.connection.stopVPNTunnel()
+                    let owned = ms.filter {
+                        ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleIdentifier
+                    }
+                    if owned.count == 1 { owned[0].connection.stopVPNTunnel() }
                 } catch { say("stop 要求に失敗: \(error.localizedDescription)") }
             }
         case .disconnected:

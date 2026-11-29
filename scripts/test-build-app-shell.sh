@@ -22,6 +22,24 @@ REPO=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 BUILD_APP="$REPO/scripts/build-app.sh"
 [ -f "$BUILD_APP" ] || { echo "FAIL build-app.sh が無い: $BUILD_APP"; exit 1; }
 
+# SMAppService.agent(plistName:) uses the embedded LaunchAgent basename as its
+# lookup key. The source fixture intentionally remains LaunchAgent.plist, so
+# exercise the packaging contract at the script level: copy to the canonical
+# name, never derive the destination from basename, and reject the old output.
+CANONICAL_AGENT_LAUNCH_PLIST_NAME="com.ratrun.sstpclient.credential-agent.plist"
+if grep -qF "AGENT_LAUNCH_PLIST_NAME=\"$CANONICAL_AGENT_LAUNCH_PLIST_NAME\"" "$BUILD_APP" \
+   && grep -qF 'AGENT_LAUNCH_PLIST="$APP/Contents/Library/LaunchAgents/$AGENT_LAUNCH_PLIST_NAME"' "$BUILD_APP" \
+   && grep -qF 'cp "$AGENT_LAUNCH_PLIST_SRC" "$AGENT_LAUNCH_PLIST"' "$BUILD_APP" \
+   && grep -qF 'legacy LaunchAgent.plist basename is not bundled' "$BUILD_APP" \
+   && ! grep -qF 'Contents/Library/LaunchAgents/$(basename "$AGENT_LAUNCH_PLIST_SRC")' "$BUILD_APP" \
+   && ! grep -qF 'cp "$AGENT_LAUNCH_PLIST_SRC" "$APP/Contents/Library/LaunchAgents/LaunchAgent.plist"' "$BUILD_APP"; then
+  echo "PASS credential-agent LaunchAgent: canonical basename is copied and legacy basename is rejected"
+else
+  echo "FAIL credential-agent LaunchAgent: basename/packaging contract drifted"
+  grep -nE 'AGENT_LAUNCH_PLIST|LaunchAgent\.plist' "$BUILD_APP" | sed 's/^/     | /'
+  exit 1
+fi
+
 FAILED=0
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/sstp-build-shell.XXXXXX") || exit 1
 cleanup() { rm -rf "$TMP_ROOT"; }
@@ -38,9 +56,21 @@ mkdir -p "$STUB_DIR" || exit 1
 cat > "$STUB_DIR/swift" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$*" >> "$SWIFT_STUB_LOG"
+printf '%s\n' 'stub swift build'
 exit 0
 STUB
 chmod +x "$STUB_DIR/swift" || exit 1
+cat > "$STUB_DIR/tee" <<'TEE_STUB'
+#!/bin/bash
+parent=$(dirname "$1")
+if [ -d "$parent" ]; then
+  printf '%s\n' ready > "$TEE_PARENT_CHECK"
+else
+  printf '%s\n' missing > "$TEE_PARENT_CHECK"
+fi
+exec /usr/bin/tee "$@"
+TEE_STUB
+chmod +x "$STUB_DIR/tee" || exit 1
 
 # build-app.sh から「probe 用 swiftc 引数の組み立て + swift build ループ」を
 # **実ファイルのまま**切り出す。ここを書き換えると本番と別物を測ることになる。
@@ -56,6 +86,175 @@ fi
 grep -qF 'swift build' "$FRAGMENT" || {
   echo "FAIL 切り出したフラグメントに swift build が無い（測る対象を間違えている）"; exit 1; }
 echo "PASS build-app.sh から swift build ループを切り出した（${FRAG_LINES} 行）"
+
+# Credential Agent の profile entitlement は macOS の prefixed key を正と
+# する。build-app.sh の実関数を切り出し、成功値だけでなく wrong/missing
+# を実行して fail-closed を観測する。legacy key は明示 opt-in のときだけ
+# 通ることも固定する。
+PROFILE_VALIDATOR="$TMP_ROOT/profile-validator.sh"
+sed -n '/^validate_agent_profile_identifier()/,/^}/p' "$BUILD_APP" > "$PROFILE_VALIDATOR"
+PROFILE_VALIDATOR_LINES=$(grep -c . "$PROFILE_VALIDATOR" | tr -d ' ')
+if [ "$PROFILE_VALIDATOR_LINES" -lt 15 ]; then
+  echo "FAIL build-app.sh から Credential Agent profile validator を切り出せない"
+  FAILED=$((FAILED + 1))
+else
+  echo "PASS Credential Agent profile validator を実コードから切り出した"
+fi
+
+write_profile_fixture() {
+  local path="$1" key="$2" value="$3"
+  cat > "$path" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Entitlements</key><dict>
+<key>${key}</key><string>${value}</string>
+</dict></dict></plist>
+PLIST
+}
+
+run_profile_validator() {
+  local allow="$1" fixture="$2"
+  env SSTP_ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER="$allow" \
+    "$PROD_SHELL" -c '
+      set -uo pipefail
+      AGENT_PROFILE_IDENTIFIER_KEY="com.apple.application-identifier"
+      AGENT_PROFILE_LEGACY_IDENTIFIER_KEY="application-identifier"
+      AGENT_PROFILE_IDENTIFIER_PLUTIL_PATH="Entitlements.com\.apple\.application-identifier"
+      AGENT_PROFILE_LEGACY_IDENTIFIER_PLUTIL_PATH="Entitlements.application-identifier"
+      ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER="${SSTP_ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER:-0}"
+      . "$1"
+      validate_agent_profile_identifier "$2" "2U5G544JTD.com.ratrun.sstpclient.credential-agent"
+    ' _ "$PROFILE_VALIDATOR" "$fixture" >/dev/null 2>&1
+}
+
+MAC_PROFILE="$TMP_ROOT/agent-mac.plist"
+write_profile_fixture "$MAC_PROFILE" "com.apple.application-identifier" \
+  "2U5G544JTD.com.ratrun.sstpclient.credential-agent"
+if run_profile_validator 0 "$MAC_PROFILE"; then
+  echo "PASS agent profile: exact macOS application identifier passes"
+else
+  echo "FAIL agent profile: exact macOS application identifier rejected"
+  FAILED=$((FAILED + 1))
+fi
+
+WRONG_PROFILE="$TMP_ROOT/agent-wrong.plist"
+write_profile_fixture "$WRONG_PROFILE" "com.apple.application-identifier" \
+  "2U5G544JTD.com.ratrun.sstpclient.other"
+if ! run_profile_validator 0 "$WRONG_PROFILE"; then
+  echo "PASS agent profile: wrong macOS application identifier fails closed"
+else
+  echo "FAIL agent profile: wrong macOS application identifier passed"
+  FAILED=$((FAILED + 1))
+fi
+
+MISSING_PROFILE="$TMP_ROOT/agent-missing.plist"
+write_profile_fixture "$MISSING_PROFILE" "keychain-access-groups" \
+  "2U5G544JTD.com.ratrun.sstpclient"
+if ! run_profile_validator 0 "$MISSING_PROFILE"; then
+  echo "PASS agent profile: missing application identifier fails closed"
+else
+  echo "FAIL agent profile: missing application identifier passed"
+  FAILED=$((FAILED + 1))
+fi
+
+LEGACY_PROFILE="$TMP_ROOT/agent-legacy.plist"
+write_profile_fixture "$LEGACY_PROFILE" "application-identifier" \
+  "2U5G544JTD.com.ratrun.sstpclient.credential-agent"
+if ! run_profile_validator 0 "$LEGACY_PROFILE" \
+   && run_profile_validator 1 "$LEGACY_PROFILE"; then
+  echo "PASS agent profile: legacy spelling requires explicit fallback"
+else
+  echo "FAIL agent profile: legacy spelling was not explicitly controlled"
+  FAILED=$((FAILED + 1))
+fi
+
+# Exercise the exact post-signing broker entitlement validators from the
+# production script against typed plist fixtures.  A codesign stub emits each
+# fixture as if it were the signed entitlement payload; this keeps the test
+# local while proving wrong types, missing values, wildcard values, and extra
+# grants fail closed.
+BROKER_VALIDATORS="$TMP_ROOT/broker-validators.sh"
+sed -n '/^verify_signed_entitlement_bool()/,/^}/p' "$BUILD_APP" > "$BROKER_VALIDATORS"
+sed -n '/^verify_signed_entitlement_array_exact()/,/^}/p' "$BUILD_APP" >> "$BROKER_VALIDATORS"
+cat > "$STUB_DIR/codesign" <<'CODESIGN_STUB'
+#!/bin/bash
+cat "$CODESIGN_FIXTURE"
+CODESIGN_STUB
+chmod +x "$STUB_DIR/codesign" || exit 1
+
+write_broker_signed_fixture() {
+  local path="$1" sandbox="$2" mach_body="$3"
+  cat > "$path" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.security.app-sandbox</key>${sandbox}
+<key>com.apple.security.temporary-exception.mach-register.global-name</key>${mach_body}
+</dict></plist>
+PLIST
+}
+
+run_broker_validators() {
+  local fixture="$1"
+  mkdir -p "$TMP_ROOT/validator-out" || return 1
+  CODESIGN_FIXTURE="$fixture" PATH="$STUB_DIR:$PATH" "$PROD_SHELL" -c '
+    set -uo pipefail
+    OUT_DIR="$1"
+    FAILED=0
+    ok() { :; }
+    bad() { FAILED=$((FAILED + 1)); }
+    . "$2"
+    verify_signed_entitlement_bool /tmp/broker "broker" "com.apple.security.app-sandbox" "true"
+    verify_signed_entitlement_array_exact /tmp/broker "broker" \
+      "com.apple.security.temporary-exception.mach-register.global-name" \
+      "2U5G544JTD.com.ratrun.sstpclient.credential-broker.xpc"
+    [ "$FAILED" -eq 0 ]
+  ' _ "$TMP_ROOT/validator-out" "$BROKER_VALIDATORS" >/dev/null 2>&1
+}
+
+VALID_BROKER="$TMP_ROOT/broker-valid.plist"
+write_broker_signed_fixture "$VALID_BROKER" '<true/>' \
+  '<array><string>2U5G544JTD.com.ratrun.sstpclient.credential-broker.xpc</string></array>'
+if run_broker_validators "$VALID_BROKER"; then
+  echo "PASS broker entitlement validators: valid sandbox and exact Mach grant pass"
+else
+  echo "FAIL broker entitlement validators: valid fixture rejected"
+  FAILED=$((FAILED + 1))
+fi
+
+for CASE in false missing stringtrue; do
+  case "$CASE" in
+    false) SANDBOX='<false/>' ;;
+    missing) SANDBOX='' ;;
+    stringtrue) SANDBOX='<string>true</string>' ;;
+  esac
+  FIXTURE="$TMP_ROOT/broker-sandbox-$CASE.plist"
+  write_broker_signed_fixture "$FIXTURE" "$SANDBOX" \
+    '<array><string>2U5G544JTD.com.ratrun.sstpclient.credential-broker.xpc</string></array>'
+  if ! run_broker_validators "$FIXTURE"; then
+    echo "PASS broker entitlement validators: sandbox $CASE fails closed"
+  else
+    echo "FAIL broker entitlement validators: sandbox $CASE passed"
+    FAILED=$((FAILED + 1))
+  fi
+done
+
+for CASE in extra-string wildcard extra-bool extra-dict; do
+  case "$CASE" in
+    extra-string) MACH='<array><string>2U5G544JTD.com.ratrun.sstpclient.credential-broker.xpc</string><string>other.service</string></array>' ;;
+    wildcard) MACH='<array><string>2U5G544JTD.com.ratrun.sstpclient.*</string></array>' ;;
+    extra-bool) MACH='<array><string>2U5G544JTD.com.ratrun.sstpclient.credential-broker.xpc</string><true/></array>' ;;
+    extra-dict) MACH='<array><string>2U5G544JTD.com.ratrun.sstpclient.credential-broker.xpc</string><dict><key>extra</key><true/></dict></array>' ;;
+  esac
+  FIXTURE="$TMP_ROOT/broker-mach-$CASE.plist"
+  write_broker_signed_fixture "$FIXTURE" '<true/>' "$MACH"
+  if ! run_broker_validators "$FIXTURE"; then
+    echo "PASS broker entitlement validators: Mach grant $CASE fails closed"
+  else
+    echo "FAIL broker entitlement validators: Mach grant $CASE passed"
+    FAILED=$((FAILED + 1))
+  fi
+done
 
 # フラグメント実行に必要な最小の足場。build-app.sh 本体の他の判定には触らない。
 run_fragment() {
@@ -73,12 +272,50 @@ run_fragment() {
     mkdir -p "$OUT_DIR"
     EXECUTABLE="SSTPApp"
     TUNNEL_TARGET="SSTPTunnel"
+    AGENT_TARGET="SSTPCredentialAgent"
+    BROKER_TARGET="SSTPCredentialBroker"
     die() { echo "die: $*" >&2; exit 9; }
     ok()  { :; }
     . "$3"
   ' _ "$PROBES_VALUE" "$TMP_ROOT/scratch" "$FRAGMENT" >/dev/null 2>"$TMP_ROOT/err-$PROBES_VALUE"
   echo $?
 }
+
+# ── 出力先 preflight: 新規 SSTP_OUT_DIR でも最初の swift ログを書けること ────
+# build-app.sh は後段の build/検査をすべて OUT_DIR 配下へ出す。実際の本体を
+# 別出力先で起動し、swift はスタブにして、ビルドログが作られるところまでを
+# 観測する。失敗しても後段のバンドル検査へ進めないため、終了コードではなく
+# 「新規ディレクトリが tee の呼び出し時点で存在すること」をこの回帰の判定に使う。
+NEW_OUT_DIR="$TMP_ROOT/new-out"
+NEW_OUT_LOG="$TMP_ROOT/new-out-run.log"
+TEE_PARENT_CHECK="$TMP_ROOT/tee-parent-check"
+(
+  cd "$REPO" && env SSTP_SIGN=adhoc SSTP_ENTITLEMENTS=distribution \
+    SSTP_PROBES=0 SSTP_OUT_DIR="$NEW_OUT_DIR" \
+    SSTP_SCRATCH_PATH="$TMP_ROOT/new-scratch" \
+    SWIFT_STUB_LOG="$TMP_ROOT/new-out-swift.log" \
+    TEE_PARENT_CHECK="$TEE_PARENT_CHECK" PATH="$STUB_DIR:$PATH" \
+    "$PROD_SHELL" scripts/build-app.sh
+) >"$NEW_OUT_LOG" 2>&1
+if [ -d "$NEW_OUT_DIR" ] && [ "$(sed -n '1p' "$TEE_PARENT_CHECK" 2>/dev/null)" = "ready" ]; then
+  echo "PASS SSTP_OUT_DIR: 新規出力先を作成してから swift build log を tee できる"
+else
+  echo "FAIL SSTP_OUT_DIR: tee 時点で新規出力先が存在しない"
+  sed 's/^/     | /' "$NEW_OUT_LOG"
+  FAILED=$((FAILED + 1))
+fi
+
+# adhoc は restricted entitlement plist を codesign に渡さないことを、
+# build script の実コードの分岐として固定する。Developer ID の分岐は
+# entitlements を渡す形を維持し、release gate の弱体化を検出する。
+if grep -qF 'if [ "$MODE" = "devid" ]; then' "$BUILD_APP" \
+   && grep -qF 'codesign "${SIGN_ARGS[@]}" --entitlements "$entitlements" "$target"' "$BUILD_APP" \
+   && grep -qF 'codesign "${SIGN_ARGS[@]}" "$target"' "$BUILD_APP"; then
+  echo "PASS signing lanes: devid は full entitlements、adhoc は無付与"
+else
+  echo "FAIL signing lanes: adhoc/devid の entitlement 分岐を確認できない"
+  FAILED=$((FAILED + 1))
+fi
 
 # ── ケース 1: SSTP_PROBES=0（既定・出荷版）で空配列展開が死なないこと ──────────
 RC=$(run_fragment 0)
@@ -102,10 +339,10 @@ if [ -s "$TMP_ROOT/swift-args-0.log" ]; then
     echo "PASS SSTP_PROBES=0: swift へ -DSSTP_PROBES が渡らない"
   fi
   N=$(grep -c . "$TMP_ROOT/swift-args-0.log" | tr -d ' ')
-  if [ "$N" -eq 2 ]; then
-    echo "PASS SSTP_PROBES=0: swift build が 2 プロダクト分呼ばれた"
+  if [ "$N" -eq 4 ]; then
+    echo "PASS SSTP_PROBES=0: swift build が 4 プロダクト分呼ばれた"
   else
-    echo "FAIL SSTP_PROBES=0: swift build の呼び出しが $N 回（期待 2）"
+    echo "FAIL SSTP_PROBES=0: swift build の呼び出しが $N 回（期待 3）"
     FAILED=$((FAILED + 1))
   fi
 else
@@ -147,7 +384,7 @@ done
 DECOY_EOF
 SWIFT_STUB_LOG="$TMP_ROOT/decoy.log" PATH="$STUB_DIR:$PATH" "$PROD_SHELL" -c '
   set -uo pipefail
-  PROBES=0; SCRATCH=/tmp; EXECUTABLE=A; TUNNEL_TARGET=B
+  PROBES=0; SCRATCH=/tmp; EXECUTABLE=A; TUNNEL_TARGET=B; AGENT_TARGET=C; BROKER_TARGET=D
   die() { exit 9; }; ok() { :; }
   . "$1"
 ' _ "$DECOY" >/dev/null 2>&1
@@ -588,6 +825,61 @@ if printf '%s\n' "$FINAL_VERIFY_PIN" | grep -qF 'codesign --verify --deep --stri
 else
   echo "FAIL final signature verification pin: required final checks are missing or misplaced"
   FAILED=$((FAILED + 1))
+fi
+
+# ── Developer ID release handoff pin ────────────────────────────────────────
+# The build script only prints the operator runbook. Pin the destructive
+# ordering here so a future edit cannot make the pre-staple submission ZIP the
+# public artifact, or omit the independent stapler/Gatekeeper checks.
+RELEASE_GUIDANCE=$(sed -n '/^elif \[ "\$MODE" = "devid" \]; then$/,/^else$/p' "$BUILD_APP")
+if [ -z "$RELEASE_GUIDANCE" ]; then
+  echo "FAIL Developer ID guidance: devid branch was not found"
+  FAILED=$((FAILED + 1))
+else
+  for TOKEN in \
+    'SUBMISSION_ZIP="$OUT_DIR/SSTPClient-notarization-submission.zip"' \
+    'FINAL_ZIP="$OUT_DIR/SSTPClient-final-distribution.zip"' \
+    'notarytool submit' \
+    'stapler staple' \
+    'stapler validate' \
+    'spctl --assess --type execute' \
+    '配布しない'; do
+    if printf '%s\n' "$RELEASE_GUIDANCE" | grep -qF "$TOKEN"; then
+      echo "PASS Developer ID guidance: contains $TOKEN"
+    else
+      echo "FAIL Developer ID guidance: missing $TOKEN"
+      FAILED=$((FAILED + 1))
+    fi
+  done
+  SUBMIT_LINE=$(printf '%s\n' "$RELEASE_GUIDANCE" | grep -nF 'notarytool submit' | head -1 | cut -d: -f1)
+  STAPLE_LINE=$(printf '%s\n' "$RELEASE_GUIDANCE" | grep -nF 'stapler staple' | head -1 | cut -d: -f1)
+  STAPLE_VALIDATE_LINE=$(printf '%s\n' "$RELEASE_GUIDANCE" | grep -nF 'stapler validate' | head -1 | cut -d: -f1)
+  GATEKEEPER_LINE=$(printf '%s\n' "$RELEASE_GUIDANCE" | grep -nF 'spctl --assess --type execute' | head -1 | cut -d: -f1)
+  FINAL_ZIP_LINE=$(printf '%s\n' "$RELEASE_GUIDANCE" \
+    | grep -nF 'ditto -c -k --keepParent' \
+    | grep -F 'FINAL_ZIP' | head -1 | cut -d: -f1)
+  if [ -n "$SUBMIT_LINE" ] && [ -n "$STAPLE_LINE" ] \
+     && [ -n "$STAPLE_VALIDATE_LINE" ] && [ -n "$GATEKEEPER_LINE" ] \
+     && [ -n "$FINAL_ZIP_LINE" ] \
+     && [ "$SUBMIT_LINE" -lt "$STAPLE_LINE" ] \
+     && [ "$STAPLE_LINE" -lt "$STAPLE_VALIDATE_LINE" ] \
+     && [ "$STAPLE_VALIDATE_LINE" -lt "$GATEKEEPER_LINE" ] \
+     && [ "$GATEKEEPER_LINE" -lt "$FINAL_ZIP_LINE" ]; then
+    echo "PASS Developer ID guidance: submit -> staple -> validate -> Gatekeeper -> NEW final ZIP"
+  else
+    echo "FAIL Developer ID guidance: notarization/stapling/validation/final-ZIP order is unsafe"
+    FAILED=$((FAILED + 1))
+  fi
+  if printf '%s\n' "$RELEASE_GUIDANCE" | grep -qF 'notarytool submit "$FINAL_ZIP"'; then
+    echo "FAIL Developer ID guidance: final distribution ZIP is submitted instead of the submission ZIP"
+    FAILED=$((FAILED + 1))
+  elif printf '%s\n' "$RELEASE_GUIDANCE" | grep -qF '配布するのは' \
+       && printf '%s\n' "$RELEASE_GUIDANCE" | grep -qF 'FINAL_ZIP'; then
+    echo "PASS Developer ID guidance: only the post-staple final ZIP is marked distributable"
+  else
+    echo "FAIL Developer ID guidance: distributable archive is not explicitly protected"
+    FAILED=$((FAILED + 1))
+  fi
 fi
 
 # ── stale scratch の検出語が、**実際のエラー文**に一致すること ──────────────────

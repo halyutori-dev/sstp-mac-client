@@ -5,11 +5,11 @@
 # scratch: build/swiftpm （`.build` とは別ロック。SSTP_SCRATCH_PATH で上書き可）
 #
 # 署名モード（SSTP_SIGN で上書き可）:
-#   devid  … Developer ID Application で署名し、provisioning profile を 2 つ埋め込む。
+#   devid  … Developer ID Application で署名し、app/tunnel/agent provisioning profile を埋め込む。
 #            **システム拡張を実際に有効化できるのはこちらだけ。**
 #   adhoc  … ad-hoc 署名。GUI の見た目確認用。拡張は有効化できない（entitlement が
 #            認可されないため）。profile が無い環境でも通る。
-#   既定は「Developer ID の署名 ID と profile 2 本が揃っていれば devid、無ければ adhoc」。
+#   既定は「Developer ID の署名 ID と app/tunnel/agent profile 3 本が揃っていれば devid、無ければ adhoc」。
 #   SSTP_PROBES=1 は検証専用の別出力にし、secure timestamp を付けない。
 #
 # entitlements の変種（SSTP_ENTITLEMENTS で上書き可）:
@@ -43,9 +43,24 @@ if [ "$M1_LOCAL_VERIFICATION" = "1" ]; then
 fi
 EXECUTABLE="SSTPApp"                     # Info.plist の CFBundleExecutable と一致
 TUNNEL_TARGET="SSTPTunnel"               # SwiftPM のターゲット名（ドットは使えない）
+AGENT_TARGET="SSTPCredentialAgent"       # per-user SMAppService agent
+BROKER_TARGET="SSTPCredentialBroker"    # global Gate B SMAppService daemon
 TUNNEL_ID="com.ratrun.sstpclient.tunnel" # bundle ID。**実行ファイル名もこれと同一**
 APP_ID="com.ratrun.sstpclient"
+AGENT_ID="com.ratrun.sstpclient.credential-agent"
+BROKER_ID="com.ratrun.sstpclient.credential-broker"
 TEAM="2U5G544JTD"
+AGENT_APPLICATION_IDENTIFIER="$TEAM.$AGENT_ID"
+# Developer ID provisioning profiles on macOS use the prefixed entitlement
+# name.  The iOS spelling is retained only behind an explicit local opt-in so
+# a malformed or unexpectedly-shaped profile cannot silently pass validation.
+AGENT_PROFILE_IDENTIFIER_KEY="com.apple.application-identifier"
+AGENT_PROFILE_LEGACY_IDENTIFIER_KEY="application-identifier"
+# plutil key paths treat dots as separators, so the macOS entitlement's dots
+# must be escaped when extracting it from a profile plist.
+AGENT_PROFILE_IDENTIFIER_PLUTIL_PATH='Entitlements.com\.apple\.application-identifier'
+AGENT_PROFILE_LEGACY_IDENTIFIER_PLUTIL_PATH='Entitlements.application-identifier'
+ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER="${SSTP_ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER:-0}"
 
 # ★ 出力先。`SSTP_OUT_DIR` で退避できる（実測で踏んだ、2026-08-31）。
 #   テストが build-app.sh を実走させる際にここが固定だと、**利用者の署名済み
@@ -70,9 +85,21 @@ SYSEX="$SYSEX_DIR/$TUNNEL_ID.systemextension"
 
 APP_PLIST_SRC="$REPO/Resources/SSTPApp/Info.plist"
 TUNNEL_PLIST_SRC="$REPO/Resources/SSTPTunnel/Info.plist"
+AGENT_PLIST_SRC="$REPO/Resources/SSTPCredentialAgent/Info.plist"
+AGENT_LAUNCH_PLIST_SRC="$REPO/Resources/SSTPCredentialAgent/LaunchAgent.plist"
+BROKER_PLIST_SRC="$REPO/Resources/SSTPCredentialBroker/Info.plist"
+BROKER_LAUNCH_PLIST_SRC="$REPO/Resources/SSTPCredentialBroker/LaunchDaemon.plist"
+# SMAppService.agent(plistName:) resolves the embedded LaunchAgent by this
+# basename. The checked-in source asset may keep its historical name, but the
+# bundle must contain the canonical service name.
+AGENT_LAUNCH_PLIST_NAME="com.ratrun.sstpclient.credential-agent.plist"
+BROKER_LAUNCH_PLIST_NAME="com.ratrun.sstpclient.credential-broker.plist"
+BROKER_ENT="$REPO/Resources/SSTPCredentialBroker/broker.entitlements"
+AGENT_ENT="$REPO/Resources/SSTPCredentialAgent/agent.entitlements"
 PROFILE_DIR="${SSTP_PROFILE_DIR:-$REPO/tmp}"
 APP_PROFILE="$PROFILE_DIR/SSTPClient_DevID.provisionprofile"
 TUNNEL_PROFILE="$PROFILE_DIR/SSTPClient_Tunnel_DevID.provisionprofile"
+AGENT_PROFILE="$PROFILE_DIR/SSTPClient_CredentialAgent_DevID.provisionprofile"
 # Deliberately not environment-overridable: a release must be judged by the
 # checked-in record, not by a caller-supplied "resolved" fixture.
 SECURITY_MEASUREMENTS="$REPO/docs/security-measurements.md"
@@ -116,6 +143,46 @@ ok()   { echo "  PASS $*"; }
 bad()  { echo "  FAIL $*"; FAILED=$((FAILED+1)); }
 die()  { echo; echo "BUILD FAILED: $*"; exit 1; }
 
+case "$ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER" in
+  0|1) ;;
+  *) die "SSTP_ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER must be 0 or 1 (got '$ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER')" ;;
+esac
+
+# Validate a decoded Credential Agent provisioning profile.  The macOS key is
+# authoritative; the legacy/iOS spelling is considered only when the caller
+# explicitly enables SSTP_ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER=1, and only if
+# the macOS key is absent.  A present-but-empty or wrong macOS value therefore
+# cannot be rescued by the fallback.
+validate_agent_profile_identifier() {
+  local profile_plist="$1" expected="$2" actual
+  if actual=$(plutil -extract "$AGENT_PROFILE_IDENTIFIER_PLUTIL_PATH" raw \
+      -o - "$profile_plist" 2>/dev/null); then
+    [ "$actual" = "$expected" ] || {
+      echo "credential agent profile Entitlements.${AGENT_PROFILE_IDENTIFIER_KEY} が '$actual'（期待 ${expected}）" >&2
+      return 1
+    }
+    return 0
+  fi
+  if [ "$ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER" = "1" ] \
+     && actual=$(plutil -extract "$AGENT_PROFILE_LEGACY_IDENTIFIER_PLUTIL_PATH" raw \
+       -o - "$profile_plist" 2>/dev/null); then
+    [ "$actual" = "$expected" ] || {
+      echo "credential agent profile Entitlements.${AGENT_PROFILE_LEGACY_IDENTIFIER_KEY}（明示 fallback）が '$actual'（期待 ${expected}）" >&2
+      return 1
+    }
+    return 0
+  fi
+  echo "credential agent profile に Entitlements.${AGENT_PROFILE_IDENTIFIER_KEY} が無い" >&2
+  return 1
+}
+
+# Every later diagnostic and build log is written below OUT_DIR.  Create the
+# caller-selected directory before the first such write, including adhoc and
+# probe builds which do not enter the release-gate branch.
+mkdir -p "$OUT_DIR"
+[ $? -eq 0 ] && [ -d "$OUT_DIR" ] \
+  || die "出力先を作成できない: $OUT_DIR"
+
 # ─────────────────────────────────────────────────────────────────────────
 step "署名モードの決定"
 IDENTITY="Developer ID Application: RYOSUKE KATO ($TEAM)"
@@ -123,7 +190,16 @@ HAVE_ID=0
 security find-identity -v -p codesigning 2>/dev/null | grep -qF "$IDENTITY"
 [ $? -eq 0 ] && HAVE_ID=1
 HAVE_PROFILES=0
-if [ -f "$APP_PROFILE" ] && [ -f "$TUNNEL_PROFILE" ]; then HAVE_PROFILES=1; fi
+if [ -f "$APP_PROFILE" ] && [ -f "$TUNNEL_PROFILE" ] && [ -f "$AGENT_PROFILE" ]; then HAVE_PROFILES=1; fi
+
+# Do not silently downgrade a machine that already has a signing identity and
+# app/tunnel profiles just because the Agent profile was omitted. An explicit
+# SSTP_SIGN=adhoc remains available for local, non-distributable work.
+if [ -z "${SSTP_SIGN:-}" ] && [ "$HAVE_ID" = "1" ] \
+   && [ -f "$APP_PROFILE" ] && [ -f "$TUNNEL_PROFILE" ] \
+   && [ ! -f "$AGENT_PROFILE" ]; then
+  die "Developer ID の app/tunnel profile はあるが Credential Agent profile が無い。明示 SSTP_SIGN=adhoc 以外は downgrade しない"
+fi
 
 if [ -n "${SSTP_SIGN:-}" ]; then
   MODE="$SSTP_SIGN"
@@ -133,7 +209,7 @@ else
   MODE="adhoc"
 fi
 echo "  署名 ID あり     : $HAVE_ID"
-echo "  profile 2 本あり : $HAVE_PROFILES  ($PROFILE_DIR)"
+echo "  profile 3 本あり : $HAVE_PROFILES  ($PROFILE_DIR)"
 echo "  → モード         : $MODE"
 echo "  entitlements     : $VARIANT"
 echo "    app    : $(basename "$APP_ENT")"
@@ -420,12 +496,29 @@ fi
 
 # ─────────────────────────────────────────────────────────────────────────
 step "preflight（ソース側の Info.plist）"
-for P in "$APP_PLIST_SRC" "$TUNNEL_PLIST_SRC"; do
+for P in "$APP_PLIST_SRC" "$TUNNEL_PLIST_SRC" "$AGENT_PLIST_SRC" "$AGENT_LAUNCH_PLIST_SRC" "$BROKER_PLIST_SRC" "$BROKER_LAUNCH_PLIST_SRC"; do
   [ -f "$P" ] || die "Info.plist が無い: $P"
   plutil -lint "$P" >/dev/null
   [ $? -eq 0 ] && ok "plutil -lint clean: $(basename "$(dirname "$P")")/$(basename "$P")" \
                || die "plutil -lint がソースの Info.plist を拒否した: $P"
 done
+[ -f "$BROKER_ENT" ] || die "credential-broker entitlements が無い: $BROKER_ENT"
+plutil -lint "$BROKER_ENT" >/dev/null || die "credential-broker entitlements が壊れている: $BROKER_ENT"
+
+[ "$AGENT_LAUNCH_PLIST_NAME" = "$AGENT_ID.plist" ] \
+  && ok "credential-agent LaunchAgent basename = $AGENT_LAUNCH_PLIST_NAME" \
+  || die "credential-agent LaunchAgent basename が '$AGENT_LAUNCH_PLIST_NAME'（期待 ${AGENT_ID}.plist）"
+AGENT_LAUNCH_LABEL=$(plutil -extract Label raw -o - "$AGENT_LAUNCH_PLIST_SRC" 2>/dev/null)
+[ "$AGENT_LAUNCH_LABEL" = "$AGENT_ID" ] \
+  && ok "credential-agent LaunchAgent Label = $AGENT_ID" \
+  || die "credential-agent LaunchAgent Label が '$AGENT_LAUNCH_LABEL'（期待 ${AGENT_ID}）"
+BROKER_LAUNCH_LABEL=$(plutil -extract Label raw -o - "$BROKER_LAUNCH_PLIST_SRC" 2>/dev/null)
+[ "$BROKER_LAUNCH_PLIST_NAME" = "$BROKER_ID.plist" ] \
+  && ok "credential-broker LaunchDaemon basename = $BROKER_LAUNCH_PLIST_NAME" \
+  || die "credential-broker LaunchDaemon basename が '$BROKER_LAUNCH_PLIST_NAME'（期待 ${BROKER_ID}.plist）"
+[ "$BROKER_LAUNCH_LABEL" = "$BROKER_ID" ] \
+  && ok "credential-broker LaunchDaemon Label = $BROKER_ID" \
+  || die "credential-broker LaunchDaemon Label が '$BROKER_LAUNCH_LABEL'（期待 ${BROKER_ID}）"
 
 PLIST_EXEC=$(plutil -extract CFBundleExecutable raw -o - "$APP_PLIST_SRC")
 [ "$PLIST_EXEC" = "$EXECUTABLE" ] \
@@ -443,6 +536,39 @@ TUN_ID=$(plutil -extract CFBundleIdentifier raw -o - "$TUNNEL_PLIST_SRC")
 [ "$TUN_EXEC" = "$TUN_ID" ] && ok "tunnel CFBundleExecutable == CFBundleIdentifier ($TUN_ID)" \
                             || die "tunnel の実行ファイル名 '$TUN_EXEC' が bundle ID '$TUN_ID' と違う"
 [ "$TUN_ID" = "$TUNNEL_ID" ] || die "tunnel CFBundleIdentifier が '$TUN_ID'（期待 ${TUNNEL_ID}）"
+
+AGENT_EXEC=$(plutil -extract CFBundleExecutable raw -o - "$AGENT_PLIST_SRC")
+AGENT_PLIST_ID=$(plutil -extract CFBundleIdentifier raw -o - "$AGENT_PLIST_SRC")
+[ "$AGENT_EXEC" = "$AGENT_TARGET" ] \
+  && ok "agent CFBundleExecutable = $AGENT_TARGET" \
+  || die "agent CFBundleExecutable は '$AGENT_EXEC'（期待 ${AGENT_TARGET}）"
+[ "$AGENT_PLIST_ID" = "$AGENT_ID" ] \
+  && ok "agent CFBundleIdentifier = $AGENT_ID" \
+  || die "agent CFBundleIdentifier が '$AGENT_PLIST_ID'（期待 ${AGENT_ID}）"
+AGENT_PKG=$(plutil -extract CFBundlePackageType raw -o - "$AGENT_PLIST_SRC")
+[ "$AGENT_PKG" = "APPL" ] && ok "agent CFBundlePackageType = APPL" \
+                         || die "agent CFBundlePackageType が '$AGENT_PKG'（期待 APPL）"
+BROKER_EXEC=$(plutil -extract CFBundleExecutable raw -o - "$BROKER_PLIST_SRC")
+BROKER_PLIST_ID=$(plutil -extract CFBundleIdentifier raw -o - "$BROKER_PLIST_SRC")
+[ "$BROKER_EXEC" = "$BROKER_TARGET" ] \
+  && ok "broker CFBundleExecutable = $BROKER_TARGET" \
+  || die "broker CFBundleExecutable は '$BROKER_EXEC'（期待 ${BROKER_TARGET}）"
+[ "$BROKER_PLIST_ID" = "$BROKER_ID" ] \
+  && ok "broker CFBundleIdentifier = $BROKER_ID" \
+  || die "broker CFBundleIdentifier が '$BROKER_PLIST_ID'（期待 ${BROKER_ID}）"
+BROKER_PKG=$(plutil -extract CFBundlePackageType raw -o - "$BROKER_PLIST_SRC")
+[ "$BROKER_PKG" = "APPL" ] && ok "broker CFBundlePackageType = APPL" \
+                         || die "broker CFBundlePackageType が '$BROKER_PKG'（期待 APPL）"
+
+APP_BUNDLE_VERSION=$(plutil -extract CFBundleVersion raw -o - "$APP_PLIST_SRC")
+TUNNEL_BUNDLE_VERSION=$(plutil -extract CFBundleVersion raw -o - "$TUNNEL_PLIST_SRC")
+AGENT_BUNDLE_VERSION=$(plutil -extract CFBundleVersion raw -o - "$AGENT_PLIST_SRC")
+BROKER_BUNDLE_VERSION=$(plutil -extract CFBundleVersion raw -o - "$BROKER_PLIST_SRC")
+[ "$APP_BUNDLE_VERSION" = "$TUNNEL_BUNDLE_VERSION" ] \
+  && [ "$TUNNEL_BUNDLE_VERSION" = "$AGENT_BUNDLE_VERSION" ] \
+  && [ "$AGENT_BUNDLE_VERSION" = "$BROKER_BUNDLE_VERSION" ] \
+  && ok "App/Tunnel/Agent/Broker CFBundleVersion は全て $APP_BUNDLE_VERSION" \
+  || die "App/Tunnel/Agent/Broker CFBundleVersion が不一致: app=$APP_BUNDLE_VERSION tunnel=$TUNNEL_BUNDLE_VERSION agent=$AGENT_BUNDLE_VERSION broker=$BROKER_BUNDLE_VERSION"
 
 # ★ 拡張の bundle ID はアプリの bundle ID を接頭辞に持たねばならない。
 case "$TUNNEL_ID" in
@@ -500,6 +626,25 @@ grep -qF "$FIRST_GROUP" "$APP_ENT"
 [ $? -eq 0 ] && ok "アプリ側の entitlements にも同じ app group がある" \
              || die "アプリ側の entitlements に app group '$FIRST_GROUP' が無い"
 
+if [ "$MODE" = "devid" ]; then
+  security cms -D -i "$AGENT_PROFILE" 2>/dev/null > "$OUT_DIR/.agent-profile.plist"
+  [ $? -eq 0 ] || die "credential agent profile をデコードできない: $AGENT_PROFILE"
+  validate_agent_profile_identifier "$OUT_DIR/.agent-profile.plist" "$AGENT_APPLICATION_IDENTIFIER"
+  [ $? -eq 0 ] \
+    && ok "credential agent profile ${AGENT_PROFILE_IDENTIFIER_KEY} = $AGENT_APPLICATION_IDENTIFIER" \
+    || die "credential agent profile application identifier の検証に失敗（期待 ${AGENT_APPLICATION_IDENTIFIER}）"
+  plutil -extract 'Entitlements.keychain-access-groups' json \
+    -o "$OUT_DIR/.agent-keychain-groups.json" "$OUT_DIR/.agent-profile.plist" 2>/dev/null
+  [ $? -eq 0 ] || die "credential agent profile に keychain-access-groups が無い"
+  python3 -c 'import json,sys; values=json.load(open(sys.argv[1])); expected=sys.argv[2]; wildcard=sys.argv[3]+".*"; assert isinstance(values,list) and any(v == expected or v == wildcard for v in values)' \
+    "$OUT_DIR/.agent-keychain-groups.json" "$FIRST_GROUP" "$TEAM" 2>/dev/null
+  [ $? -eq 0 ] \
+    && ok "credential agent profile keychain-access-groups が exact/team wildcard を認可" \
+    || die "credential agent profile keychain-access-groups が共有 group '$FIRST_GROUP' を exact/team wildcard で認可していない"
+  rm -f "$OUT_DIR/.agent-keychain-groups.json"
+  rm -f "$OUT_DIR/.agent-profile.plist"
+fi
+
 [ -n "$NECLASS" ] && ok "NEProviderClasses[packet-tunnel] = $NECLASS" \
                   || die "NEProviderClasses に packet-tunnel の写像が無い"
 
@@ -510,15 +655,20 @@ else
   die "LSUIElement is '$LSUI'; the app must NOT be an accessory"
 fi
 
-for E in "$APP_ENT" "$TUNNEL_ENT"; do
+for E in "$APP_ENT" "$TUNNEL_ENT" "$AGENT_ENT"; do
   [ -f "$E" ] || die "entitlements が無い: $E"
   plutil -lint "$E" >/dev/null
   [ $? -eq 0 ] && ok "plutil -lint clean: $(basename "$E")" || die "entitlements が壊れている: $E"
 done
+AGENT_SOURCE_APPLICATION_IDENTIFIER=$(plutil -extract 'com\.apple\.application-identifier' raw \
+  -o - "$AGENT_ENT" 2>/dev/null)
+[ "$AGENT_SOURCE_APPLICATION_IDENTIFIER" = "$AGENT_APPLICATION_IDENTIFIER" ] \
+  && ok "credential-agent source com.apple.application-identifier = $AGENT_APPLICATION_IDENTIFIER" \
+  || die "credential-agent source com.apple.application-identifier が '$AGENT_SOURCE_APPLICATION_IDENTIFIER'（期待 ${AGENT_APPLICATION_IDENTIFIER}）"
 [ "$FAILED" -eq 0 ] || die "$FAILED preflight assertion(s) failed"
 
 # ─────────────────────────────────────────────────────────────────────────
-step "swift build -c release（$EXECUTABLE と ${TUNNEL_TARGET}）"
+step "swift build -c release（${EXECUTABLE}、${TUNNEL_TARGET}、${AGENT_TARGET}、${BROKER_TARGET}）"
 SWIFT_PROBE_ARGS=()
 if [ "$PROBES" = "1" ]; then
   SWIFT_PROBE_ARGS=(-Xswiftc -DSSTP_PROBES)
@@ -545,7 +695,7 @@ explain_stale_scratch() {
   echo
 }
 
-for PROD in "$EXECUTABLE" "$TUNNEL_TARGET"; do
+for PROD in "$EXECUTABLE" "$TUNNEL_TARGET" "$AGENT_TARGET" "$BROKER_TARGET"; do
   # ★ `${A[@]+"${A[@]}"}` でなければならない（実測で踏んだ、2026-08-30）。
   #   素の `"${A[@]}"` は **bash 3.2 の `set -u` が空配列を unbound variable として
   #   殺す**。`#!/bin/bash` は macOS では 3.2.57 なので、`SSTP_PROBES=0`（既定の
@@ -578,7 +728,7 @@ done
 BIN_DIR=$(swift build -c release --scratch-path "$SCRATCH" --show-bin-path)
 RC=$?
 [ $RC -eq 0 ] || die "--show-bin-path exited $RC"
-for B in "$BIN_DIR/$EXECUTABLE" "$BIN_DIR/$TUNNEL_TARGET"; do
+for B in "$BIN_DIR/$EXECUTABLE" "$BIN_DIR/$TUNNEL_TARGET" "$BIN_DIR/$AGENT_TARGET"; do
   [ -f "$B" ] || die "built binary not found at $B"
   [ -s "$B" ] || die "built binary is empty: $B"
   ok "built: $(basename "$B") ($(wc -c < "$B" | tr -d ' ') bytes)"
@@ -662,7 +812,13 @@ step "バンドルを組む（拡張を内側に含めてから外側を署名�
 rm -rf "$APP"
 [ $? -eq 0 ] || die "cannot remove old bundle at $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" \
-         "$SYSEX/Contents/MacOS" "$SYSEX/Contents/Resources"
+         "$SYSEX/Contents/MacOS" "$SYSEX/Contents/Resources" \
+         "$APP/Contents/Library/LaunchAgents" \
+         "$APP/Contents/Library/LaunchDaemons" \
+         "$APP/Contents/Library/LoginItems/SSTP Credential Agent.app/Contents/MacOS" \
+         "$APP/Contents/Library/LoginItems/SSTP Credential Agent.app/Contents/Resources" \
+         "$APP/Contents/Library/HelperTools/SSTP Credential Broker.app/Contents/MacOS" \
+         "$APP/Contents/Library/HelperTools/SSTP Credential Broker.app/Contents/Resources"
 [ $? -eq 0 ] || die "cannot create bundle directories"
 
 # アプリ本体
@@ -676,10 +832,42 @@ cp "$BIN_DIR/$TUNNEL_TARGET" "$SYSEX/Contents/MacOS/$TUNNEL_ID" || die "cannot c
 chmod +x "$SYSEX/Contents/MacOS/$TUNNEL_ID" || die "chmod +x failed (tunnel)"
 cp "$TUNNEL_PLIST_SRC" "$SYSEX/Contents/Info.plist" || die "cannot copy tunnel Info.plist"
 
+# Per-user Credential Agent. It is an app-like nested bundle so
+# SMAppService.agent(plistName:) can register it for the current login user.
+AGENT_APP="$APP/Contents/Library/LoginItems/SSTP Credential Agent.app"
+cp "$BIN_DIR/$AGENT_TARGET" "$AGENT_APP/Contents/MacOS/$AGENT_TARGET" \
+  || die "cannot copy credential agent binary"
+chmod +x "$AGENT_APP/Contents/MacOS/$AGENT_TARGET" || die "chmod +x failed (agent)"
+cp "$AGENT_PLIST_SRC" "$AGENT_APP/Contents/Info.plist" \
+  || die "cannot copy credential agent Info.plist"
+printf 'APPL????' > "$AGENT_APP/Contents/PkgInfo" \
+  || die "cannot write credential agent PkgInfo"
+AGENT_LAUNCH_PLIST="$APP/Contents/Library/LaunchAgents/$AGENT_LAUNCH_PLIST_NAME"
+cp "$AGENT_LAUNCH_PLIST_SRC" "$AGENT_LAUNCH_PLIST" \
+  || die "cannot copy credential agent launch plist"
+
+# Global Gate B broker. It is sandboxed and receives only the exact global Mach
+# registration exception needed by its declared service.
+BROKER_APP="$APP/Contents/Library/HelperTools/SSTP Credential Broker.app"
+cp "$BIN_DIR/$BROKER_TARGET" "$BROKER_APP/Contents/MacOS/$BROKER_TARGET" \
+  || die "cannot copy credential broker binary"
+chmod +x "$BROKER_APP/Contents/MacOS/$BROKER_TARGET" \
+  || die "chmod +x failed (broker)"
+cp "$BROKER_PLIST_SRC" "$BROKER_APP/Contents/Info.plist" \
+  || die "cannot copy credential broker Info.plist"
+printf 'APPL????' > "$BROKER_APP/Contents/PkgInfo" \
+  || die "cannot write credential broker PkgInfo"
+BROKER_LAUNCH_PLIST="$APP/Contents/Library/LaunchDaemons/$BROKER_LAUNCH_PLIST_NAME"
+cp "$BROKER_LAUNCH_PLIST_SRC" "$BROKER_LAUNCH_PLIST" \
+  || die "cannot copy credential broker launch plist"
+
 if [ "$MODE" = "devid" ]; then
   cp "$APP_PROFILE" "$APP/Contents/embedded.provisionprofile" || die "cannot embed app profile"
   cp "$TUNNEL_PROFILE" "$SYSEX/Contents/embedded.provisionprofile" || die "cannot embed tunnel profile"
-  ok "profile を 2 箇所に埋め込んだ"
+  cp "$AGENT_PROFILE" "$AGENT_APP/Contents/embedded.provisionprofile" || die "cannot embed credential agent profile"
+  ok "profile を 3 箇所に埋め込んだ"
+  [ -f "$AGENT_APP/Contents/embedded.provisionprofile" ] \
+    || die "credential agent profile が nested bundle に無い"
 fi
 ok "layout written"
 
@@ -697,8 +885,9 @@ rm -f "$M1_GATE_RECORD_LINES"
 step "成果物の検査（空のバンドルで成功を印字しない）"
 DEST_BIN="$APP/Contents/MacOS/$EXECUTABLE"
 SYSEX_BIN="$SYSEX/Contents/MacOS/$TUNNEL_ID"
+BROKER_BIN="$BROKER_APP/Contents/MacOS/$BROKER_TARGET"
 ARCH=$(uname -m)
-for B in "$DEST_BIN" "$SYSEX_BIN"; do
+for B in "$DEST_BIN" "$SYSEX_BIN" "$BROKER_BIN"; do
   N=$(basename "$B")
   [ -f "$B" ] && ok "binary exists: $N" || bad "binary missing: $N"
   [ -s "$B" ] && ok "$N is non-empty ($(wc -c < "$B" | tr -d ' ') bytes)" || bad "$N is empty"
@@ -710,14 +899,29 @@ for B in "$DEST_BIN" "$SYSEX_BIN"; do
   esac
 done
 
-for P in "$APP/Contents/Info.plist" "$SYSEX/Contents/Info.plist"; do
+for P in "$APP/Contents/Info.plist" "$SYSEX/Contents/Info.plist" "$AGENT_APP/Contents/Info.plist" \
+         "$AGENT_LAUNCH_PLIST" "$BROKER_APP/Contents/Info.plist" "$BROKER_LAUNCH_PLIST"; do
   plutil -lint "$P" >/dev/null
   [ $? -eq 0 ] && ok "plutil -lint clean (bundled): ${P#$APP/}" || bad "bundled Info.plist rejected: $P"
 done
 
+[ -f "$AGENT_LAUNCH_PLIST" ] \
+  && ok "credential-agent LaunchAgent at Contents/Library/LaunchAgents/$AGENT_LAUNCH_PLIST_NAME" \
+  || bad "credential-agent LaunchAgent が正規名で同梱されていない"
+[ ! -e "$APP/Contents/Library/LaunchAgents/LaunchAgent.plist" ] \
+  && ok "legacy LaunchAgent.plist basename is not bundled" \
+  || bad "legacy LaunchAgent.plist basename が同梱されている"
+[ -f "$BROKER_LAUNCH_PLIST" ] \
+  && ok "credential-broker LaunchDaemon at Contents/Library/LaunchDaemons/$BROKER_LAUNCH_PLIST_NAME" \
+  || bad "credential-broker LaunchDaemon が正規名で同梱されていない"
+
 # 拡張が正しい場所に在ること。ここがズレると OS は拡張を見つけられない。
 [ -d "$SYSEX" ] && ok "sysex at Contents/Library/SystemExtensions/$TUNNEL_ID.systemextension" \
                 || bad "sysex bundle が想定の場所に無い"
+[ -d "$AGENT_APP" ] && ok "agent at Contents/Library/LoginItems/SSTP Credential Agent.app" \
+                    || bad "credential agent bundle が想定の場所に無い"
+[ -d "$BROKER_APP" ] && ok "broker at Contents/Library/HelperTools/SSTP Credential Broker.app" \
+                      || bad "credential broker bundle が想定の場所に無い"
 
 MACOS_ENTRIES=$(find "$APP/Contents/MacOS" -type f | wc -l | tr -d ' ')
 [ "$MACOS_ENTRIES" = "1" ] && ok "Contents/MacOS holds exactly one file" \
@@ -826,15 +1030,33 @@ else
   SIGN_ARGS=(--force --sign - --timestamp=none)
 fi
 
-codesign "${SIGN_ARGS[@]}" --entitlements "$TUNNEL_ENT" "$SYSEX"
-RC=$?
-[ $RC -eq 0 ] || die "codesign (sysex) exited $RC"
-ok "sysex を署名した"
+sign_bundle() {
+  local target="$1" entitlements="$2" label="$3"
+  if [ "$label" = "credential broker" ]; then
+    if [ "$MODE" = "devid" ]; then
+      codesign "${SIGN_ARGS[@]}" --entitlements "$entitlements" "$target"
+    else
+      # Adhoc is the non-distributable lane; retain its existing no-entitlement
+      # behavior so it cannot imply production authorization.
+      codesign "${SIGN_ARGS[@]}" "$target"
+    fi
+  elif [ "$MODE" = "devid" ]; then
+    codesign "${SIGN_ARGS[@]}" --entitlements "$entitlements" "$target"
+  else
+    # Restricted NetworkExtension entitlements are profile-authorized. Passing
+    # them to an adhoc signature makes macOS kill the executable at launch.
+    # Adhoc is the non-distributable GUI lane, so sign with no entitlement file.
+    codesign "${SIGN_ARGS[@]}" "$target"
+  fi
+  local rc=$?
+  [ $rc -eq 0 ] || die "codesign ($label) exited $rc"
+  ok "$label を署名した"
+}
 
-codesign "${SIGN_ARGS[@]}" --entitlements "$APP_ENT" "$APP"
-RC=$?
-[ $RC -eq 0 ] || die "codesign (app) exited $RC"
-ok "app を署名した"
+sign_bundle "$AGENT_APP" "$AGENT_ENT" "credential agent"
+sign_bundle "$SYSEX" "$TUNNEL_ENT" "sysex"
+sign_bundle "$BROKER_APP" "$BROKER_ENT" "credential broker"
+sign_bundle "$APP" "$APP_ENT" "app"
 
 codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | sed 's/^/  | /'
 RC=${PIPESTATUS[0]}
@@ -846,7 +1068,7 @@ ok "codesign --verify --deep --strict exit 0"
 #   （"A timestamp was expected but was not found." を実際に見た）。
 #   notarize は secure timestamp を要求するので、ここで直接確認する。
 if [ "$MODE" = "devid" ] && [ "$TIMESTAMP_MODE" != "off" ]; then
-  for T in "$SYSEX" "$APP"; do
+  for T in "$SYSEX" "$APP" "$AGENT_APP" "$BROKER_APP"; do
     N=$(basename "$T")
     TS=$(codesign -dvvv "$T" 2>&1 | grep -c "^Timestamp=")
     [ "$TS" -ge 1 ] && ok "$N に secure timestamp あり" \
@@ -855,7 +1077,7 @@ if [ "$MODE" = "devid" ] && [ "$TIMESTAMP_MODE" != "off" ]; then
   [ "$FAILED" -eq 0 ] || die "$FAILED timestamp assertion(s) failed"
 elif [ "$TIMESTAMP_MODE" = "off" ]; then
   # off を選んだなら**本当に無いこと**を確認する（意図と成果物を一致させる）。
-  for T in "$SYSEX" "$APP"; do
+  for T in "$SYSEX" "$APP" "$AGENT_APP" "$BROKER_APP"; do
     N=$(basename "$T")
     TS=$(codesign -dvvv "$T" 2>&1 | grep -c "^Timestamp=")
     [ "$TS" -eq 0 ] && ok "$N: timestamp なし（SSTP_TIMESTAMP=off の意図どおり／配布不可）" \
@@ -891,25 +1113,131 @@ verify_ent() {
   done
   rm -f "$dump"
 }
+
+verify_signed_entitlement_value() {
+  local target="$1" label="$2" key="$3" expected="$4"
+  local dump="$OUT_DIR/.ent-value-$label.plist"
+  codesign -d --entitlements - --xml "$target" > "$dump" 2>/dev/null
+  if [ ! -s "$dump" ]; then
+    bad "$label: signed entitlements を読み出せなかった（判定不能）"
+    return
+  fi
+  local actual source_key="$key" extract_key="$key"
+  [ "$key" = "$AGENT_PROFILE_IDENTIFIER_KEY" ] \
+    && extract_key='com\.apple\.application-identifier'
+  if ! actual=$(plutil -extract "$extract_key" raw -o - "$dump" 2>/dev/null); then
+    # Keep the same explicit, macOS-first fallback policy for the post-signing
+    # entitlement check as for the decoded provisioning profile.
+    if [ "$key" = "$AGENT_PROFILE_IDENTIFIER_KEY" ] \
+       && [ "$ALLOW_LEGACY_AGENT_PROFILE_IDENTIFIER" = "1" ] \
+       && actual=$(plutil -extract "$AGENT_PROFILE_LEGACY_IDENTIFIER_KEY" raw -o - "$dump" 2>/dev/null); then
+      source_key="$AGENT_PROFILE_LEGACY_IDENTIFIER_KEY"
+    else
+      actual=""
+    fi
+  fi
+  if [ "$actual" = "$expected" ]; then
+    ok "$label: $source_key = $expected"
+  else
+    bad "$label: $source_key が '$actual'（期待 ${expected}）"
+  fi
+  rm -f "$dump"
+}
+
+verify_signed_entitlement_bool() {
+  local target="$1" label="$2" key="$3" expected="$4"
+  local dump="$OUT_DIR/.ent-bool-$label.plist"
+  codesign -d --entitlements - --xml "$target" > "$dump" 2>/dev/null \
+    || { bad "$label: signed entitlements を読み出せなかった"; return; }
+  local actual
+  local extract_key="${key//./\\.}"
+  actual=$(plutil -extract "$extract_key" raw -expect bool -o - "$dump" 2>/dev/null || true)
+  [ "$actual" = "$expected" ] \
+    && ok "$label: $key = $expected" \
+    || bad "$label: $key が '$actual'（期待 ${expected}）"
+  rm -f "$dump"
+}
+
+verify_signed_entitlement_array_exact() {
+  local target="$1" label="$2" key="$3" expected="$4"
+  local dump="$OUT_DIR/.ent-array-$label.plist"
+  codesign -d --entitlements - --xml "$target" > "$dump" 2>/dev/null \
+    || { bad "$label: signed entitlements を読み出せなかった"; return; }
+  local actual extract_key="${key//./\\.}"
+  actual=$(plutil -extract "$extract_key" json -expect array -o - "$dump" 2>/dev/null \
+    | tr -d '\n')
+  local expected_json
+  expected_json=$(printf '["%s"]' "$expected")
+  if [ "$actual" = "$expected_json" ]; then
+    ok "$label: $key は許可リスト一要素に一致"
+  else
+    bad "$label: $key が期待値と不一致"
+  fi
+  rm -f "$dump"
+}
 EXPECT_NE="packet-tunnel-provider"
 [ "$VARIANT" = "distribution" ] && EXPECT_NE="packet-tunnel-provider-systemextension"
 
-MIN_KEYS=6
-verify_ent "$APP" "app" \
-  "com.apple.security.app-sandbox" \
-  "com.apple.security.application-groups" \
-  "$FIRST_GROUP" \
-  "com.apple.developer.networking.networkextension" \
-  "$EXPECT_NE" \
-  "com.apple.developer.system-extension.install"
+if [ "$MODE" = "devid" ]; then
+  MIN_KEYS=6
+  verify_ent "$APP" "app" \
+    "com.apple.security.app-sandbox" \
+    "com.apple.security.application-groups" \
+    "$FIRST_GROUP" \
+    "com.apple.developer.networking.networkextension" \
+    "$EXPECT_NE" \
+    "com.apple.developer.system-extension.install"
 
-MIN_KEYS=5
-verify_ent "$SYSEX" "sysex" \
-  "com.apple.security.app-sandbox" \
-  "com.apple.security.application-groups" \
-  "$FIRST_GROUP" \
-  "com.apple.developer.networking.networkextension" \
-  "$EXPECT_NE"
+  MIN_KEYS=5
+  verify_ent "$SYSEX" "sysex" \
+    "com.apple.security.app-sandbox" \
+    "com.apple.security.application-groups" \
+    "$FIRST_GROUP" \
+    "com.apple.developer.networking.networkextension" \
+    "$EXPECT_NE"
+fi
+
+MIN_KEYS=3
+if [ "$MODE" = "devid" ]; then
+  verify_ent "$AGENT_APP" "credential-agent" \
+    "com.apple.security.app-sandbox" \
+    "com.apple.security.application-groups" \
+    "$FIRST_GROUP" \
+    "keychain-access-groups" \
+    "$FIRST_GROUP"
+  # Developer ID profiles carry the team-prefixed macOS application identifier.
+  verify_signed_entitlement_value "$AGENT_APP" "credential-agent" \
+    "$AGENT_PROFILE_IDENTIFIER_KEY" "$AGENT_APPLICATION_IDENTIFIER"
+  MIN_KEYS=2
+  verify_ent "$BROKER_APP" "credential-broker" \
+    "com.apple.security.app-sandbox" \
+    "com.apple.security.temporary-exception.mach-register.global-name" \
+    "2U5G544JTD.com.ratrun.sstpclient.credential-broker.xpc"
+  verify_signed_entitlement_bool "$BROKER_APP" "credential-broker" \
+    "com.apple.security.app-sandbox" "true"
+  verify_signed_entitlement_array_exact "$BROKER_APP" "credential-broker" \
+    "com.apple.security.temporary-exception.mach-register.global-name" \
+    "2U5G544JTD.com.ratrun.sstpclient.credential-broker.xpc"
+else
+  verify_no_restricted_entitlements() {
+    local target="$1" label="$2"
+    local dump="$OUT_DIR/.adhoc-ent-$label.plist"
+    codesign -d --entitlements - --xml "$target" > "$dump" 2>/dev/null
+    local rc=$?
+    [ $rc -eq 0 ] || die "$label: adhoc entitlements を読み出せない (rc=$rc)"
+    if [ -s "$dump" ] && grep -qE \
+      "com.apple.developer.networking.networkextension|com.apple.developer.system-extension.install" "$dump"; then
+      die "$label: adhoc 署名に restricted entitlement が残っている"
+    fi
+    rm -f "$dump"
+    ok "$label: adhoc 署名に restricted entitlement なし"
+  }
+  verify_no_restricted_entitlements "$APP" "app"
+  verify_no_restricted_entitlements "$SYSEX" "sysex"
+  verify_no_restricted_entitlements "$AGENT_APP" "credential-agent"
+  verify_no_restricted_entitlements "$BROKER_APP" "credential-broker"
+  ok "credential-agent: adhoc lane skips profile application-identifier assertion"
+fi
 
 # sysex 側に install 権限が**無い**ことも確かめる（在ったら設計が崩れている）。
 codesign -d --entitlements - --xml "$SYSEX" 2>/dev/null | grep -q "system-extension.install"
@@ -955,7 +1283,7 @@ fi
 # 最後の自己検査後に、署名を独立してもう一度検証する。前段の検証が
 # PASS でも、その後の処理で bundle が変われば出荷してはならない。
 step "最終署名検証（app + system extension）"
-for FINAL_TARGET in "$APP" "$SYSEX"; do
+for FINAL_TARGET in "$APP" "$SYSEX" "$AGENT_APP" "$BROKER_APP"; do
   codesign --verify --deep --strict --verbose=2 "$FINAL_TARGET" 2>&1 | sed 's/^/  | /'
   FINAL_STATUS=("${PIPESTATUS[@]}")
   FINAL_RC="${FINAL_STATUS[0]}"
@@ -965,7 +1293,7 @@ for FINAL_TARGET in "$APP" "$SYSEX"; do
   ok "最終署名検証: $(basename "$FINAL_TARGET") exit 0"
 done
 if [ "$MODE" = "devid" ] && [ "$TIMESTAMP_MODE" != "off" ]; then
-  for FINAL_TARGET in "$APP" "$SYSEX"; do
+  for FINAL_TARGET in "$APP" "$SYSEX" "$AGENT_APP" "$BROKER_APP"; do
     FINAL_TS=$(codesign -dvvv "$FINAL_TARGET" 2>&1 | grep -c '^Timestamp=')
     [ "$FINAL_TS" -ge 1 ] || die "最終署名検証で secure timestamp が無い: $FINAL_TARGET"
     ok "最終署名検証: $(basename "$FINAL_TARGET") に secure timestamp あり"
@@ -1021,14 +1349,27 @@ elif [ "$PROBES" = "1" ]; then
   echo "  probe 拡張が動作していないことを確認してから出荷版を有効化してください:"
   echo "       systemextensionsctl list | grep -F \"$TUNNEL_ID\""
 elif [ "$MODE" = "devid" ]; then
-  echo "次の段（システム拡張の有効化）:"
-  echo "  1. notarize（SIP 有効なマシンでは必須）:"
-  echo "       ditto -c -k --keepParent \"$APP\" \"$OUT_DIR/SSTPClient.zip\""
-  echo "       xcrun notarytool submit \"$OUT_DIR/SSTPClient.zip\" --keychain-profile \"SSTP-NOTARY\" --wait"
+  # Keep the notarization submission archive distinct from the archive that
+  # is released. The latter must be made only after the app has been stapled
+  # and independently validated. build-app.sh prints this as a manual
+  # operator runbook; it never submits to Apple or creates either ZIP.
+  SUBMISSION_ZIP="$OUT_DIR/SSTPClient-notarization-submission.zip"
+  FINAL_ZIP="$OUT_DIR/SSTPClient-final-distribution.zip"
+  echo "次の段（手動 notarize / stapling / 配布。build-app.sh は自動 submit しません）:"
+  echo "  1. notarize（SIP 有効なマシンでは必須。submission ZIP は配布しない）:"
+  echo "       ditto -c -k --keepParent \"$APP\" \"$SUBMISSION_ZIP\""
+  echo "       xcrun notarytool submit \"$SUBMISSION_ZIP\" --keychain-profile \"SSTP-NOTARY\" --wait"
+  echo "       Accepted を確認してから次へ進む。"
+  echo "  2. stapled ticket と Gatekeeper を検証する（失敗時は配布しない）:"
   echo "       xcrun stapler staple \"$APP\""
-  echo "  2. /Applications へ置く（拡張は /Applications 配下からしか有効化できない）:"
+  echo "       xcrun stapler validate \"$APP\""
+  echo "       spctl --assess --type execute --verbose=4 \"$APP\""
+  echo "  3. stapled app から NEW final distribution ZIP を作る:"
+  echo "       ditto -c -k --keepParent \"$APP\" \"$FINAL_ZIP\""
+  echo "       配布するのは \"$FINAL_ZIP\" だけ。\"$SUBMISSION_ZIP\" は配布しない。"
+  echo "  4. /Applications へ置く（拡張は /Applications 配下からしか有効化できない）:"
   echo "       ditto \"$APP\" \"/Applications/$APP_NAME.app\""
-  echo "  3. 有効化して System Settings で承認する:"
+  echo "  5. 有効化して System Settings で承認する:"
   echo "       open \"/Applications/$APP_NAME.app\"   → 「システム拡張をインストール」"
 else
   echo "起動（見た目の確認のみ。拡張は有効化できない）:"

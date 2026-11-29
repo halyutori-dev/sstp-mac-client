@@ -9,11 +9,12 @@
 //     ⇒ このシートは 2 ページ構成。保存を押すと資格情報の確認ページへ進み、
 //       そこで確認してから初めて保存が確定する。
 //
-// ★ パスワードはこのシートでは受け取らない。経路ごとに保管・運搬の場所が違うため、
-//   この画面では選択中の経路に対応した安全な登録方法だけを案内する。
+// ★ 通常の rootFile 経路ではパスワードをこのシートで受け取らない。Gate A を
+//   明示的に選び、Agent が有効な場合だけ SecureField から Agent へ保存する。
 
 import AppKit
 import SSTPCore
+import SSTPCredentialAgentSupport
 import SwiftUI
 
 /// 編集中の下書き。`TextField` は文字列しか扱えないので、ポートも文字列で持ち、
@@ -70,6 +71,10 @@ struct ProfileEditorSheet: View {
     @Binding var draft: ProfileDraft?
     /// 確認まで通った値を受け取る。保存の失敗理由は呼び出し側が表示する。
     let onCommit: (ConnectionProfile) -> Void
+    @ObservedObject var tunnel: TunnelController
+    @ObservedObject var credentialAgent: CredentialAgentRegistration
+    @ObservedObject var credentialAgentClient: CredentialAgentClient
+    @ObservedObject var credentialBroker: CredentialBrokerRegistration
 
     /// 検証用に**最初に出すページ**を指定できる。既定は 1 ページ目。
     ///
@@ -86,6 +91,11 @@ struct ProfileEditorSheet: View {
     @State private var error: String?
     @State private var pending: ConnectionProfile?
     @State private var copied = false
+    @State private var credentialSecret = ""
+    @State private var credentialStatus: CredentialAgentXPCResult?
+    @State private var credentialReference: Data?
+    @State private var credentialMessage: String?
+    @State private var credentialBusy = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -105,12 +115,23 @@ struct ProfileEditorSheet: View {
                 pending = try? d.validated()
             }
         }
+        .task {
+            await refreshCredentialStatusIfReady()
+        }
+        .onDisappear {
+            credentialSecret = ""
+            credentialReference = nil
+        }
         .onChange(of: draft?.id) { _, _ in
             // 別のプロファイルを開いたら 1 ページ目から。前回の理由も消す。
             page = .form
             error = nil
             pending = nil
             copied = false
+            credentialSecret = ""
+            credentialStatus = nil
+            credentialReference = nil
+            credentialMessage = nil
         }
     }
 
@@ -216,6 +237,10 @@ struct ProfileEditorSheet: View {
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
 
+            gateASection(profile)
+
+            Divider()
+
             Text("ターミナルで次を実行してください。パスワードは対話で聞かれるので、"
                  + "コマンド履歴にもプロセス一覧にも残りません。")
                 .font(.footnote).foregroundStyle(.secondary)
@@ -265,6 +290,187 @@ struct ProfileEditorSheet: View {
             }
         }
         .padding(20)
+    }
+
+    @ViewBuilder
+    private func gateASection(_ profile: ConnectionProfile?) -> some View {
+        let state = CredentialAgentGateAUIState.resolve(
+            registration: credentialAgent.state,
+            availability: credentialAgentClient.availability)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Gate A 資格情報（明示実験）").font(.headline)
+            Text("通常の接続は rootFile のままです。ここで保存した項目は、明示的なGate A測定でだけ使用します。")
+                .font(.footnote).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let profile {
+                SecureField("パスワード", text: $credentialSecret)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(!state.canOperate || credentialBusy)
+                HStack(spacing: 8) {
+                    Button("Agentへ保存 / 更新") { saveCredential(profile) }
+                        .disabled(!state.canOperate || credentialSecret.isEmpty || credentialBusy)
+                    Button("Agent項目を削除") { deleteCredential(profile) }
+                        .disabled(!state.canOperate || credentialBusy || credentialStatus != .available)
+                    Spacer()
+                }
+                if let status = credentialStatus {
+                    Label(statusText(status), systemImage: statusSymbol(status))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if let credentialMessage {
+                    Text(credentialMessage)
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Button("Gate A構成で起動して測定") { startGateA(profile) }
+                    .disabled(!state.canOperate || credentialBusy || credentialReference == nil)
+                Button("Gate B構成で起動して測定") { startGateB(profile) }
+                    .disabled(credentialAgent.state != .enabled
+                              || credentialBroker.state != .enabled || credentialBusy)
+                if credentialAgent.state != .enabled || credentialBroker.state != .enabled {
+                    Text("Gate Bは設定画面でAgentとBrokerを登録してから測定できます。")
+                        .font(.footnote).foregroundStyle(.orange)
+                }
+            } else {
+                Text("プロファイルを確認できないため操作できません。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if !state.canOperate {
+                Text(gateAUnavailableReason(state))
+                    .font(.footnote).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+    }
+
+    private func refreshCredentialStatusIfReady() async {
+        guard credentialAgent.state == .enabled else {
+            credentialAgentClient.markNotConnected()
+            return
+        }
+        if credentialAgentClient.availability != .available {
+            await credentialAgentClient.refreshAvailability()
+        }
+        // The sheet intentionally drops the reference when it disappears.
+        // Re-derive the profile from the still-present draft so reopening the
+        // GUI restores the reference privately through the Agent status reply.
+        // The reference never enters SwiftUI text, UserDefaults, or logs.
+        guard let profile = pending ?? draft.flatMap({ try? $0.validated() }),
+              credentialAgentClient.availability == .available else { return }
+        do {
+            let (status, reference) = try await credentialAgentClient.statusWithReference(
+                profileID: profile.id)
+            credentialStatus = status
+            credentialReference = status == .available ? reference : nil
+        } catch {
+            credentialStatus = nil
+        }
+    }
+
+    private func saveCredential(_ profile: ConnectionProfile) {
+        let entered = credentialSecret
+        credentialSecret = ""
+        credentialMessage = nil
+        credentialBusy = true
+        Task { @MainActor in
+            var bytes = Array(entered.utf8)
+            defer { bytes.zeroize() }
+            do {
+                credentialReference = try await credentialAgentClient.save(
+                    profileID: profile.id, secret: bytes)
+                credentialStatus = .available
+                credentialMessage = "Credential Agentへ保存しました。"
+            } catch {
+                credentialReference = nil
+                credentialStatus = nil
+                credentialMessage = "Credential Agentへ保存できませんでした。"
+            }
+            credentialBusy = false
+        }
+    }
+
+    private func deleteCredential(_ profile: ConnectionProfile) {
+        credentialMessage = nil
+        credentialBusy = true
+        Task { @MainActor in
+            do {
+                try await credentialAgentClient.delete(profileID: profile.id)
+                credentialReference = nil
+                credentialStatus = .missing
+                credentialMessage = "Credential Agentの項目を削除しました。"
+            } catch {
+                credentialMessage = "Credential Agentの項目を削除できませんでした。"
+            }
+            credentialBusy = false
+        }
+    }
+
+    private func startGateA(_ profile: ConnectionProfile) {
+        guard let reference = credentialReference else { return }
+        credentialMessage = nil
+        credentialBusy = true
+        let endpoint = TunnelController.Endpoint(
+            host: profile.host, port: profile.port, sni: profile.sni,
+            username: profile.username, auth: profile.auth,
+            routes: "vpn-subnet", profileID: profile.id)
+        Task { @MainActor in
+            do {
+                try await tunnel.startGateAProbe(endpoint, persistentReference: reference)
+                credentialMessage = "Gate A測定を開始しました。結果は拡張の安全な分類ログで確認します。"
+            } catch {
+                credentialMessage = "Gate A測定を開始できませんでした。"
+            }
+            credentialBusy = false
+        }
+    }
+
+    private func startGateB(_ profile: ConnectionProfile) {
+        credentialMessage = nil
+        credentialBusy = true
+        let endpoint = TunnelController.Endpoint(
+            host: profile.host, port: profile.port, sni: profile.sni,
+            username: profile.username, auth: profile.auth,
+            routes: "vpn-subnet", profileID: profile.id)
+        Task { @MainActor in
+            do {
+                try await tunnel.startGateBProbe(endpoint)
+                credentialMessage = "Gate B測定を開始しました。結果は拡張の安全な分類ログで確認します。"
+            } catch {
+                credentialMessage = "Gate B測定を開始できませんでした。"
+            }
+            credentialBusy = false
+        }
+    }
+
+    private func statusText(_ status: CredentialAgentXPCResult) -> String {
+        switch status {
+        case .available: return "保存済み・参照を取得しました"
+        case .missing: return "保存項目なし"
+        case .locked: return "Macのロック解除後に再試行してください"
+        case .permissionDenied: return "Credential Agentの権限を確認してください"
+        case .securityServiceUnavailable: return "Keychainサービスが利用できません"
+        case .unsupportedConfiguration: return "Credential Agentの構成が未対応です"
+        case .invalidProfile: return "プロファイル識別子が不正です"
+        case .emptySecret: return "パスワードを入力してください"
+        case .secretTooLarge: return "パスワードが許容サイズを超えています"
+        case .conflict: return "保存項目が競合しました"
+        case .deleted: return "削除済み"
+        case .internalFailure: return "Credential Agentで処理できませんでした"
+        }
+    }
+
+    private func statusSymbol(_ status: CredentialAgentXPCResult) -> String {
+        status == .available ? "checkmark.circle" : "exclamationmark.triangle"
+    }
+
+    private func gateAUnavailableReason(_ state: CredentialAgentGateAUIState) -> String {
+        switch state {
+        case .ready: return ""
+        case .registrationRequired: return "Agentを登録し、状態が有効になってから使用できます。"
+        case .approvalRequired: return "System SettingsでAgentを承認してから使用できます。"
+        case .xpcUnavailable: return "Agent XPCが利用可能になってから使用できます。"
+        }
     }
 
     // MARK: - 部品
@@ -371,5 +577,11 @@ enum CredentialToolLocation {
     /// 画面に出す形。実物が見つかればその絶対パス、見つからなければリポジトリ相対。
     static var displayPath: String {
         besideTheApp?.path ?? "./build/\(toolName)"
+    }
+}
+
+private extension Array where Element == UInt8 {
+    mutating func zeroize() {
+        for index in indices { self[index] = 0 }
     }
 }

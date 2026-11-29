@@ -207,8 +207,12 @@ final class CredentialPathPinTests: XCTestCase {
                       "旧 passwordReference を消去していない")
         XCTAssertFalse(code.contains("if selectedStrategy != .systemKeychain"),
                        "credential-bearing passwordReference が特定経路に残る")
-        XCTAssertEqual(code.components(separatedBy: "proto.passwordReference = nil").count - 1, 1,
-                       "旧 passwordReference の消去が無いか、無条件の消去が混入している")
+        let productionCode = code.components(separatedBy: "func startGateBProbe").first ?? code
+        XCTAssertEqual(productionCode.components(separatedBy: "proto.passwordReference = nil").count - 1, 1,
+                       "production lane の旧 passwordReference 消去が無いか、条件付きでない")
+        let gateBCode = code.components(separatedBy: "func startGateBProbe").dropFirst().joined()
+        XCTAssertTrue(gateBCode.contains("proto.passwordReference = nil"),
+                      "Gate B は非秘密経路として旧 passwordReference を clear する")
 
         // この保護は connect の strategy capture 後、構成保存前に置く。
         let capture = try XCTUnwrap(code.range(of: "let selectedStrategy = credentialStrategy"))

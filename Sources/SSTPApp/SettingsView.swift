@@ -11,6 +11,7 @@
 // 主画面には**状態の 1 行だけ**残す（有効かどうかは接続の前提条件なので、
 // 無効なまま接続を押させないために見えている必要がある）。その行からここへ来る。
 
+import AppKit
 import SSTPCore
 import SwiftUI
 
@@ -23,6 +24,9 @@ struct SettingsView: View {
 
 
     @ObservedObject var installer: SystemExtensionInstaller
+    @ObservedObject var credentialAgent: CredentialAgentRegistration
+    @ObservedObject var credentialAgentClient: CredentialAgentClient
+    @ObservedObject var credentialBroker: CredentialBrokerRegistration
 
     var body: some View {
         // ★ 節が 1 つしか無いので `TabView` は使わない。
@@ -36,12 +40,30 @@ struct SettingsView: View {
             // 開いた時点の実インストール状態を問い合わせる。
             // やらないと、入っているのに「未インストール」と表示し続ける。
             installer.refreshInstalledState()
+            credentialAgent.refresh()
+            await refreshCredentialAgentClient()
+            credentialBroker.refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            credentialAgent.refresh()
+            credentialBroker.refresh()
+            Task { await refreshCredentialAgentClient() }
         }
     }
 
     private var systemExtension: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Spacer()
+                    Button("状態を再確認") {
+                        installer.refreshInstalledState()
+                        credentialAgent.refresh()
+                        credentialBroker.refresh()
+                        Task { await refreshCredentialAgentClient() }
+                    }
+                    .disabled(credentialAgent.isBusy || credentialBroker.isBusy)
+                }
                 HStack(alignment: .firstTextBaseline) {
                     Text("NetworkExtension のシステム拡張").font(.headline)
                     Spacer()
@@ -72,6 +94,8 @@ struct SettingsView: View {
 
                 Divider().padding(.vertical, 6)
                 credentialStrategySection
+                credentialAgentSection
+                credentialBrokerSection
 
                 if !installer.log.isEmpty {
                     Text("ログ").font(.subheadline).padding(.top, 4)
@@ -90,6 +114,132 @@ struct SettingsView: View {
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var credentialAgentSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Credential Agent（Gate A準備）").font(.headline)
+            Label(credentialAgentStatusText, systemImage: credentialAgentStatusSymbol)
+                .font(.callout)
+                .foregroundStyle(credentialAgent.state == .enabled ? .green : .secondary)
+            Text("登録状態とAgent XPC到達性を別々に表示します。Gate Aは本番経路ではなく、明示的な測定用です。")
+                .font(.footnote).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Label(credentialAgentClientStatusText, systemImage: "link")
+                .font(.footnote).foregroundStyle(.secondary)
+            if let error = credentialAgent.lastError {
+                Text(error).font(.footnote).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 10) {
+                Button("登録") {
+                    credentialAgent.register()
+                    Task { await refreshCredentialAgentClient() }
+                }
+                    .disabled(credentialAgent.isBusy || credentialAgent.state == .enabled)
+                Button("Agentを回復") {
+                    credentialAgentClient.markNotConnected()
+                    Task {
+                        await credentialAgent.recover()
+                        await refreshCredentialAgentClient()
+                    }
+                }
+                    .disabled(credentialAgent.isBusy)
+                Button("登録解除") {
+                    Task {
+                        await credentialAgent.unregister()
+                        credentialAgentClient.markNotConnected()
+                        await refreshCredentialAgentClient()
+                    }
+                }
+                    .disabled(credentialAgent.isBusy || credentialAgent.state == .notRegistered || credentialAgent.state == .notFound)
+                Spacer()
+            }
+        }
+    }
+
+    private func refreshCredentialAgentClient() async {
+        guard !credentialAgent.isBusy else { return }
+        if credentialAgent.state == .enabled {
+            await credentialAgentClient.refreshAvailability()
+        } else {
+            credentialAgentClient.markNotConnected()
+        }
+    }
+
+    private var credentialBrokerSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Credential Broker（Gate B準備）").font(.headline)
+            Label(credentialBrokerStatusText, systemImage: credentialBrokerStatusSymbol)
+                .font(.callout)
+                .foregroundStyle(credentialBroker.state == .enabled ? .green : .secondary)
+            Text("Gate B専用のglobal brokerです。秘密・ユーザー名・Keychain参照は運びません。登録だけではVPN接続を開始しません。")
+                .font(.footnote).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let error = credentialBroker.lastError {
+                Text(error).font(.footnote).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 10) {
+                Button("Brokerを登録") { credentialBroker.register() }
+                    .disabled(credentialBroker.isBusy || credentialBroker.state == .enabled)
+                Button("Brokerの登録解除") {
+                    Task { await credentialBroker.unregister() }
+                }
+                    .disabled(credentialBroker.isBusy || credentialBroker.state == .notRegistered || credentialBroker.state == .notFound)
+                Spacer()
+            }
+        }
+    }
+
+    private var credentialAgentClientStatusText: String {
+        switch credentialAgentClient.availability {
+        case .notConnected: return "XPC未接続"
+        case .available: return "Agent XPC利用可能（Gate A専用・本番経路ではありません）"
+        case .unavailable: return "Agent XPC利用不可"
+        }
+    }
+
+    private var credentialAgentStatusText: String {
+        switch credentialAgent.state {
+        case .unknown: return "状態を確認できません"
+        case .enabled: return "登録済み・有効"
+        case .requiresApproval: return "登録済み・System Settingsで承認が必要です"
+        case .notRegistered: return "未登録"
+        case .notFound: return "Agentバンドルが見つかりません"
+        case .failed: return "状態変更に失敗しました"
+        }
+    }
+
+    private var credentialAgentStatusSymbol: String {
+        switch credentialAgent.state {
+        case .enabled: return "checkmark.circle"
+        case .requiresApproval: return "hand.raised"
+        case .notRegistered: return "circle"
+        case .notFound, .failed: return "exclamationmark.triangle"
+        case .unknown: return "questionmark.circle"
+        }
+    }
+
+    private var credentialBrokerStatusText: String {
+        switch credentialBroker.state {
+        case .unknown: return "状態を確認できません"
+        case .enabled: return "登録済み・有効"
+        case .requiresApproval: return "登録済み・System Settingsで承認が必要です"
+        case .notRegistered: return "未登録"
+        case .notFound: return "Brokerバンドルが見つかりません"
+        case .failed: return "状態変更に失敗しました"
+        }
+    }
+
+    private var credentialBrokerStatusSymbol: String {
+        switch credentialBroker.state {
+        case .enabled: return "checkmark.circle"
+        case .requiresApproval: return "hand.raised"
+        case .notRegistered: return "circle"
+        case .notFound, .failed: return "exclamationmark.triangle"
+        case .unknown: return "questionmark.circle"
         }
     }
 

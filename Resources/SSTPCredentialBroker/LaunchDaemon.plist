@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.ratrun.sstpclient.credential-broker</string>
+	<key>BundleProgram</key>
+	<string>Contents/Library/HelperTools/SSTP Credential Broker.app/Contents/MacOS/SSTPCredentialBroker</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>Contents/Library/HelperTools/SSTP Credential Broker.app/Contents/MacOS/SSTPCredentialBroker</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>MachServices</key>
+	<dict>
+		<key>2U5G544JTD.com.ratrun.sstpclient.credential-broker.xpc</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

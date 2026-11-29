@@ -33,21 +33,40 @@ struct SSTPClientApp: App {
     @StateObject private var store: AppTunnelStore
     @StateObject private var coordinator: SessionCoordinator
     @StateObject private var installer = SystemExtensionInstaller()
+    @StateObject private var credentialAgent = CredentialAgentRegistration()
+    @StateObject private var credentialAgentClient = CredentialAgentClient()
+    @StateObject private var credentialBroker = CredentialBrokerRegistration()
 
     init() {
         let store = AppTunnelStore()
         _store = StateObject(wrappedValue: store)
         _coordinator = StateObject(wrappedValue: SessionCoordinator(store: store))
+        _credentialAgent = StateObject(wrappedValue: CredentialAgentRegistration())
+        _credentialAgentClient = StateObject(wrappedValue: CredentialAgentClient())
+        _credentialBroker = StateObject(wrappedValue: CredentialBrokerRegistration())
     }
 
     var body: some Scene {
         WindowGroup(id: Self.mainWindowID) {
             MainWindowView(store: store, coordinator: coordinator,
-                           installer: installer, profiles: coordinator.profiles)
+                           installer: installer, profiles: coordinator.profiles,
+                           credentialAgent: credentialAgent,
+                           credentialAgentClient: credentialAgentClient,
+                           credentialBroker: credentialBroker)
                     .task {
                         // ★ 起動時に実インストール状態を問い合わせる。
                         //   やらないと入っているのに「未インストール」と表示し続ける。
                         installer.refreshInstalledState()
+                        // Agent registration is per-user and independent of the
+                        // credential strategy. Gate A remains an explicit probe;
+                        // registration alone must not alter the v22 root-file lane.
+                        credentialAgent.refresh()
+                        credentialBroker.refresh()
+                        if credentialAgent.state == .enabled {
+                            await credentialAgentClient.refreshAvailability()
+                        } else {
+                            credentialAgentClient.markNotConnected()
+                        }
                         // 検証用: 設定画面を開いた状態で起動する。
                         //   `SettingsLink` はクリックしないと開かず、実装者は
                         //   クリックできない（Accessibility 権限が無い）。開ける穴が
@@ -73,7 +92,9 @@ struct SSTPClientApp: App {
         //   主画面には状態の 1 行だけ残す。一度きりの導入作業を接続操作の周りに
         //   常駐させない（利用者の要求）。
         WindowGroup(id: Self.settingsWindowID) {
-            SettingsView(installer: installer)
+            SettingsView(installer: installer, credentialAgent: credentialAgent,
+                         credentialAgentClient: credentialAgentClient,
+                         credentialBroker: credentialBroker)
         }
         .defaultSize(width: 560, height: 440)
         .windowResizability(.contentMinSize)

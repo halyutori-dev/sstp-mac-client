@@ -21,6 +21,7 @@ import Foundation
 @preconcurrency import NetworkExtension
 import os
 import SSTPCore
+import SSTPCredentialAgentSupport
 
 /// State owned exclusively by one start/stop lifecycle. An old task can keep
 /// running briefly after cancellation, so none of its mutable state may live
@@ -213,6 +214,47 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         context.expectedUsername = username
         context.routesMode = (conf["routes"] as? String) ?? "vpn-subnet"
 
+        // Gate A is an explicit, non-production measurement lane. It probes the
+        // persistent reference in the provider context and records only a safe
+        // classification. It must never continue into the v22 root-file session
+        // or silently fall back when the reference is unavailable.
+        if CredentialAgentGateA.isExplicit(configuration: conf) {
+            let probe = proto.passwordReference.map(CredentialAgentKeychain.probe)
+                ?? .missing
+            Self.log.notice("gate-a passwordReference.present=\(proto.passwordReference != nil, privacy: .public) classification=\(probe.rawValue, privacy: .public)")
+            return settle(completionHandler, generation: generation, context: context,
+                          ProviderStartError.session("Gate A probe: \(probe.rawValue)"))
+        }
+
+        // Gate B is a separate, non-production experiment. It carries only a
+        // bounded authenticated envelope through the global broker and Agent;
+        // it never reads Keychain, rootFile, or NetworkExtension options.
+        if CredentialBrokerGateB.isExplicit(configuration: conf) {
+            guard let uidNumber = conf[CredentialBrokerGateB.userUIDKey] as? NSNumber,
+                  uidNumber.int64Value > 0,
+                  uidNumber.int64Value <= Int64(UInt32.max),
+                  let profileID = (conf[CredentialBrokerGateB.profileIDKey] as? String)
+                    .flatMap(UUID.init) else {
+                return settle(completionHandler, generation: generation, context: context,
+                              ProviderStartError.badConfiguration("Gate BのUIDが不正です"))
+            }
+            let rawUID = UInt32(uidNumber.int64Value)
+            let sessionID = UUID()
+            lifecycle.withCurrent(generation) {
+                context.sessionTask = Task { [weak self] in
+                    guard let self else { return }
+                    let result = await CredentialBrokerProviderClient.ping(
+                        profileID: profileID,
+                        userUID: rawUID, generation: generation, sessionID: sessionID)
+                    guard self.lifecycle.isCurrent(generation) else { return }
+                    Self.log.notice("gate-b classification=\(result.rawValue, privacy: .public)")
+                    self.settle(completionHandler, generation: generation, context: context,
+                                ProviderStartError.session("Gate B ping: \(result.rawValue)"))
+                }
+            }
+            return
+        }
+
         let resolution = CredentialStrategy.resolve(configuration: conf)
         let strategy = resolution.strategy
         Self.log.notice("""
@@ -229,7 +271,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         Self.log.notice("""
             config host=\(host, privacy: .public) port=\(port, privacy: .public) \
-            sni=\(sni, privacy: .public) user.len=\(username.count, privacy: .public) \
+            sni=\(sni, privacy: .public) \
             auth=\(authRaw, privacy: .public) \
             passwordRef=\(proto.passwordReference == nil ? "absent" : "present", privacy: .public)
             """)
