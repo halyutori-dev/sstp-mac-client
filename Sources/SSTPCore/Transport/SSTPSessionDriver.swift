@@ -626,7 +626,11 @@ public final class SSTPSessionDriver {
             } catch {
                 session.clearSensitiveState()
                 auth = nil
-                throw SSTPSessionFailure(stage: .auth, reason: short(error))
+                // ★ CHAP Failure の `E=691` はここにだけ届く。番号を型のまま運ぶ
+                //   （`reason` は切り詰められる診断文字列なので判定に使わない）。
+                var msChapError: Int?
+                if case .badCredentials(let number) = error { msChapError = number }
+                throw SSTPSessionFailure(stage: .auth, reason: short(error), msChapError: msChapError)
             }
             auth = session
             try await applyAuth(step, proto: proto, now: now)

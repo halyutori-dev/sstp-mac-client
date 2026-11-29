@@ -17,6 +17,7 @@
 import Foundation
 import SystemExtensions
 import os
+import SSTPCore
 
 enum SystemExtensionActivationProbe {
 
@@ -85,7 +86,7 @@ enum SystemExtensionActivationProbe {
     static func run() -> Never {
         setvbuf(stdout, nil, _IONBF, 0)
         let id = Bundle.main.object(forInfoDictionaryKey: "SSTPTunnelBundleIdentifier") as? String
-            ?? "com.ratrun.sstpclient.tunnel"
+            ?? TunnelBundle.identifier
         let here = Bundle.main.bundleURL.resolvingSymlinksInPath().path
         SystemExtensionActivationProbe.say("probe: extension=\(id)")
         SystemExtensionActivationProbe.say("probe: bundle=\(here)")

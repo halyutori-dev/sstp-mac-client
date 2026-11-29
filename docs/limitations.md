@@ -43,6 +43,14 @@ OS ユーザーごとの資格情報分離（uid を鍵導出へ加えること�
 また案 A は**保存時の暗号化を持たない**（0600 の平文）。非 root からは POSIX DAC が
 カーネルで守るが、FileVault の外へ出たコピー（バックアップ等）は露出面になる。
 
+この rootFile の制限（複数プロファイル非対応・保存時無暗号）は **sysex（Developer ID
+配布）に限った**制限である。appex（App Store 配布。計画 A）では
+`keychainReference` lane が代替になる: パスワードはプロファイルごとに
+（`credentialID` をキーに）**Data Protection Keychain**（ファイル型の login キーチェーン
+ではない）へ暗号化保存され、GUI から保存・削除できる。詳細は
+`docs/appstore-credential-implementation.md` と `docs/gui.md`
+「keychainReference（appex / App Store 経路）」。
+
 ## 旧 appSupplied の実機結果（履歴）
 
 v21 notarized 実機では public marker は start options に到達したが、provider-message は

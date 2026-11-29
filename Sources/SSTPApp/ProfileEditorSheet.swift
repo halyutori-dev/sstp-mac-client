@@ -9,11 +9,23 @@
 //     ⇒ このシートは 2 ページ構成。保存を押すと資格情報の確認ページへ進み、
 //       そこで確認してから初めて保存が確定する。
 //
-// ★ パスワードはこのシートでは受け取らない。経路ごとに保管・運搬の場所が違うため、
-//   この画面では選択中の経路に対応した安全な登録方法だけを案内する。
+// ★ パスワードを**この画面で受け取るのは keychainReference lane のときだけ**
+//   （計画 A §2.6）。rootFile lane は root 専用ファイルが唯一の入り口なので、
+//   ここに入力欄を出すと「置き場所の無い秘密」を打たせることになる。
+//   ⇒ 2 ページ目は lane で分岐し、`SecureField` は keychainReference の側だけに置く
+//     （`CredentialLaneUIPinTests` が構造を固定している）。
+//
+// ★ 入力した秘密の扱い（§0 の規律）:
+//   `SecureField` は `String` しか扱えないので、`@State` に一度は載る。だから
+//     1. 保存の直前に `[UInt8]` のバッファへ写す
+//     2. `@State` の文字列は**その場で空へ戻す**
+//     3. バッファは `KeychainCredentialStore.store(secret: &…)` に inout で渡し、
+//        戻ってから明示的にゼロ消去する
+//   の 3 段で寿命を最短にする。値はログにも文字列補間にも載せない。
 
 import AppKit
 import SSTPCore
+import SSTPKeychain
 import SwiftUI
 
 /// 編集中の下書き。`TextField` は文字列しか扱えないので、ポートも文字列で持ち、
@@ -26,6 +38,7 @@ struct ProfileDraft: Identifiable {
     var port: String
     var sni: String
     var username: String
+    var credentialID: UUID? = nil
     /// 切れたときに自動で張り直すか。**接続先ごと**の設定。
     var autoReconnect: Bool
 
@@ -51,6 +64,7 @@ struct ProfileDraft: Identifiable {
         self.init(id: profile.id, isNew: false, name: profile.name, host: profile.host,
                   port: String(profile.port), sni: profile.sni, username: profile.username,
                   autoReconnect: profile.autoReconnect)
+        credentialID = profile.credentialID
     }
 
     /// 検査を通した値。**ここを通らない値は保存されない。**
@@ -61,15 +75,23 @@ struct ProfileDraft: Identifiable {
         }
         return try ConnectionProfile.make(id: id, name: name, host: host,
                                           port: number, sni: sni, username: username,
-                                          autoReconnect: autoReconnect)
+                                          autoReconnect: autoReconnect, credentialID: credentialID)
     }
 }
 
 struct ProfileEditorSheet: View {
 
     @Binding var draft: ProfileDraft?
-    /// 確認まで通った値を受け取る。保存の失敗理由は呼び出し側が表示する。
-    let onCommit: (ConnectionProfile) -> Void
+    /// 確認まで通った値を受け取る。**保存が失敗したら throw する**（戻り値が `Void` だと
+    /// 失敗が見えず、失敗したプロファイルの id でキーチェーンへ保存してしまう＝
+    /// 再起動後に profile が消えて本物の秘密を持つ孤児項目が残る）。
+    let onCommit: (ConnectionProfile) throws -> Void
+
+    /// 世代交代の各段を**ディスクへ**記録する口（V3 WP-A）。
+    ///
+    /// ★ 既定値を置かない: 既定を no-op にすると、配線を忘れた呼び出し元が
+    ///   「記録の無い保存」を静かに作れる（＝障害後に復旧できない状態へ戻る）。
+    let journal: CredentialJournalWriting
 
     /// 検証用に**最初に出すページ**を指定できる。既定は 1 ページ目。
     ///
@@ -87,6 +109,15 @@ struct ProfileEditorSheet: View {
     @State private var pending: ConnectionProfile?
     @State private var copied = false
 
+    // MARK: keychainReference lane の入力状態
+
+    /// `SecureField` の受け皿。**保存の直後に必ず `""` へ戻す**（上の 3 段）。
+    @State private var password = ""
+    @StateObject private var editor = SecureProfileEditorSession()
+    @State private var credentialError: String?
+    private var hasStoredPassword: Bool { editor.availability == .present }
+    private var storedPasswordUnverified: Bool { editor.availability == .unverified }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let draft {
@@ -97,21 +128,22 @@ struct ProfileEditorSheet: View {
             }
         }
         .frame(width: 460)
-        .onAppear {
-            page = initialPage
-            // 2 ページ目から始めるときは、検査を通した値を先に用意しておく
-            // （用意しないとコマンドのユーザー名が空欄になり、見ても意味が無い）。
-            if initialPage == .credential, let d = draft {
-                pending = try? d.validated()
-            }
-        }
-        .onChange(of: draft?.id) { _, _ in
-            // 別のプロファイルを開いたら 1 ページ目から。前回の理由も消す。
-            page = .form
-            error = nil
-            pending = nil
-            copied = false
-        }
+        .onAppear { beginEditor(at: initialPage) }
+        // ★ F7-05(a): `.form` を直書きすると、提示中のシートが別の接続先へ
+        //   差し替わったときに `startingAt: .credential` の指定が捨てられる
+        //   （「パスワードが保存されていません」で資格情報ページを開き直す経路が
+        //   1 ページ目に落ちる）。要求ページは `initialPage` が持っている。
+        .onChange(of: draft?.id) { _, _ in beginEditor(at: initialPage) }
+    }
+
+    private func beginEditor(at initial: Page) {
+        guard editor.begin(draft: &draft, packaging: AppPackaging.current) else { return }
+        page = initial
+        password = ""
+        error = nil
+        credentialError = nil
+        copied = false
+        pending = initial == .credential ? try? draft?.validated() : nil
     }
 
     // MARK: - 1 ページ目: プロファイル本体
@@ -202,10 +234,12 @@ struct ProfileEditorSheet: View {
 
     @ViewBuilder
     private func credentialConfirmation(_ profile: ConnectionProfile?) -> some View {
-        let strategy = CredentialStrategyStore.current
+        // ★ WP18: lane は編集セッションが 1 回だけ解決した値。`body` の評価ごとに
+        //   コンテナのファイルを読み直さない。
+        let strategy = editor.strategy
 
         VStack(alignment: .leading, spacing: 14) {
-            Label("資格情報の登録が必要です", systemImage: "key.fill")
+            Label("資格情報の確認・登録", systemImage: "key.fill")
                 .font(.headline)
 
             // ★ Markdown 記法（**強調** / `コード`）を書いてはならない。
@@ -216,14 +250,120 @@ struct ProfileEditorSheet: View {
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
 
+            // ★ lane で分岐する。`SecureField` は keychainReference の腕だけに置く
+            //   （rootFile lane では打った秘密を置く場所が無い）。
+            switch strategy {
+            case .keychainReference:
+                keychainReferenceFields(profile)
+            case .rootFile, .systemKeychain, .appSupplied:
+                terminalInstructions(profile)
+            }
+
+            if let credentialError = editor.error ?? credentialError {
+                Label(credentialError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            HStack {
+                Button(editor.mustReopen ? "閉じる" : "戻る") {
+                    if editor.mustReopen { draft = nil } else { page = .form }
+                }
+                Spacer()
+                Button(draft?.isNew == true ? "この接続先を保存" : "変更を保存") {
+                    commit(profile, strategy: strategy)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(profile == nil || editor.mustReopen)
+            }
+        }
+        .padding(20)
+        .onAppear { refreshStoredPasswordFlag(profile, strategy: strategy) }
+    }
+
+    /// keychainReference lane: この画面でパスワードを保存・更新・削除する。
+    ///
+    /// ★ V3 WP-D 決定 1: **保存トグルを置かない**。この lane は
+    ///   「ユーザーID とパスワードを暗号化して保存する」ことが前提で、
+    ///   保存しない選択には置き場所が無い（保存しなければ接続もできない）。
+    ///   トグルを残すと「off で保存」という、キーチェーンの実体と設定が
+    ///   食い違う状態を作れてしまう。消す手段は下の削除ボタン 1 つに寄せる。
+    @ViewBuilder
+    private func keychainReferenceFields(_ profile: ConnectionProfile?) -> some View {
+        // ★ WP19: 文言・記号・削除ボタン・ヒントの判断は `KeychainFieldPresentation`
+        //   （真理値表は `PresentationKeychainFieldTests`）。ここは 1 対 1 で描くだけ。
+        let field = KeychainFieldPresentation(availability: editor.availability, profile: profile)
+        VStack(alignment: .leading, spacing: 10) {
+            // 1 ページ目で入れた値をそのまま見せる（打ち間違いをここで気づける）。
+            // 入力欄にはしない — ユーザーID の編集は 1 ページ目が唯一の入口。
+            labelled("ユーザーID") {
+                Text(profile?.username ?? "")
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            labelled("パスワード") {
+                SecureField(field.placeholder, text: $password)
+            }
+
+            // ★ 削除ボタンの呼び出しを 2 腕に分けて残す（確認不能／保存済み）。
+            //   確認不能を専用の腕で描くことと、失敗ロック（`.disabled`）が両方の
+            //   削除ボタンに付いていることを `CredentialLaneUIPinTests` が固定している。
+            if storedPasswordUnverified {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    statusLabel(field.status)
+                    Spacer(minLength: 8)
+                    if field.showsDelete {
+                        Button("保存したパスワードを削除") { deleteStoredPassword(profile) }
+                            .disabled(profile == nil || editor.mustReopen)
+                    }
+                }
+            } else if hasStoredPassword {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    statusLabel(field.status)
+                    Spacer(minLength: 8)
+                    if field.showsDelete {
+                        Button("保存したパスワードを削除") { deleteStoredPassword(profile) }
+                            .disabled(profile == nil || editor.mustReopen)
+                    }
+                }
+            }
+            if let hint = field.hint {
+                Text(hint)
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+    }
+
+    /// 保存状態の 1 行（`KeychainFieldPresentation.status`）。未保存なら何も描かない。
+    @ViewBuilder
+    private func statusLabel(_ status: KeychainFieldPresentation.Status?) -> some View {
+        if let status {
+            Label(status.text, systemImage: status.systemImage)
+                .font(.footnote).foregroundStyle(status.tint.style)
+        }
+    }
+
+    /// rootFile lane（および無効な legacy lane）: 現行の sudo コマンド案内をそのまま。
+    @ViewBuilder
+    private func terminalInstructions(_ profile: ConnectionProfile?) -> some View {
+        // ★ WP18: 表示とコピーは同じ文字列（組み立ては 1 回）。
+        let command = CredentialSetupInstructions.command(
+            for: editor.strategy, profile: profile,
+            toolPath: CredentialToolLocation.displayPath)
+        VStack(alignment: .leading, spacing: 14) {
             Text("ターミナルで次を実行してください。パスワードは対話で聞かれるので、"
                  + "コマンド履歴にもプロセス一覧にも残りません。")
                 .font(.footnote).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(alignment: .top, spacing: 8) {
-                Text(CredentialSetupInstructions.command(
-                    for: strategy, profile: profile, toolPath: CredentialToolLocation.displayPath))
+                Text(command)
                     .font(.system(.footnote, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(8)
@@ -232,10 +372,7 @@ struct ProfileEditorSheet: View {
                         .fill(Color.primary.opacity(0.06)))
                 Button(copied ? "コピーしました" : "コピー") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(
-                        CredentialSetupInstructions.command(
-                            for: strategy, profile: profile, toolPath: CredentialToolLocation.displayPath),
-                        forType: .string)
+                    NSPasteboard.general.setString(command, forType: .string)
                     copied = true
                 }
                 .disabled(profile == nil)
@@ -249,22 +386,62 @@ struct ProfileEditorSheet: View {
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            Divider()
-
-            HStack {
-                Button("戻る") { page = .form }
-                Spacer()
-                Button(draft?.isNew == true ? "この接続先を保存" : "変更を保存") {
-                    if let profile { onCommit(profile) }
-                    draft = nil
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(profile == nil)
-            }
         }
-        .padding(20)
+    }
+
+    // MARK: - 保存・削除（キーチェーンに触る 2 箇所）
+
+    /// 2 ページ目の保存ボタン。lane ごとに**やることが全く違う**ので、ここで分ける。
+    ///
+    /// ★ V3 WP-D 決定 2: rootFile lane（と無効な legacy lane）はキーチェーンに
+    ///   一切触れない。この lane の資格情報の唯一の入口は root 専用ファイルで、
+    ///   この画面には秘密を受け取る欄が無い（`terminalInstructions`）。だから
+    ///   「検査 → プロファイル保存 → 閉じる」だけにする。
+    ///
+    ///   旧実装はここで `ProfileCommitDecision.preflight` →
+    ///   `ProfileCommitTransaction.run` を通していたが、`preflight` は
+    ///   keychainReference 以外では常に `.proceed(credentialAction: .none)` を
+    ///   返すので、`.store` / `.deleteStored` の巻き戻し機構には**到達しなかった**
+    ///   （keychainReference は上の分岐で `commitSecureProfile` へ抜ける）。
+    ///   到達不能なコードに付いていたテストは、利用者が押す保存を 1 行も試して
+    ///   いなかったので、機構ごと削除して現行経路の実配線テストへ置き換えた
+    ///   （`SecureProfileCommitTests`）。
+    private func commit(_ profile: ConnectionProfile?, strategy: CredentialStrategy) {
+        guard let profile else { return }
+        if strategy == .keychainReference {
+            commitSecureProfile(profile)
+            return
+        }
+        do {
+            try onCommit(profile)
+        } catch {
+            // 失敗を黙って閉じない（閉じると「保存したつもり」になる）。
+            credentialError = "接続先を保存できませんでした（\(error)）。"
+            return
+        }
+        credentialError = nil
+        draft = nil
+    }
+
+    private func deleteStoredPassword(_ profile: ConnectionProfile?) {
+        password = ""
+        credentialError = nil
+        editor.delete(profile)
+    }
+
+    /// 表示にも保存判定にも使う。確認不能を「項目なし」と扱わない。
+    private func refreshStoredPasswordFlag(_ profile: ConnectionProfile?,
+                                           strategy: CredentialStrategy) {
+        guard strategy == .keychainReference else { return }
+        editor.refresh(profile)
+    }
+
+    /// 入力・状態管理・Keychain配線は実行テストと共通のセッションへ委譲する。
+    private func commitSecureProfile(_ profile: ConnectionProfile) {
+        if editor.commit(profile: profile, isNew: draft?.isNew ?? false,
+                         password: &password, journal: journal, publish: onCommit) {
+            draft = nil
+        }
     }
 
     // MARK: - 部品
@@ -297,6 +474,17 @@ enum CredentialSetupInstructions {
                 + "ディスク全体を守ります。"
         case .appSupplied:
             return "接続時のアプリからの資格情報受け渡しは v22 では無効です。"
+        case .keychainReference:
+            // ★ V3 WP-D 決定 1・6: 保存トグルを廃止したので「保存されます」を
+            //   前提として書く。断定するのは保存の事実（暗号化保存する・
+            //   ユーザーID も一緒に入る）だけで、「別 OS ユーザー・他アプリから
+            //   読めない」（U2）は**まだ実機で測っていない**ので、同じ文の中で
+            //   測定中であることを明示する。断定はしない。
+            //   self-audit 指摘: 「だけが読めます」と現在形で断定すると、その同じ性質を
+            //   括弧内で「測定中」と言うことになり自己矛盾する。主張は「設計上」で限定する。
+            return "パスワードはユーザーIDと一緒に OS のキーチェーンへ暗号化保存されます。"
+                + "設計上、このアプリと VPN 拡張だけが読める領域です"
+                + "（別 OS ユーザー・他アプリからの読み取り不可は実機で測定中）。"
         }
     }
 
@@ -308,6 +496,11 @@ enum CredentialSetupInstructions {
             return "資格情報は root 専用ファイルから拡張が読みます。"
         case .appSupplied:
             return "接続時のアプリからの資格情報受け渡しは v22 では無効です。"
+        case .keychainReference:
+            // ★ 「ログインキーチェーン」とは書かない: 現行方式は Data Protection
+            //   キーチェーンで、login キーチェーンではない（docs/appstore-credential-
+            //   implementation.md）。散文が実装の逆方向へ腐るのを塞ぐ。
+            return "資格情報は OS のキーチェーンに暗号化保存した項目から拡張が読みます。"
         }
     }
 
@@ -322,6 +515,10 @@ enum CredentialSetupInstructions {
             return "sudo \(safeExecutable(toolPath)) --install-file --user \(username)"
         case .appSupplied:
             return "（v22では無効な資格情報経路）"
+        case .keychainReference:
+            // ★ この lane には「ターミナルで実行するコマンド」が無い。
+            //   もっともらしいコマンドを出してはならない（打っても何も起きない）。
+            return "（この画面で保存します。ターミナル操作は不要です）"
         }
     }
 

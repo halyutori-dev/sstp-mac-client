@@ -136,7 +136,7 @@ final class ReconnectPolicyTests: XCTestCase {
     /// ★ 窓の境界。599 秒後は窓の中（止める）、601 秒後は窓の外（通す）。
     /// 片側だけ確かめると向きの取り違えを見逃す。
     func testTheGuardWindowBoundaryIsCheckedOnBothSides() {
-        func fourthDrop(at offset: Duration) -> ReconnectPolicy.Decision {
+        func fourthDrop(at offset: Duration) -> ReconnectPolicy.DropDecision {
             var p = policy()
             for i in 0 ..< 3 {
                 _ = p.registerDropAndDecide(autoReconnectEnabled: true,
@@ -160,7 +160,7 @@ final class ReconnectPolicyTests: XCTestCase {
     /// 同じ結論になる）。3 つのエピソードを同時刻に置き、ちょうど窓の幅だけ後で
     /// 判定すると、初めて両者が分かれる。
     func testAnEpisodeExactlyAtTheWindowEdgeStillCounts() {
-        func fourthDrop(at offset: Duration) -> ReconnectPolicy.Decision {
+        func fourthDrop(at offset: Duration) -> ReconnectPolicy.DropDecision {
             var p = policy()
             for _ in 0 ..< 3 {
                 // **同時刻**に 3 エピソード（境界を 1 点に集める）。
@@ -225,16 +225,49 @@ final class ReconnectPolicyTests: XCTestCase {
                        .wait(.seconds(2), attempt: 1, of: 5))
     }
 
+    // MARK: - 5b. ★認証拒否（691）は回数を残していても即座に諦める（V3 WP-C2）
+
+    /// 5 回のうち 1 回目で失敗しただけでも、認証拒否を受けたら即座に休眠する
+    /// （通常の `registerAttemptFailureAndDecide` なら 2 回目の待ちを返すはず）。
+    func testForceGiveUpForAuthenticationRejectionStopsBeforeExhaustingAttempts() {
+        var p = policy()
+        _ = p.registerDropAndDecide(autoReconnectEnabled: true, now: t0)
+        XCTAssertFalse(p.isDormant, "1 回目の待ちの時点ではまだ休眠していないはず")
+
+        p.forceGiveUpForAuthenticationRejection()
+
+        XCTAssertTrue(p.isDormant, "認証拒否を受けても休眠していない")
+        // 休眠中は ON のままでも動かない（`giveUp` と同じ性質）。
+        XCTAssertEqual(p.registerDropAndDecide(autoReconnectEnabled: true,
+                                               now: t0.advanced(by: .seconds(1))),
+                       .doNotReconnect)
+    }
+
+    /// 手で接続すると解ける（`giveUp` の休眠と同じ解除経路）。
+    func testForceGiveUpForAuthenticationRejectionIsClearedByAManualConnect() {
+        var p = policy()
+        _ = p.registerDropAndDecide(autoReconnectEnabled: true, now: t0)
+        p.forceGiveUpForAuthenticationRejection()
+        p.resetForManualConnect()
+        XCTAssertFalse(p.isDormant)
+        XCTAssertEqual(p.registerDropAndDecide(autoReconnectEnabled: true,
+                                               now: t0.advanced(by: .seconds(1))),
+                       .wait(.seconds(2), attempt: 1, of: 5))
+    }
+
     // MARK: - 6. 決定は時計以外に依存しない（純粋性）
 
     /// 同じ入力列に同じ決定列。**内部で時計を読んでいたら壊れる。**
     func testTheSameInputSequenceYieldsTheSameDecisionsEveryTime() {
-        func walk() -> [ReconnectPolicy.Decision] {
+        struct Walk: Equatable {
+            var drop: ReconnectPolicy.DropDecision
+            var failures: [ReconnectPolicy.AttemptDecision] = []
+        }
+        func walk() -> Walk {
             var p = policy()
-            var out: [ReconnectPolicy.Decision] = []
-            out.append(p.registerDropAndDecide(autoReconnectEnabled: true, now: t0))
+            var out = Walk(drop: p.registerDropAndDecide(autoReconnectEnabled: true, now: t0))
             for i in 1 ... 5 {
-                out.append(p.registerAttemptFailureAndDecide(now: t0.advanced(by: .seconds(i))))
+                out.failures.append(p.registerAttemptFailureAndDecide(now: t0.advanced(by: .seconds(i))))
             }
             return out
         }

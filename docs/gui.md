@@ -158,20 +158,40 @@ VPN クライアントではない。
 
 ## 資格情報の置き場所（v22 出荷仕様）
 
-システム拡張は **root (euid=0) で動く**。これが資格情報の設計をほぼ決めてしまう。
+システム拡張は **root (euid=0) で動く**。これが資格情報の設計をほぼ決めてしまう
+（**sysex 限定の制約**。appex は利用者権限で動くので前提が違う。次節）。
 
-### 潰れた経路 1: `NEVPNProtocol.passwordReference`
+### 潰れた経路 1: `NEVPNProtocol.passwordReference`（sysex では潰れた。appex は未検証）
 
 アプリが自分の Keychain アクセスグループに項目を作り、その**永続参照**を VPN 構成に
 載せる、という Apple 公認の形。参照は**正しく届く**（実測 `ref.len=135`）が、
-root には解決できない:
+sysex（root）には解決できない:
 
 ```
 keychain read status=-25300 ref.len=135 euid=0 uid=0
 ```
 
 `-25300` = `errSecItemNotFound`。root と利用者ではキーチェーン領域が違う。
-appex（App Store 経路）なら拡張は利用者として動くのでこちらが通る。
+appex（App Store 経路）なら拡張は利用者として動くので同じ制約を受けない**はず**だが、
+これは実機でしか確定しない未検証の前提（計画 A §1 U2）。計画 A では改めて
+`keychainReference` lane（次節）としてこの経路を採用し、appex での解決可否を
+`docs/appex-device-gate.md` の利用者ゲートで測定する。
+
+### keychainReference（appex / App Store 経路。計画 A）
+
+sysex の代わりに appex で配布する場合、`SSTPCore.CredentialStrategy` に
+`.keychainReference` lane が追加される（既定 lane）。**現行方式（2026-09-09 以降）は
+Data Protection Keychain**（`KeychainCredentialStore`、`Sources/SSTPKeychain/`）で、
+ファイル型の login キーチェーンや `kSecAttrAccessGroup` 付き項目ではない。アプリが
+版付きの `kSecValueData` ペイロード（username/password をまとめ、AfterFirstUnlockThisDeviceOnly、
+同期無効）で項目を保存し、`kSecValuePersistentRef` を `passwordReference` に載せる。appex は
+**利用者権限**で動くので、上の「潰れた経路 1」が sysex で失敗した理由（root とユーザーの
+キーチェーン領域の違い）がそもそも当てはまらない — ただし実際に読めるかどうか（U2）は
+実機ゲートでの測定が要る。sysex では `keychainReference` lane を選んでも
+`geteuid() != 0` の guard で fail-closed になる（`PacketTunnelProvider.startTunnel`）。
+詳細・現行の唯一の正は `docs/appstore-credential-implementation.md`。設計の原本
+（§2.4〜§2.7。§2.5/§2.6 のファイル型 login キーチェーン記述は置き換え済みの履歴）は
+`docs/plan-a-appex-keychain.md`、実機ゲートの手順は `docs/appex-device-gate.md`。
 
 ### 潰れた経路 2: `sendProviderMessage` でアプリから渡す
 
@@ -232,19 +252,26 @@ NSUnderlyingError=… NSPOSIXErrorDomain Code=1 "Operation not permitted"
 絞り、それでも 1 つに決まらなければ**「範囲不明」と言う**（他の VPN のアドレスを
 自分のものとして画面に出さない）。
 
-**失敗理由については経路が無いままである。** 画面は理由を捏造せず、拡張のログを読む
-コマンドを出す:
+**失敗理由は、上の 4 通りとは別の経路で粗い分類だけが届く。** 拡張は `startTunnel` の
+completion / `cancelTunnelWithError` に、安定した domain/code の NSError
+（`ProviderFailureNSError.swift`）を渡す。アプリは macOS 13+ の `fetchLastDisconnectError`
+でそれを読み、code ごとの固定文を出す（認証拒否 691 は専用の文言）。診断文字列そのもの
+（`ProviderStartError` の詳細）は渡らず拡張のログにだけ残る。画面は理由を捏造せず、
+詳しく知りたい利用者に拡張のログを読むコマンドを出す（`失敗理由:` の行は 1 つの失敗につき 1 回だけ出る）:
 
 ```
 log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' --style compact
 ```
 
-### 採用: rootFile（v22）
+### 採用: rootFile（v22。sysex 配布）
 
-出荷版の資格情報経路は root 専用 `credential.bin` の単一 lane。System キーチェーンは
-歴史的測定で非 root 可読だったため runtime から除外し、appSupplied も v21実機で
-provider-message未達だったため除外する。provider は explicit `root-file` 以外を接続前に
-拒否し、別経路へ暗黙 fallback しない。
+sysex（Developer ID 配布）の資格情報経路は root 専用 `credential.bin` の単一 lane。
+System キーチェーンは歴史的測定で非 root 可読だったため runtime から除外し、
+appSupplied も v21実機で provider-message未達だったため除外する。provider は explicit
+`root-file` 以外を接続前に拒否し、別経路へ暗黙 fallback しない。
+appex（App Store 配布。計画 A）では `keychainReference` lane が別に存在する
+（「keychainReference（appex / App Store 経路）」節）。sysex ではこの lane を選んでも
+provider が fail-closed にする（F7）ので、この節の記述は sysex に限って真である。
 
 導入は管理者操作で行う。パスワードは argv・履歴へ出さず、専用ツールが対話で受け取る:
 

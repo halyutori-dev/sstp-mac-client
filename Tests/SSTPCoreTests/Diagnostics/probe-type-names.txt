@@ -13,5 +13,4 @@ UIWalkProbe
 ProfilePersistenceProbe
 ReconnectDrillProbe
 VPNTunnelProbe
-VPNCredentialCommand
 SystemExtensionActivationProbe

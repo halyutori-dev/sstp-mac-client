@@ -188,14 +188,19 @@ printf '%s\n' 'VERDICT: READABLE' 'RESOLUTION: UNRESOLVED' \
 #   「汚さないつもり」ではなく「汚していない」を観測する。
 REAL_BUILD_BEFORE=$(ls -lR "$REPO/build" 2>/dev/null | shasum | awk '{print $1}')
 
+# 既定のゲート用チェックアウト。KEYCHAIN_LANE の記録を持つ別 fixture を使う
+# ケースだけが、呼び出しの直前にこれを差し替える（差し替えたら必ず戻す）。
+GATE_CASE_ROOT=""
+
 gate_case() {
   local NAME="$1" EXPECT="$2"; shift 2
   local LOG="$TMP_ROOT/gate-$NAME.log"
+  local ROOT="${GATE_CASE_ROOT:-$GATE_ROOT}"
   # adhoc などゲート対象外の組み合わせはビルドまで進むので、alarm で切る。
   # 判定に必要な印字はゲート段（ビルドより前）で終わっている。
   # ★ 出力先を退避する。ここを固定のままにすると build-app.sh が
   #   **利用者の build/SSTP Client.app を上書きする**（実測で潰した）。
-  ( cd "$GATE_ROOT" && env "$@" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+  ( cd "$ROOT" && env "$@" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
       SSTP_SCRATCH_PATH="$GATE_SCRATCH" SSTP_OUT_DIR="$GATE_OUT_DIR" \
       perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh ) >"$LOG" 2>&1
   local ACTUAL="unknown"
@@ -228,6 +233,173 @@ gate_case devid_probes       skipped SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribut
 gate_case devid_no_timestamp skipped SSTP_SIGN=devid SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0 SSTP_TIMESTAMP=off
 # adhoc は Developer ID 署名ではない ⇒ 対象外。
 gate_case adhoc              skipped SSTP_SIGN=adhoc SSTP_ENTITLEMENTS=distribution SSTP_PROBES=0
+
+# ── WP4: SSTP_PACKAGING（appex）の組合せ規則と App Store 出荷ゲート ──────────
+#
+# ★ ゲート段より前で die させたいケースは gate_case では測れない
+#   （gate_case は「release gate: 対象/対象外」の印字を読む）。
+#   die の**理由**まで固定するために、専用のヘルパで exit と文言を見る。
+EXPECT_DIE_LEFT=""
+expect_die() {
+  local NAME="$1" PATTERN="$2" ROOT="$3"; shift 3
+  local LOG="$TMP_ROOT/gate-$NAME.log"
+  ( cd "$ROOT" && env "$@" SSTP_PROFILE_DIR="$EMPTY_PROFILE_DIR" \
+      SSTP_SCRATCH_PATH="$GATE_SCRATCH" SSTP_OUT_DIR="$GATE_OUT_DIR" \
+      perl -e 'alarm 25; exec @ARGV' bash scripts/build-app.sh ) >"$LOG" 2>&1
+  local RC=$?
+  # ★ WP21: die した経路で作業ファイル（.pp-* / .ent-* / .dev-identities / .nm-* …）を
+  #   出力先に残さない（EXIT trap が消す）。全ケース分を集め、末尾で 1 回だけ判定する。
+  local LEFT_F
+  for LEFT_F in "$GATE_OUT_DIR"/.pp-* "$GATE_OUT_DIR"/.ent-* "$GATE_OUT_DIR"/.dev-identities \
+                "$GATE_OUT_DIR"/.nm-* "$GATE_OUT_DIR"/.probe-type-names "$GATE_OUT_DIR"/.probe-name-bad \
+                "$GATE_OUT_DIR"/.probe-count "$GATE_OUT_DIR"/.symbol-catalog-count "$GATE_OUT_DIR"/.ts-*; do
+    [ -e "$LEFT_F" ] && EXPECT_DIE_LEFT="$EXPECT_DIE_LEFT$NAME:$(basename "$LEFT_F")
+"
+  done
+  if [ "$RC" -ne 0 ] && grep -qF "$PATTERN" "$LOG"; then
+    echo "PASS $NAME: 名指しの理由で die した（${PATTERN}）"
+  else
+    echo "FAIL $NAME: die しない、または理由が違う (rc=$RC, 期待文言 '$PATTERN')"
+    grep -E 'BUILD FAILED|release gate|SSTP_PACKAGING|KEYCHAIN_LANE' "$LOG" \
+      | head -6 | sed 's/^/     | /'
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+# appex は adhoc / dev では notarize 可能な配布署名ではない ⇒ ゲート対象外。
+gate_case appex_adhoc skipped \
+  SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=adhoc SSTP_PROBES=0
+gate_case appex_dev   skipped \
+  SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=dev   SSTP_PROBES=0
+
+# ── WP4b P1: appex + Developer ID 署名は明示的に拒否する ────────────────────
+# ★ 監査指摘: SSTP_SIGN を指定しない appex ビルドは、この Mac が Developer ID の
+#   署名 ID と profile 2 本を持つ（F6）ため自動判定で devid に落ち、下流の profile
+#   検査で**偶然**止まるだけだった。SSTP_SIGN=devid を明示しても同じ組合せに
+#   到達することを固定する。
+expect_die appex_devid 'Developer ID では署名できません' "$GATE_ROOT" \
+  SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=devid SSTP_PROBES=0
+
+# ★ WP21: M1 の tracked-diff 一時ファイルは mktemp（予測可能な /tmp/…$$ ではない）で作り、
+#   die した経路でも EXIT trap が消す。TMPDIR を空のディレクトリに向けて、die 後に何も残らないことを見る。
+if grep -qF 'M1_TRACKED_DIFF_FILE=$(mktemp ' "$BUILD_APP"; then
+  echo "PASS M1_TRACKED_DIFF_FILE は mktemp で作る"
+else
+  echo "FAIL M1_TRACKED_DIFF_FILE が mktemp で作られていない（予測可能な名前）"
+  FAILED=$((FAILED + 1))
+fi
+M1_TMPDIR="$TMP_ROOT/m1-tmpdir"
+mkdir -p "$M1_TMPDIR" || exit 1
+expect_die appex_devid_tmpdir 'Developer ID では署名できません' "$GATE_ROOT" \
+  TMPDIR="$M1_TMPDIR" SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=devid SSTP_PROBES=0
+if [ -z "$(ls -A "$M1_TMPDIR")" ]; then
+  echo "PASS die 後に TMPDIR へ一時ファイルが残らない"
+else
+  echo "FAIL die 後に TMPDIR へ一時ファイルが残った: $(ls -A "$M1_TMPDIR" | tr '\n' ' ')"
+  FAILED=$((FAILED + 1))
+fi
+
+# ★ App Store 成果物は keychain-reference lane の cross-user 実測が済むまで作らせない。
+#   記録が無いのに .pkg を作れる状態は「未測定を測定済みに見せる」経路になる。
+expect_die appex_appstore_without_record 'private-v2' "$GATE_ROOT" \
+  SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=appstore SSTP_PROBES=0
+
+# 記録があれば KEYCHAIN_LANE の検査は通り、通常の出荷ゲートの対象になる
+# （この fixture の記録は UNRESOLVED なので、そこで止まるのが正しい）。
+KEYCHAIN_ROOT="$TMP_ROOT/gate-checkout-keychain"
+mkdir -p "$KEYCHAIN_ROOT/scripts" "$KEYCHAIN_ROOT/docs" || exit 1
+cp "$BUILD_APP" "$KEYCHAIN_ROOT/scripts/build-app.sh" || exit 1
+cp "$REPO/scripts/release-security-gate.sh" "$KEYCHAIN_ROOT/scripts/release-security-gate.sh" || exit 1
+printf '%s\n' 'VERDICT: READABLE' 'RESOLUTION: UNRESOLVED' \
+  'KEYCHAIN_LANE: MEASURED-DENIED' > "$KEYCHAIN_ROOT/docs/security-measurements.md"
+expect_die appex_appstore_legacy_record_only 'private-v2' "$KEYCHAIN_ROOT" \
+  SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=appstore SSTP_PROBES=0
+# Synthetic fixture only; never change the live release verification record.
+printf '%s\n' 'PRIVATE_V2_RELEASE: VERIFIED' > "$KEYCHAIN_ROOT/docs/appstore-credential-implementation.md"
+GATE_CASE_ROOT="$KEYCHAIN_ROOT"
+gate_case appex_appstore_with_record applied \
+  SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=appstore SSTP_PROBES=0
+GATE_CASE_ROOT=""
+# 観測床: with_record 側で KEYCHAIN_LANE の die を**踏んでいない**こと
+# （踏んでいたら applied の判定が別理由で通っている可能性がある）。
+if grep -qF 'KEYCHAIN_LANE: MEASURED-DENIED の記録が' "$TMP_ROOT/gate-appex_appstore_with_record.log"; then
+  echo "FAIL appex_appstore_with_record: 記録があるのに KEYCHAIN_LANE で die している"
+  FAILED=$((FAILED + 1))
+else
+  echo "PASS appex_appstore_with_record: KEYCHAIN_LANE の記録が受理された"
+fi
+
+# ── WP4b P3: appstore + SSTP_TIMESTAMP=off は明示的に拒否する ───────────────
+# ★ 監査指摘: MODE=appstore で SSTP_TIMESTAMP=off を選ぶと DISTRIBUTABLE=0 に
+#   なり、M1 の VERDICT/RESOLUTION 出荷ゲートを素通りする（KEYCHAIN_LANE 検査は
+#   別に走るが、それだけでは M1 ゲートの代わりにならない）。この die は
+#   KEYCHAIN_LANE 検査より前（TIMESTAMP_MODE 決定直後）で発火するので、
+#   $GATE_ROOT（KEYCHAIN_LANE の記録を持たない fixture）で確認できる。
+expect_die appstore_no_timestamp 'SSTP_TIMESTAMP=off' "$GATE_ROOT" \
+  SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=appstore \
+  SSTP_TIMESTAMP=off SSTP_PROBES=0
+if grep -qF 'KEYCHAIN_LANE' "$TMP_ROOT/gate-appstore_no_timestamp.log"; then
+  echo "FAIL appstore_no_timestamp: KEYCHAIN_LANE 検査まで到達してから拒否している（もっと早く拒否すべき）"
+  FAILED=$((FAILED + 1))
+else
+  echo "PASS appstore_no_timestamp: KEYCHAIN_LANE 検査より前で拒否した"
+fi
+
+# 組合せ違反は**ゲートより前**で拒否する（appstore entitlements は appex 専用）。
+expect_die sysex_with_appstore_entitlements 'SSTP_ENTITLEMENTS=appstore' "$GATE_ROOT" \
+  SSTP_PACKAGING=sysex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=devid SSTP_PROBES=0
+if grep -qF 'release gate:' "$TMP_ROOT/gate-sysex_with_appstore_entitlements.log"; then
+  echo "FAIL sysex_with_appstore_entitlements: 組合せ検査がゲートより後ろにある"
+  FAILED=$((FAILED + 1))
+else
+  echo "PASS sysex_with_appstore_entitlements: 組合せ検査はゲートより前で発火する"
+fi
+
+# appex は appstore entitlements 以外を受け付けない（逆向きの組合せ違反）。
+expect_die appex_with_distribution_entitlements 'SSTP_PACKAGING=appex' "$GATE_ROOT" \
+  SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=distribution SSTP_SIGN=adhoc SSTP_PROBES=0
+
+# 未知の値は黙って既定へ倒さない（fail-closed）。
+expect_die packaging_invalid_value 'SSTP_PACKAGING' "$GATE_ROOT" \
+  SSTP_PACKAGING=maybe SSTP_SIGN=adhoc SSTP_PROBES=0
+expect_die sign_invalid_value 'SSTP_SIGN' "$GATE_ROOT" \
+  SSTP_SIGN=maybe SSTP_PROBES=0
+
+# ── WP7: アプリ Info.plist の SSTPTunnelBundleIdentifier と TUNNEL_ID の照合 ─────────
+# ★ アプリは拡張の ID を plist の `SSTPTunnelBundleIdentifier` から読む（読めなければ
+#   TunnelBundle.identifier）。`build-app.sh` の `TUNNEL_ID` と食い違うと、アプリは
+#   存在しない ID の拡張を有効化しようとして失敗する（原因が画面から分からない）。
+#   preflight が plist を読んで照合する。fixture は **実 plist のコピー**に
+#   食い違う値を書いたもの（Resources/ を持つ最小のチェックアウト）。
+#   adhoc + SSTP_PROBES=0 なので署名 ID・profile には到達しない。
+PLISTID_ROOT="$TMP_ROOT/gate-checkout-plist-id"
+mkdir -p "$PLISTID_ROOT/scripts" "$PLISTID_ROOT/docs" "$PLISTID_ROOT/Resources" || exit 1
+cp "$BUILD_APP" "$PLISTID_ROOT/scripts/build-app.sh" || exit 1
+cp "$REPO/scripts/release-security-gate.sh" "$PLISTID_ROOT/scripts/release-security-gate.sh" || exit 1
+cp "$GATE_ROOT/docs/security-measurements.md" "$PLISTID_ROOT/docs/security-measurements.md" || exit 1
+# Resources/ は plist と entitlements だけの小さな木。丸ごと写す（preflight が
+# entitlements も読むので、plist だけだと別の preflight で先に死ぬ）。
+cp -R "$REPO/Resources/." "$PLISTID_ROOT/Resources/" || exit 1
+# 観測床: 実 plist の値が TUNNEL_ID と一致している（= 食い違いは下の書き換えだけが作る）。
+REAL_PLIST_ID=$(plutil -extract SSTPTunnelBundleIdentifier raw -o - "$REPO/Resources/SSTPApp/Info.plist" 2>/dev/null)
+REAL_TUNNEL_ID=$(sed -n 's/^TUNNEL_ID="\([^"]*\)".*/\1/p' "$BUILD_APP")
+if [ -n "$REAL_PLIST_ID" ] && [ "$REAL_PLIST_ID" = "$REAL_TUNNEL_ID" ]; then
+  echo "PASS plist_tunnel_id baseline: 実 plist と TUNNEL_ID が一致 ($REAL_PLIST_ID)"
+else
+  echo "FAIL plist_tunnel_id baseline: 実 plist '$REAL_PLIST_ID' と TUNNEL_ID '$REAL_TUNNEL_ID' が一致しない"
+  FAILED=$((FAILED + 1))
+fi
+plutil -replace SSTPTunnelBundleIdentifier -string "com.example.wrong.tunnel" \
+  "$PLISTID_ROOT/Resources/SSTPApp/Info.plist" || exit 1
+expect_die plist_tunnel_id_mismatch 'SSTPTunnelBundleIdentifier' "$PLISTID_ROOT" \
+  SSTP_SIGN=adhoc SSTP_PROBES=0
+# 観測床: 別の preflight で先に死んでいない（照合の die に**到達して**死んだ）。
+if grep -qF 'com.example.wrong.tunnel' "$TMP_ROOT/gate-plist_tunnel_id_mismatch.log"; then
+  echo "PASS plist_tunnel_id_mismatch: 食い違った値を名指しして die した"
+else
+  echo "FAIL plist_tunnel_id_mismatch: 食い違った値が die の文言に出ていない"
+  FAILED=$((FAILED + 1))
+fi
 
 # ── M1 local-verification lane ───────────────────────────────────────────────
 # The explicit lane may continue past the unresolved gate for local
@@ -634,6 +806,15 @@ else
   FAILED=$((FAILED + 1))
 fi
 
+# ── WP21: die した実行が出力先に作業ファイルを残していないこと ────────────────────
+if [ -z "$EXPECT_DIE_LEFT" ]; then
+  echo "PASS die した実行（expect_die 全ケース）は出力先に作業ファイルを残さない"
+else
+  echo "FAIL die した実行が作業ファイルを残した:"
+  printf '%s\n' "$EXPECT_DIE_LEFT" | sed 's/^/     | /'
+  FAILED=$((FAILED + 1))
+fi
+
 # ── 副作用の検査: 実 build/ が変わっていないこと ──────────────────────────────
 REAL_BUILD_AFTER=$(ls -lR "$REPO/build" 2>/dev/null | shasum | awk '{print $1}')
 if [ "$REAL_BUILD_BEFORE" = "$REAL_BUILD_AFTER" ]; then
@@ -642,6 +823,375 @@ else
   echo "FAIL 実 build/ が変わった。テストが利用者の成果物を上書きしている"
   echo "     before=$REAL_BUILD_BEFORE after=$REAL_BUILD_AFTER"
   FAILED=$((FAILED + 1))
+fi
+
+# Execute the production label guard, without invoking signing or compilation.
+LABEL_FRAGMENT=$(sed -n '/^# BEGIN TEST LABEL VALIDATION$/,/^# END TEST LABEL VALIDATION$/p' "$BUILD_APP")
+if [ -z "$LABEL_FRAGMENT" ]; then
+  echo "FAIL test-label validation fragment missing"
+  FAILED=$((FAILED + 1))
+else
+  for LABEL_MODE in dev adhoc devid appstore; do
+    for LABEL_VALUE in '' v7 'v7 beta'; do
+      LABEL_EXPECTED=1
+      if [ -z "$LABEL_VALUE" ]; then LABEL_EXPECTED=0; fi
+      if [ "$LABEL_VALUE" = v7 ] && { [ "$LABEL_MODE" = dev ] || [ "$LABEL_MODE" = adhoc ]; }; then
+        LABEL_EXPECTED=0
+      fi
+      MODE="$LABEL_MODE" SSTP_TEST_LABEL="$LABEL_VALUE" "$PROD_SHELL" -uc "$LABEL_FRAGMENT" >/dev/null 2>&1
+      LABEL_RC=$?
+      if [ "$LABEL_RC" -eq "$LABEL_EXPECTED" ]; then
+        echo "PASS test-label guard: mode=$LABEL_MODE label='$LABEL_VALUE'"
+      else
+        echo "FAIL test-label guard: mode=$LABEL_MODE label='$LABEL_VALUE' rc=$LABEL_RC expected=$LABEL_EXPECTED"
+        FAILED=$((FAILED + 1))
+      fi
+    done
+  done
+fi
+
+# ── WP20: entitlement 検査は**完全一致**（部分一致で通さない）─────────────────
+#   verify_ent / verify_ent_absent を build-app.sh の実ファイルから切り出し、
+#   偽 codesign（fixture plist を cat するだけ）で実行する。
+#   ★ 以前は `grep -qF "$KEY"` の部分一致で、`packet-tunnel-provider` の期待が
+#     `packet-tunnel-provider-systemextension` だけの成果物でも PASS だった。
+PRES_FRAGMENT=$(sed -n '/^# BEGIN PRESENCE HELPERS$/,/^# END PRESENCE HELPERS$/p' "$BUILD_APP")
+export PRES_FRAGMENT_SRC="$PRES_FRAGMENT"
+# 本物の EXIT trap（cleanup_m1_record）。die した経路で一時ファイルが消えることを、
+# 本番と同じ関数で確かめるために使う（偽の cleanup を書くと別物を測る）。
+CLEANUP_FRAGMENT=$(sed -n '/^cleanup_m1_record() {/,/^}/p' "$BUILD_APP")
+export CLEANUP_FRAGMENT_SRC="$CLEANUP_FRAGMENT"
+# cleanup_m1_record が参照する変数の足場（set -u で未定義だと trap 自体が死ぬ）。
+CLEANUP_SCAFFOLD=$(cat <<'SCAFFOLD_EOF'
+  M1_GATE_RECORD_LINES="$OUT_DIR/.a"; M1_GATE_OUTPUT="$OUT_DIR/.b"
+  M1_HASH_BEFORE_FILE="$OUT_DIR/.c"; M1_HASH_AFTER_FILE="$OUT_DIR/.d"
+  M1_TRACKED_DIFF_FILE="$OUT_DIR/.e"; M1_TRANSIENT_MUTEX_HELD=0; M1_TRANSIENT_MUTEX=""
+  eval "$CLEANUP_FRAGMENT_SRC"
+  trap cleanup_m1_record EXIT
+SCAFFOLD_EOF
+)
+export CLEANUP_SCAFFOLD
+ENT_FRAGMENT=$(sed -n '/^# BEGIN ENTITLEMENT VERIFY$/,/^# END ENTITLEMENT VERIFY$/p' "$BUILD_APP")
+if [ -z "$ENT_FRAGMENT" ] || [ -z "$PRES_FRAGMENT" ] || ! printf '%s\n' "$ENT_FRAGMENT" | grep -q '^verify_ent_absent() {' \
+   || ! printf '%s\n' "$ENT_FRAGMENT" | grep -q '^verify_ent() {'; then
+  echo "FAIL entitlement verify fragment を build-app.sh から切り出せない（アンカーが変わった可能性）"
+  FAILED=$((FAILED + 1))
+else
+  ENT_STUB="$TMP_ROOT/ent-stub"
+  mkdir -p "$ENT_STUB" || exit 1
+  # ENT_CODESIGN_RC を設定すると、fixture を出力したうえでその rc で終わる（途中で死んだ codesign）。
+  cat > "$ENT_STUB/codesign" <<'ENT_STUB_EOF'
+#!/bin/bash
+cat "$ENT_FIXTURE"
+exit "${ENT_CODESIGN_RC:-0}"
+ENT_STUB_EOF
+  # 偽 grep: ENT_GREP_RC が設定されていれば**存在判定の `grep -q` だけ**、ENT_GREPC_RC なら
+  # **件数の `grep -c` だけ**その rc で終わる（観測床のキー数え `grep -o` は本物に委ねる）。無ければ本物の grep。
+  cat > "$ENT_STUB/grep" <<'ENT_GREP_EOF'
+#!/bin/bash
+case "$*" in
+  *-q*) [ -n "${ENT_GREP_RC:-}" ] && exit "$ENT_GREP_RC" ;;
+  *-c*) [ -n "${ENT_GREPC_RC:-}" ] && exit "$ENT_GREPC_RC" ;;
+esac
+exec /usr/bin/grep "$@"
+ENT_GREP_EOF
+  chmod +x "$ENT_STUB/codesign" "$ENT_STUB/grep" || exit 1
+  ENT_HEAD='<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict>'
+  ENT_TAIL='</dict></plist>'
+  # codesign --xml は 1 行で出す。実物と同じ形にする。
+  ENT_NE_SYSEX="$TMP_ROOT/ent-ne-sysex.plist"
+  printf '%s' "${ENT_HEAD}<key>com.apple.developer.networking.networkextension</key><array><string>packet-tunnel-provider-systemextension</string></array>${ENT_TAIL}" > "$ENT_NE_SYSEX"
+  ENT_NE_PLAIN="$TMP_ROOT/ent-ne-plain.plist"
+  printf '%s' "${ENT_HEAD}<key>com.apple.developer.networking.networkextension</key><array><string>packet-tunnel-provider</string></array>${ENT_TAIL}" > "$ENT_NE_PLAIN"
+  # キー名の部分一致用: `keychain-access-groups` を接頭辞に持つ**別の**キーだけ。
+  ENT_KEY_LONGER="$TMP_ROOT/ent-key-longer.plist"
+  printf '%s' "${ENT_HEAD}<key>keychain-access-groups-extra</key><array><string>x</string></array>${ENT_TAIL}" > "$ENT_KEY_LONGER"
+  # app group の完全一致用: 値が `…sstpclient.tunnel` だけ（`…sstpclient` ではない）。
+  ENT_GROUP_LONGER="$TMP_ROOT/ent-group-longer.plist"
+  printf '%s' "${ENT_HEAD}<key>com.apple.security.application-groups</key><array><string>2U5G544JTD.com.ratrun.sstpclient.tunnel</string></array>${ENT_TAIL}" > "$ENT_GROUP_LONGER"
+
+  # run_ent_case <label> <fixture> <expected-rc> <expected-FAILED> <fn> <args...>
+  #   expected-rc=9 は die（曖昧な引数）。FAILED は関数が数えた bad の数。
+  run_ent_case() {
+    local ENT_LABEL="$1" ENT_FIX="$2" ENT_EXP_RC="$3" ENT_EXP_FAILED="$4"; shift 4
+    local ENT_OUT ENT_RC ENT_GOT
+    ENT_OUT=$(ENT_FIXTURE="$ENT_FIX" PATH="$ENT_STUB:$PATH" "$PROD_SHELL" -uc '
+      FAILED=0
+      ok()  { echo "  PASS $*"; }
+      bad() { echo "  FAIL $*"; FAILED=$((FAILED+1)); }
+      die() { echo "die: $*"; exit 9; }
+      OUT_DIR="$1"; MIN_KEYS=1; FN="$2"; shift 2
+      eval "$PRES_FRAGMENT_SRC"
+      eval "$ENT_FRAGMENT_SRC"
+      "$FN" /dev/null probe "$@"
+      echo "FAILED=$FAILED"
+    ' _ "$TMP_ROOT" "$@" 2>&1)
+    ENT_RC=$?
+    ENT_GOT=$(printf '%s\n' "$ENT_OUT" | sed -n 's/^FAILED=//p')
+    if [ "$ENT_RC" -ne "$ENT_EXP_RC" ]; then
+      echo "FAIL entitlement verify [$ENT_LABEL]: rc=$ENT_RC expected=$ENT_EXP_RC"
+      printf '%s\n' "$ENT_OUT" | sed 's/^/     | /'
+      FAILED=$((FAILED + 1))
+    elif [ "$ENT_EXP_RC" -eq 0 ] && [ "$ENT_GOT" != "$ENT_EXP_FAILED" ]; then
+      echo "FAIL entitlement verify [$ENT_LABEL]: FAILED=$ENT_GOT expected=$ENT_EXP_FAILED"
+      printf '%s\n' "$ENT_OUT" | sed 's/^/     | /'
+      FAILED=$((FAILED + 1))
+    else
+      echo "PASS entitlement verify [$ENT_LABEL]"
+    fi
+  }
+  export ENT_FRAGMENT_SRC="$ENT_FRAGMENT"
+
+  # 部分一致の欠陥そのもの: 期待 `packet-tunnel-provider` に対し sysex 値だけの成果物。
+  run_ent_case "value: 部分一致で通らない（sysex 値のみ × packet-tunnel-provider）" \
+    "$ENT_NE_SYSEX" 0 1 verify_ent value:packet-tunnel-provider
+  # 陽性対照: 同じ fixture に**正確な**値を要求すれば PASS（完全一致が空振りでないこと）。
+  run_ent_case "value: 完全一致は通る（sysex 値のみ × sysex 値）" \
+    "$ENT_NE_SYSEX" 0 0 verify_ent value:packet-tunnel-provider-systemextension
+  run_ent_case "value: 完全一致は通る（plain 値のみ × packet-tunnel-provider）" \
+    "$ENT_NE_PLAIN" 0 0 verify_ent value:packet-tunnel-provider
+  run_ent_case "key: 完全一致は通る" \
+    "$ENT_NE_PLAIN" 0 0 verify_ent key:com.apple.developer.networking.networkextension
+  run_ent_case "key: 前方一致で通らない（keychain-access-groups-extra × keychain-access-groups）" \
+    "$ENT_KEY_LONGER" 0 1 verify_ent key:keychain-access-groups
+  run_ent_case "value: app group の前方一致で通らない（…sstpclient.tunnel × …sstpclient）" \
+    "$ENT_GROUP_LONGER" 0 1 verify_ent value:2U5G544JTD.com.ratrun.sstpclient
+  run_ent_case "key: と value: は取り違えられない（キー名を value: で要求）" \
+    "$ENT_NE_PLAIN" 0 1 verify_ent value:com.apple.developer.networking.networkextension
+  # 接頭辞の無い引数は曖昧なので die（rc=9）。
+  run_ent_case "接頭辞なしは die（verify_ent）" \
+    "$ENT_NE_PLAIN" 9 0 verify_ent packet-tunnel-provider
+  run_ent_case "接頭辞なしは die（verify_ent_absent）" \
+    "$ENT_NE_PLAIN" 9 0 verify_ent_absent packet-tunnel-provider-systemextension
+  # 不在検査: sysex 値の**不在**を完全一致で。plain 値だけなら不在（PASS）、sysex 値が在れば FAIL。
+  run_ent_case "absent value: plain 値のみ → sysex 値は無い（PASS）" \
+    "$ENT_NE_PLAIN" 0 0 verify_ent_absent value:packet-tunnel-provider-systemextension
+  run_ent_case "absent value: sysex 値が在れば FAIL" \
+    "$ENT_NE_SYSEX" 0 1 verify_ent_absent value:packet-tunnel-provider-systemextension
+  run_ent_case "absent value: 部分一致で誤検出しない（sysex 値のみ × packet-tunnel-provider の不在）" \
+    "$ENT_NE_SYSEX" 0 0 verify_ent_absent value:packet-tunnel-provider
+  run_ent_case "absent key: 完全一致（networkextension が在れば FAIL）" \
+    "$ENT_NE_PLAIN" 0 1 verify_ent_absent key:com.apple.developer.networking.networkextension
+  run_ent_case "absent key: 別キー（keychain-access-groups-extra）は keychain-access-groups の在りに数えない" \
+    "$ENT_KEY_LONGER" 0 0 verify_ent_absent key:keychain-access-groups
+
+  # ── WP21: 存在判定の grep 自体が壊れたら（rc 2）「無い」にも「在る」にも倒さず die ──
+  ENT_GREP_RC=2 run_ent_case "grep が rc 2 → die（verify_ent）" \
+    "$ENT_NE_PLAIN" 9 0 verify_ent key:com.apple.developer.networking.networkextension
+  ENT_GREP_RC=2 run_ent_case "grep が rc 2 → die（verify_ent_absent: 無いに倒さない）" \
+    "$ENT_NE_PLAIN" 9 0 verify_ent_absent value:packet-tunnel-provider-systemextension
+  # 陽性対照: grep -q が rc 1（本当に無い）なら従来どおり「無い」の判定（die しない）。
+  ENT_GREP_RC=1 run_ent_case "grep が rc 1 → 無い（verify_ent_absent は PASS）" \
+    "$ENT_NE_PLAIN" 0 0 verify_ent_absent value:packet-tunnel-provider-systemextension
+
+  # ── WP21: 早期 return でも一時ファイル（.ent-*.plist）を残さない ────────────────
+  ENT_EMPTY="$TMP_ROOT/ent-empty.plist"
+  : > "$ENT_EMPTY"
+  ENT_NOKEYS="$TMP_ROOT/ent-nokeys.plist"
+  printf '%s' "${ENT_HEAD}${ENT_TAIL}" > "$ENT_NOKEYS"
+  for LEFT_CASE in "verify_ent:$ENT_EMPTY:空の読み出し" "verify_ent:$ENT_NOKEYS:キー数が観測床未満" \
+                   "verify_ent_absent:$ENT_EMPTY:空の読み出し" "verify_ent_absent:$ENT_NOKEYS:キー数が観測床未満"; do
+    LEFT_FN="${LEFT_CASE%%:*}"; LEFT_REST="${LEFT_CASE#*:}"
+    LEFT_FIX="${LEFT_REST%%:*}"; LEFT_WHY="${LEFT_REST#*:}"
+    rm -f "$TMP_ROOT"/.ent-*.plist
+    run_ent_case "$LEFT_FN の早期 return（${LEFT_WHY}）は FAIL を数える" \
+      "$LEFT_FIX" 0 1 "$LEFT_FN" key:com.apple.developer.networking.networkextension
+    if ls "$TMP_ROOT"/.ent-*.plist >/dev/null 2>&1; then
+      echo "FAIL $LEFT_FN の早期 return（${LEFT_WHY}）が .ent-*.plist を残した"
+      FAILED=$((FAILED + 1))
+    else
+      echo "PASS $LEFT_FN の早期 return（${LEFT_WHY}）は一時ファイルを残さない"
+    fi
+  done
+
+  # ── WP21: signature_timestamp_count（`codesign -dvvv … | grep -c` の置き換え）─────
+  #   `SSTP_TIMESTAMP=off` の検査は「Timestamp= が 0 件」を PASS とするので、codesign が
+  #   死んで 0 件になったものを PASS にしてはならない（die）。件数は TS_COUNT に入る。
+  #   偽 codesign: ENT_TS_BODY を出力して ENT_CODESIGN_RC で終わる（-dvvv は stderr に書くので 2>&1 側）。
+  run_ts_case() {
+    local TS_LABEL="$1" TS_BODY="$2" TS_EXP="$3"; shift 3
+    local TS_OUT TS_RC TS_GOT
+    TS_OUT=$(env ENT_FIXTURE="$TS_BODY" "$@" PATH="$ENT_STUB:$PATH" "$PROD_SHELL" -uc '
+      die() { echo "die: $*"; exit 9; }
+      OUT_DIR="$1"
+      eval "$CLEANUP_SCAFFOLD"
+      eval "$PRES_FRAGMENT_SRC"
+      signature_timestamp_count /x/Probe.app
+      echo "TS_COUNT=$TS_COUNT"
+    ' _ "$TMP_ROOT" 2>&1)
+    TS_RC=$?
+    TS_GOT=$(printf '%s\n' "$TS_OUT" | sed -n 's/^TS_COUNT=//p')
+    if [ "$TS_EXP" = die ] && [ "$TS_RC" -eq 9 ]; then
+      echo "PASS signature_timestamp_count [$TS_LABEL]: die"
+    elif [ "$TS_EXP" != die ] && [ "$TS_RC" -eq 0 ] && [ "$TS_GOT" = "$TS_EXP" ]; then
+      echo "PASS signature_timestamp_count [$TS_LABEL]: $TS_EXP"
+    else
+      echo "FAIL signature_timestamp_count [$TS_LABEL]: process rc=$TS_RC count=$TS_GOT 期待=$TS_EXP"
+      printf '%s\n' "$TS_OUT" | sed 's/^/     | /'
+      FAILED=$((FAILED + 1))
+    fi
+    if ls "$TMP_ROOT"/.ts-*.txt >/dev/null 2>&1; then
+      echo "FAIL signature_timestamp_count [$TS_LABEL]: .ts-*.txt が残った"
+      rm -f "$TMP_ROOT"/.ts-*.txt
+      FAILED=$((FAILED + 1))
+    fi
+  }
+  ENT_TS_ONE="$TMP_ROOT/ts-one.txt"
+  printf '%s\n' 'Identifier=x' 'Timestamp=Oct 4, 2026 at 12:00:00' > "$ENT_TS_ONE"
+  ENT_TS_NONE="$TMP_ROOT/ts-none.txt"
+  printf '%s\n' 'Identifier=x' 'Signature=adhoc' > "$ENT_TS_NONE"
+  run_ts_case "Timestamp= が 1 行 → 1" "$ENT_TS_ONE" 1
+  run_ts_case "Timestamp= が無い（本当に 0 件）→ 0" "$ENT_TS_NONE" 0
+  run_ts_case "codesign が出力して exit 1 → die（0 件に倒さない）" "$ENT_TS_NONE" die ENT_CODESIGN_RC=1
+  run_ts_case "codesign が Timestamp= を出して exit 1 → die" "$ENT_TS_ONE" die ENT_CODESIGN_RC=1
+  ENT_GREPC_RC=2 run_ts_case "grep -c が rc 2 → die" "$ENT_TS_ONE" die
+
+  # ── WP21: bundle_has_ent_key（`codesign … | grep -q` の置き換え）─────────────────
+  #   0=在る / 1=無い / codesign の失敗・空の出力・grep の失敗は die（rc 9）。
+  #   「無い」を主張する経路なので、producer の失敗を「無い」に倒さないことが本体。
+  run_has_case() {
+    local HAS_LABEL="$1" HAS_FIX="$2" HAS_EXP="$3"; shift 3
+    local HAS_OUT HAS_RC HAS_GOT=""
+    HAS_OUT=$(env ENT_FIXTURE="$HAS_FIX" "$@" PATH="$ENT_STUB:$PATH" "$PROD_SHELL" -uc '
+      die() { echo "die: $*"; exit 9; }
+      OUT_DIR="$1"
+      eval "$CLEANUP_SCAFFOLD"
+      eval "$PRES_FRAGMENT_SRC"
+      eval "$ENT_FRAGMENT_SRC"
+      bundle_has_ent_key /x/Probe.app com.apple.developer.system-extension.install
+      echo "HAS=$?"
+    ' _ "$TMP_ROOT" 2>&1)
+    HAS_RC=$?
+    HAS_GOT=$(printf '%s\n' "$HAS_OUT" | sed -n 's/^HAS=//p')
+    if [ "$HAS_EXP" = die ] && [ "$HAS_RC" -eq 9 ]; then
+      echo "PASS bundle_has_ent_key [$HAS_LABEL]: die"
+    elif [ "$HAS_EXP" != die ] && [ "$HAS_RC" -eq 0 ] && [ "$HAS_GOT" = "$HAS_EXP" ]; then
+      echo "PASS bundle_has_ent_key [$HAS_LABEL]: rc=$HAS_EXP"
+    else
+      echo "FAIL bundle_has_ent_key [$HAS_LABEL]: process rc=$HAS_RC result=$HAS_GOT 期待=$HAS_EXP"
+      printf '%s\n' "$HAS_OUT" | sed 's/^/     | /'
+      FAILED=$((FAILED + 1))
+    fi
+    if ls "$TMP_ROOT"/.ent-has-*.plist >/dev/null 2>&1; then
+      echo "FAIL bundle_has_ent_key [$HAS_LABEL]: .ent-has-*.plist が残った"
+      rm -f "$TMP_ROOT"/.ent-has-*.plist
+      FAILED=$((FAILED + 1))
+    fi
+  }
+  ENT_INSTALL="$TMP_ROOT/ent-install.plist"
+  printf '%s' "${ENT_HEAD}<key>com.apple.developer.system-extension.install</key><true/>${ENT_TAIL}" > "$ENT_INSTALL"
+  run_has_case "キーが在る → 0" "$ENT_INSTALL" 0
+  run_has_case "キーが無い → 1" "$ENT_NE_PLAIN" 1
+  run_has_case "codesign が出力して exit 1 → die（無いに倒さない）" "$ENT_NE_PLAIN" die ENT_CODESIGN_RC=1
+  run_has_case "codesign の出力が空 → die" "$ENT_EMPTY" die
+  run_has_case "grep が rc 2 → die" "$ENT_NE_PLAIN" die ENT_GREP_RC=2
+fi
+
+# ── WP21: 「無い」判定は producer の失敗を「無い」に倒さない ────────────────────
+#   profile preflight（`security cms -D` → system-extension.install の有無）を実ファイルから
+#   切り出し、偽 security / 偽 grep で実行する。
+#   ★ 以前は `security cms -D … | grep -q` を 2 回呼び、2 回目（extension profile）が
+#     失敗（SIGPIPE・keychain エラー）すると grep の rc 1 が「無い（正しい）」の PASS になった。
+#     いまは 1 回だけファイルへデコードし、grep の rc（0=在る / 1=無い / それ以外=die）で分ける。
+PP_FRAGMENT=$(sed -n '/^[[:space:]]*# BEGIN PROFILE PREFLIGHT$/,/^[[:space:]]*# END PROFILE PREFLIGHT$/p' "$BUILD_APP")
+if [ -z "$PP_FRAGMENT" ] || [ -z "$PRES_FRAGMENT" ] || [ -z "$CLEANUP_FRAGMENT" ]; then
+  echo "FAIL profile preflight / presence helper / cleanup fragment を build-app.sh から切り出せない（アンカーが変わった可能性）"
+  FAILED=$((FAILED + 1))
+else
+  PP_STUB="$TMP_ROOT/pp-stub"
+  mkdir -p "$PP_STUB" || exit 1
+  # 偽 security: `security cms -D -i <file>` は <file> をそのまま cat する（= 復号済み profile）。
+  # PP_FAIL_FROM=N なら N 回目以降の呼び出しは stdout に書いてから exit 1（途中で死んだ producer）。
+  cat > "$PP_STUB/security" <<'PP_SEC_EOF'
+#!/bin/bash
+n=0
+[ -f "$PP_COUNT" ] && n=$(cat "$PP_COUNT")
+n=$((n + 1))
+echo "$n" > "$PP_COUNT"
+if [ -n "${PP_FAIL_FROM:-}" ] && [ "$n" -ge "$PP_FAIL_FROM" ]; then
+  echo "partial output networking.networkextension"
+  exit 1
+fi
+cat "$4"
+PP_SEC_EOF
+  # 偽 grep: PP_GREP_RC が設定されていればその rc（2 = 読めない・正規表現不正）で終わり、
+  # 無ければ本物の grep に委ねる（ほかのケースの判定を歪めない）。
+  cat > "$PP_STUB/grep" <<'PP_GREP_EOF'
+#!/bin/bash
+[ -n "${PP_GREP_RC:-}" ] && exit "$PP_GREP_RC"
+exec /usr/bin/grep "$@"
+PP_GREP_EOF
+  chmod +x "$PP_STUB/security" "$PP_STUB/grep" || exit 1
+
+  PP_NE_ONLY="$TMP_ROOT/pp-ne-only.txt"
+  printf '%s\n' '<key>com.apple.developer.networking.networkextension</key>' > "$PP_NE_ONLY"
+  PP_NE_INSTALL="$TMP_ROOT/pp-ne-install.txt"
+  printf '%s\n' '<key>com.apple.developer.networking.networkextension</key>' \
+    '<key>com.apple.developer.system-extension.install</key>' > "$PP_NE_INSTALL"
+  export PP_FRAGMENT_SRC="$PP_FRAGMENT"
+
+  # run_pp_case <label> <expected-rc> <expected-FAILED> <expected-security-calls|-> <app-profile> <tunnel-profile> <packaging> <env...>
+  #   rc=9 は die。security calls は偽 security が呼ばれた回数（"-" なら見ない）。
+  #   die / 正常終了のどちらでも EXIT trap（本物の cleanup_m1_record）が走り、
+  #   $OUT_DIR に `.pp-*` が残らないことも毎回確かめる。
+  run_pp_case() {
+    local PP_LABEL="$1" PP_EXP_RC="$2" PP_EXP_FAILED="$3" PP_EXP_CALLS="$4" PP_APP="$5" PP_TUN="$6" PP_PKG="$7"; shift 7
+    local PP_OUT_DIR="$TMP_ROOT/pp-out-$$-$RANDOM"
+    mkdir -p "$PP_OUT_DIR" || exit 1
+    local PP_COUNT_FILE="$TMP_ROOT/pp-count-$RANDOM"
+    local PP_OUT PP_RC PP_GOT PP_CALLS=0 PP_LEFT PP_BAD=""
+    PP_OUT=$(env PP_COUNT="$PP_COUNT_FILE" "$@" PATH="$PP_STUB:$PATH" "$PROD_SHELL" -uc '
+      FAILED=0
+      ok()  { echo "  PASS $*"; }
+      bad() { echo "  FAIL $*"; FAILED=$((FAILED+1)); }
+      die() { echo "die: $*"; exit 9; }
+      OUT_DIR="$1"; APP_PROFILE="$2"; TUNNEL_PROFILE="$3"; PACKAGING="$4"
+      eval "$CLEANUP_SCAFFOLD"
+      eval "$PRES_FRAGMENT_SRC"
+      eval "$PP_FRAGMENT_SRC"
+      echo "FAILED=$FAILED"
+    ' _ "$PP_OUT_DIR" "$PP_APP" "$PP_TUN" "$PP_PKG" 2>&1)
+    PP_RC=$?
+    PP_GOT=$(printf '%s\n' "$PP_OUT" | sed -n 's/^FAILED=//p')
+    [ -f "$PP_COUNT_FILE" ] && PP_CALLS=$(cat "$PP_COUNT_FILE")
+    PP_LEFT=$(ls -A "$PP_OUT_DIR" | tr '\n' ' ')
+    if [ "$PP_RC" -ne "$PP_EXP_RC" ]; then
+      PP_BAD="rc=$PP_RC expected=$PP_EXP_RC"
+    elif [ "$PP_EXP_RC" -eq 0 ] && [ "$PP_GOT" != "$PP_EXP_FAILED" ]; then
+      PP_BAD="FAILED=$PP_GOT expected=$PP_EXP_FAILED"
+    elif [ "$PP_EXP_CALLS" != "-" ] && [ "$PP_CALLS" != "$PP_EXP_CALLS" ]; then
+      PP_BAD="security が $PP_CALLS 回呼ばれた（期待 $PP_EXP_CALLS = profile ごとに 1 回だけデコード）"
+    elif [ -n "${PP_WANT_MSG:-}" ] && ! printf '%s\n' "$PP_OUT" | grep -qF "$PP_WANT_MSG"; then
+      PP_BAD="die の理由が違う（期待文言 '$PP_WANT_MSG'）"
+    elif [ -n "$PP_LEFT" ]; then
+      PP_BAD="一時ファイルが残った: $PP_LEFT"
+    fi
+    if [ -z "$PP_BAD" ]; then
+      echo "PASS profile preflight [$PP_LABEL]"
+    else
+      echo "FAIL profile preflight [$PP_LABEL]: $PP_BAD"
+      printf '%s\n' "$PP_OUT" | sed 's/^/     | /'
+      FAILED=$((FAILED + 1))
+    fi
+    rm -rf "$PP_OUT_DIR" "$PP_COUNT_FILE"
+  }
+
+  # 陽性対照: 正しい形（sysex: app は install あり / extension は無し）→ 全 PASS、decode は 2 回。
+  run_pp_case "sysex 正しい形（app に install・ext に無し）" 0 0 2 "$PP_NE_INSTALL" "$PP_NE_ONLY" sysex
+  run_pp_case "sysex: app に install が無ければ FAIL" 0 1 2 "$PP_NE_ONLY" "$PP_NE_ONLY" sysex
+  run_pp_case "sysex: extension に install が在れば FAIL" 0 1 2 "$PP_NE_INSTALL" "$PP_NE_INSTALL" sysex
+  run_pp_case "appex: app 側の install は preflight で見ない（ext に無ければ PASS）" 0 0 2 "$PP_NE_INSTALL" "$PP_NE_ONLY" appex
+  run_pp_case "networkextension が無い profile は die" 9 0 - "$PP_NE_INSTALL" /dev/null sysex
+  # 途中で死んだ producer: 1 回目から失敗（stdout に書いて exit 1）→ die（PASS に倒さない）。
+  run_pp_case "security が stdout に書いて exit 1 → die" 9 0 - "$PP_NE_INSTALL" "$PP_NE_ONLY" sysex PP_FAIL_FROM=1
+  # ★ 赤→緑の本体: 3 回目以降の呼び出しだけ失敗する producer。旧実装は install の有無を
+  #   別呼び出し（3・4 回目）で調べていたので、4 回目の失敗が「ext に無い（正しい）」の PASS になった。
+  #   新実装は profile ごとに 1 回しかデコードしない（= 2 回で足りる）ので、3 回目は存在しない。
+  run_pp_case "decode は profile ごとに 1 回だけ（3 回目以降の失敗が判定に混ざらない）" 0 0 2 "$PP_NE_INSTALL" "$PP_NE_ONLY" sysex PP_FAIL_FROM=3
+  # grep 自体の失敗（rc 2）は「無い」ではなく die。
+  PP_WANT_MSG="grep が判定できなかった"
+  run_pp_case "grep が rc 2 → die（無いに倒さない）" 9 0 - "$PP_NE_INSTALL" "$PP_NE_ONLY" sysex PP_GREP_RC=2
+  PP_WANT_MSG=""
 fi
 
 [ "$FAILED" -eq 0 ] || { echo "build-app.sh shell tests: $FAILED 件失敗"; exit 1; }

@@ -17,7 +17,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.15.0</string>
 	<key>CFBundleVersion</key>
-	<string>22</string>
+	<string>37</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSSystemExtensionUsageDescription</key>
@@ -29,7 +29,7 @@
 		<key>NEProviderClasses</key>
 		<dict>
 			<key>com.apple.networkextension.packet-tunnel</key>
-			<string>SSTPTunnel.PacketTunnelProvider</string>
+			<string>SSTPPacketTunnelProvider</string>
 		</dict>
 	</dict>
 </dict>

@@ -172,6 +172,16 @@ public struct SecretBytes: ~Copyable {
     public borrowing func redactedDescription() -> String { "<redacted len=\(count)>" }
 }
 
+/// 配列の中身を `memset_s` でゼロにする。`for i in x.indices { x[i] = 0 }` は解放直前の
+/// dead store として最適化で消されうるが、`memset_s` は消されない（`SecretBytes.deinit` と同じ手段）。
+/// 空配列は何もしない（`baseAddress` が nil になりうる）。
+public func zeroize(_ bytes: inout [UInt8]) {
+    bytes.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress, raw.count > 0 else { return }
+        memset_s(base, raw.count, 0, raw.count)
+    }
+}
+
 extension String {
     fileprivate init(decoding buf: UnsafeRawBufferPointer, as _: UTF8.Type) {
         self = String(decoding: buf.bindMemory(to: UInt8.self), as: UTF8.self)

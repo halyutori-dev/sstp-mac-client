@@ -58,7 +58,7 @@ enum UIConnectProbe {
                     sni: arg("--sni", in: arguments) ?? "",
                     username: arg("--user", in: arguments) ?? "test",
                     auth: .msChapV2,
-                    routes: arg("--routes", in: arguments) ?? "vpn-subnet")
+                    routes: arg("--routes", in: arguments) ?? RoutePlan.Mode.vpnSubnet.rawValue)
                 say("connect host=\(endpoint.host) user=\(endpoint.username) "
                     + "auth=\(endpoint.auth.rawValue) routes=\(endpoint.routes)")
                 do {

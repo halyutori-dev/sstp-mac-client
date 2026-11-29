@@ -203,7 +203,7 @@ final class ProfilePersistencePinTests: XCTestCase {
         let store = ProfileStoreObject(storage: storage, seedIfEmpty: false)
 
         XCTAssertEqual(store.profileSet.profiles.count, 63)
-        XCTAssertEqual(storage.read(), originalBytes)
+        XCTAssertEqual(try storage.read(), originalBytes)
         XCTAssertTrue(store.isReadOnly)
 
         let added = try ConnectionProfile.make(name: "追加", host: "added.example",
@@ -212,7 +212,7 @@ final class ProfilePersistencePinTests: XCTestCase {
         store.remove(id: store.profileSet.profiles[0].id)
         store.select(id: store.profileSet.profiles.last!.id)
 
-        XCTAssertEqual(storage.read(), originalBytes,
+        XCTAssertEqual(try storage.read(), originalBytes,
                        "部分復元後の変更が元ファイルを上書きした")
     }
 
@@ -239,7 +239,7 @@ final class ProfilePersistencePinTests: XCTestCase {
         XCTAssertEqual(store.profileSet.selectedID, beforeSelection,
                        "read-only の select が選択を動かした")
 
-        XCTAssertEqual(storage.read(), bytes, "元バイト列が変わった")
+        XCTAssertEqual(try storage.read(), bytes, "元バイト列が変わった")
     }
 
     /// 3 件のうち 1 件を壊した保存で read-only になった store を作る。

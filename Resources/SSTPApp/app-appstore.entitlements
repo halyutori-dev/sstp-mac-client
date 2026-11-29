@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  app-appstore.entitlements — コンテナアプリ / App Store 配布（appex 同梱）向け
+
+  ★ app-development.entitlements から **com.apple.developer.system-extension.install を
+    外した**もの（計画 A WP4）。App Store 配布ではシステム拡張を同梱できず
+    （Apple TN3134: app extension は "App Store only"、system extension は
+    Developer ID 直接配布向け。計画 A §7）、アプリは拡張を導入しない。
+    持っていても意味が無い権限は、App Store の審査で拒否される面でもある。
+
+  規律 1: このファイルの <plist> より内側に XML コメントを置いてはならない。
+    AMFI の entitlements パーサ (AMFIUnserializeXML) がコメントを拒否し、
+    codesign が "Failed to parse entitlements: syntax error" で落ちる。
+    plutil -lint は通ってしまうので、lint を根拠にしてはいけない（実測で踏んだ）。
+
+  規律 2: com.apple.security.application-groups は必須。
+    appex には NEMachServiceName が無いが、App Group はアプリと拡張が
+    keychain-access-groups を共有する前提になっている（AppGroup.identifier が唯一の正）。
+    macOS では App Group 識別子はチーム ID で始まらなければならない。
+    この関係は scripts/build-app.sh が pin する。
+
+  規律 3: NE の値は appex なので **サフィックス無しの packet-tunnel-provider**
+    （Resources/SSTPTunnelAppex/appex.entitlements と揃えている）。
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>2U5G544JTD.com.ratrun.sstpclient</string>
+	</array>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>packet-tunnel-provider</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>2U5G544JTD.com.ratrun.sstpclient</string>
+	</array>
+</dict>
+</plist>

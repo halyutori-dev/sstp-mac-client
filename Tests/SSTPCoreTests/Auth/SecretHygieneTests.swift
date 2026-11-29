@@ -158,6 +158,19 @@ final class SecretHygieneTests: XCTestCase {
         }
     }
 
+    func testModuleSelectorNormalizationMatchesTheGoldenSpelling() {
+        XCTAssertEqual(
+            Self.normalizingModuleSelectors(
+                "public static func == (a: SSTPCore::AuthSession.SSTPCore::State, b: SSTPCore::AuthSession.SSTPCore::State) -> Swift::Bool"),
+            "public static func == (a: SSTPCore.AuthSession.State, b: SSTPCore.AuthSession.State) -> Swift.Bool")
+        XCTAssertEqual(
+            Self.normalizingModuleSelectors("func f(_ s: borrowing SSTPCore::SecretBytes)"),
+            "func f(_ s: borrowing SSTPCore.SecretBytes)",
+            "境界検出が探す `borrowing SSTPCore.SecretBytes` に戻らない")
+        let legacy = "public enum State : Swift.Sendable, Swift.Equatable {"
+        XCTAssertEqual(Self.normalizingModuleSelectors(legacy), legacy, "旧表記を書き換えてしまう")
+    }
+
     /// 「秘密の境界はちょうど 2 つ」（PLAN W1-7a）を**モジュール全体**に対して強制する。
     ///   ① `borrowing SecretBytes` を**直接の引数**として取るのは `MSCHAPv2.ntPasswordHash` だけ。
     ///   ② `SecretBytes` を**クロージャ引数**として貸し出すのは `CredentialProvider.withSecret`
@@ -304,8 +317,24 @@ final class SecretHygieneTests: XCTestCase {
         // 先頭の `// swift-interface-format-version` などはツールチェーン依存なので落とす。
         return text.components(separatedBy: "\n")
             .map { $0.replacingOccurrences(of: "\t", with: "  ") }
+            .map(Self.normalizingModuleSelectors)
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
             .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    /// Swift 6.4（Xcode 27）以降の module interface は型名をモジュールセレクタで
+    /// 書く（`Swift::Sendable`、入れ子は `SSTPCore::AuthSession.SSTPCore::State`）。
+    /// golden と境界検出は従来の `.` 表記（`Swift.Sendable`、
+    /// `SSTPCore.AuthSession.State`）で書いてあるので、比較の前に旧表記へ戻す。
+    /// 正規化しないと golden 不一致になり、`borrowing SSTPCore.SecretBytes` の
+    /// 検出も 0 件になる（実測 2026-10-01、Xcode 27.0 へ更新した直後）。
+    static func normalizingModuleSelectors(_ line: String) -> String {
+        // 入れ子の途中のセレクタ（`.SSTPCore::State`）は修飾ごと落とす。
+        let nested = line.replacingOccurrences(
+            of: "\\.[A-Za-z_][A-Za-z0-9_]*::", with: ".", options: .regularExpression)
+        // 残り（先頭の `Swift::` など）は `Module.` に戻す。
+        return nested.replacingOccurrences(
+            of: "\\b([A-Za-z_][A-Za-z0-9_]*)::", with: "$1.", options: .regularExpression)
     }
 
     /// インタフェースから、指定した型の宣言ブロックの中身だけを取り出す。

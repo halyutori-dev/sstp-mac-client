@@ -130,6 +130,6 @@ final class AppKeychainCredentialProvider: CredentialProvider {
     deinit {
         // best effort。Swift の配列が複製されていない保証は無いが、プロセスの寿命の
         // 間ずっと平文を生かしておくよりは厳密に良い。
-        for i in bytes.indices { bytes[i] = 0 }
+        zeroize(&bytes)
     }
 }

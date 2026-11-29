@@ -70,7 +70,7 @@ enum VPNTunnelProbe {
 
     private static func start() async throws {
         let tunnelID = Bundle.main.object(forInfoDictionaryKey: "SSTPTunnelBundleIdentifier") as? String
-            ?? "com.ratrun.sstpclient.tunnel"
+            ?? TunnelBundle.identifier
         say("probe: provider=\(tunnelID)")
 
         let existing = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -78,8 +78,9 @@ enum VPNTunnelProbe {
         let manager = existing.first ?? NETunnelProviderManager()
 
         // ★ 既存の protocolConfiguration を**引き継ぐ**。新しく作ると
-        //   `--set-credential` が載せた passwordReference と username を消してしまい、
-        //   「資格情報を設定したのに未設定と言われる」という誤解を生む（配管を壊す）。
+        //   WP2 の keychainReference lane が載せた passwordReference と username を
+        //   消してしまい、「資格情報を設定したのに未設定と言われる」という誤解を
+        //   生む（配管を壊す）。
         let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol)
             ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = tunnelID

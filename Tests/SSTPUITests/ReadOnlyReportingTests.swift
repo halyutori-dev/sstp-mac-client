@@ -74,7 +74,12 @@ final class ReadOnlyReportingTests: XCTestCase {
         let storage = InMemoryProfileStorage(try set.encoded())
         let profiles = ProfileStoreObject(storage: storage, seedIfEmpty: false)
         XCTAssertFalse(profiles.isReadOnly, "前提: 書ける状態")
-        let coordinator = SessionCoordinator(store: AppTunnelStore(), profiles: profiles)
+        // ★ round-2 self-audit 指摘 3: `removeSelectedProfile` はキーチェーンの
+        //   資格情報項目も削除する。fake を注入し、このテストが利用者の本物の
+        //   login キーチェーンへ `SecItemDelete` を投げないようにする
+        //   （`CredentialItemRemoving` — `SessionCoordinatorRemovalTests.swift`）。
+        let coordinator = SessionCoordinator(store: AppTunnelStore(), profiles: profiles,
+                                              credentialRemover: FakeCredentialItemRemover())
 
         let other = try XCTUnwrap(profiles.profileSet.profiles
             .first { $0.id != profiles.selected?.id })

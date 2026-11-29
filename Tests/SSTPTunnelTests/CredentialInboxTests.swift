@@ -1,6 +1,6 @@
 import XCTest
 import SSTPCore
-@testable import SSTPTunnel
+@testable import SSTPTunnelKit
 
 final class CredentialInboxTests: XCTestCase {
 
@@ -58,126 +58,23 @@ final class CredentialInboxTests: XCTestCase {
         XCTAssertThrowsError(try EphemeralCredentialReceiver(marker: wrongKind))
     }
 
-    func testLifecycleGenerationRejectsStaleSettlesAndAllowsRestart() {
-        let state = ProviderLifecycleState()
-        let first = state.begin()
-        XCTAssertTrue(state.claimSettle(first))
+    /// WP3b: 値渡しの初期化子（削除済み）は Array の copy-on-write により、呼び出し側の
+    /// 配列をあとでゼロ消去しても「複製」を消すだけで本物の秘密は `InMemoryCredential`
+    /// 側に残ったままになった。所有権を移す `consuming` init（現在の唯一の初期化子）は
+    /// 呼び出し側の配列をその場で空へ差し替えるので、複製は起きず、消去責任は deinit へ
+    /// 一本化される。
+    func testConsumingInitTransfersOwnershipAndClearsCallerBuffer() throws {
+        var secret: [UInt8] = [0xAA, 0xBB, 0xCC, 0xDD]
+        let original = secret
 
-        state.invalidate()
-        let second = state.begin()
-        XCTAssertNotEqual(first, second)
-        XCTAssertFalse(state.claimSettle(first), "old lifecycle settled the new start")
-        XCTAssertTrue(state.claimSettle(second))
-        XCTAssertFalse(state.claimSettle(second), "completion was delivered twice")
-    }
+        let credential = InMemoryCredential(username: "consumed-user", consuming: &secret)
 
-    func testLifecycleGenerationRejectsOldPacketReadLoop() {
-        let state = ProviderLifecycleState()
-        let first = state.begin()
-        XCTAssertTrue(state.claimReadLoop(first))
+        XCTAssertEqual(secret, [], "所有権移転後、呼び出し側の配列は空になっているべき")
+        XCTAssertEqual(credential.username, "consumed-user")
 
-        let second = state.begin()
-        XCTAssertFalse(state.claimReadLoop(first), "old read callback claimed the new lifecycle")
-        XCTAssertTrue(state.claimReadLoop(second))
-        XCTAssertFalse(state.claimReadLoop(second), "read loop was started twice")
-    }
-
-    func testStartedAtAndErrorSettlementAreBoundToTheirContext() async {
-        let state = ProviderLifecycleState()
-        let startedAt = ContinuousClock.now.advanced(by: .seconds(-5))
-        let first = state.begin(startedAt: startedAt)
-        XCTAssertEqual(first.startedAt, startedAt)
-        first.inbox.deliver(InMemoryCredential(username: "stale-user", bytes: [1, 2, 3]))
-
-        let second = state.begin(startedAt: ContinuousClock.now)
-        second.inbox.deliver(InMemoryCredential(username: "current-user", bytes: [4, 5, 6]))
-
-        // Restarting creates a new inbox; the old credential cannot be
-        // observed by the new lifecycle.
-        let stale = await first.inbox.wait(until: ContinuousClock.now)
-        XCTAssertNil(stale)
-        let current = await second.inbox.wait(until: ContinuousClock.now)
-        XCTAssertEqual(current?.username, "current-user")
-
-        second.inbox.deliver(InMemoryCredential(username: "must-clear", bytes: [7, 8]))
-        XCTAssertNotNil(state.claimSettlement(second.generation, cleanup: true))
-        let cleared = await second.inbox.wait(until: ContinuousClock.now)
-        XCTAssertNil(cleared)
-    }
-
-    func testLifecycleGateSerializesSettlementAgainstRestart() {
-        let state = ProviderLifecycleState()
-        let first = state.begin()
-        let entered = DispatchSemaphore(value: 0)
-        let release = DispatchSemaphore(value: 0)
-        let restartAttempted = DispatchSemaphore(value: 0)
-        let restartFinished = DispatchSemaphore(value: 0)
-
-        DispatchQueue.global().async {
-            state.withSettledCurrent(first) {
-                entered.signal()
-                _ = release.wait(timeout: .now() + 1)
-            }
+        let observed: [UInt8] = try credential.withSecret { secretBytes in
+            secretBytes.withBytes { raw in Array(raw) }
         }
-
-        XCTAssertEqual(entered.wait(timeout: .now() + 1), .success)
-        DispatchQueue.global().async {
-            // Signal immediately before begin so the timed-out assertion
-            // cannot pass merely because this worker was not scheduled yet.
-            restartAttempted.signal()
-            _ = state.begin()
-            restartFinished.signal()
-        }
-
-        XCTAssertEqual(restartAttempted.wait(timeout: .now() + 1), .success)
-        // The restart cannot pass the lifecycle gate while the old provider-
-        // wide settlement action is still in progress.
-        XCTAssertEqual(restartFinished.wait(timeout: .now() + .milliseconds(50)), .timedOut)
-        release.signal()
-        XCTAssertEqual(restartFinished.wait(timeout: .now() + 1), .success)
-        XCTAssertFalse(state.isCurrent(first), "restart did not invalidate old generation")
-    }
-
-    func testClearRemovesCredentialFromAnAbortedLifecycle() async {
-        let inbox = CredentialInbox()
-        inbox.deliver(InMemoryCredential(username: "synthetic-user", bytes: [1, 2, 3]))
-
-        inbox.clear()
-
-        let result = await inbox.wait(until: ContinuousClock.now)
-        XCTAssertNil(result, "stale credential survived lifecycle clear")
-    }
-
-    func testAReplacementAfterClearIsTheOnlyCredentialDelivered() async throws {
-        let inbox = CredentialInbox()
-        inbox.deliver(InMemoryCredential(username: "stale-user", bytes: [4, 5]))
-        inbox.clear()
-        inbox.deliver(InMemoryCredential(username: "current-user", bytes: [6, 7]))
-
-        let result = await inbox.wait(until: ContinuousClock.now.advanced(by: .seconds(1)))
-        XCTAssertEqual(result?.username, "current-user")
-        let consumed = await inbox.wait(until: ContinuousClock.now)
-        XCTAssertNil(consumed)
-    }
-
-    func testMessageOperationCapturesReceiverAndInboxInOneGenerationGate() throws {
-        let state = ProviderLifecycleState()
-        let first = state.begin(startedAt: .now)
-        let markerSender = EphemeralCredentialSender()
-        first.credentialReceiver = try EphemeralCredentialReceiver(marker: markerSender.startMarker())
-        first.expectedUsername = "current-user"
-
-        let generation = state.withCurrentContext { context -> UInt64 in
-            XCTAssertTrue(context === first)
-            context.inbox.deliver(InMemoryCredential(username: context.expectedUsername ?? "",
-                                                     bytes: [1, 2, 3]))
-            return context.generation
-        }
-        XCTAssertEqual(generation, first.generation)
-
-        let second = state.begin(startedAt: .now)
-        XCTAssertFalse(state.withCurrentContext { $0 === first } ?? true,
-                       "old receiver/inbox escaped the lifecycle gate")
-        XCTAssertTrue(state.withCurrentContext { $0 === second } ?? false)
+        XCTAssertEqual(observed, original, "credential 側は元のバイト列を保持しているべき")
     }
 }

@@ -82,4 +82,35 @@ final class RoutePlanTests: XCTestCase {
         XCTAssertFalse(code.contains("255.255.0.0"),
                        "拡張にサブネットマスクのリテラルが残っている（導出が 2 箇所ある）")
     }
+
+    // MARK: - 4. ★経路モードの綴りは RoutePlan.Mode だけが持つ
+
+    /// `"vpn-subnet"` / `"all"` のリテラルは `RoutePlan.swift`（enum の rawValue）にしか無い。
+    /// アプリ・拡張・probe は `RoutePlan.Mode.….rawValue` / `RoutePlan.Mode(rawValue:)` を通す。
+    /// 手書きが戻ると、モードを足したときに片側だけ古い集合のまま残る。
+    ///
+    /// ★ `"none"` は pin しない: 拡張の経路表示用フォールバックと `SessionLadder` の認証方式名は
+    ///   `RoutePlan.Mode` と無関係で、置き換えてはならない。
+    func testRouteModeSpellingsLiveOnlyInRoutePlan() throws {
+        let scan = try SourceScan(root: SecretHygieneTests.repoRoot
+            .appendingPathComponent("Sources"))
+        // 0 件走査を緑にしない: enum の定義と、置き換え対象の 3 ファイルが走査に入っている。
+        let paths = Set(scan.files.map(\.relativePath))
+        for expected in ["SSTPCore/RoutePlan.swift", "SSTPApp/TunnelController.swift",
+                         "SSTPTunnel/PacketTunnelProvider.swift", "SSTPApp/UIConnectProbe.swift"] {
+            XCTAssertTrue(paths.contains(expected), "走査対象に \(expected) が無い")
+        }
+
+        var offenders: [String] = []
+        for file in scan.files where file.relativePath != "SSTPCore/RoutePlan.swift" {
+            for (i, line) in file.lines.enumerated() where !SourceScan.isComment(line) {
+                for literal in ["\"vpn-subnet\"", "\"all\""] where line.contains(literal) {
+                    offenders.append("\(file.relativePath):\(i + 1) \(literal)")
+                }
+            }
+        }
+        XCTAssertEqual(offenders, [],
+                       "経路モードの文字列リテラルが RoutePlan.Mode の外にある:\n"
+                       + offenders.joined(separator: "\n"))
+    }
 }

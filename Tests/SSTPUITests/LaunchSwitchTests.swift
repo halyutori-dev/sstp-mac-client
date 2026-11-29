@@ -95,9 +95,11 @@ final class LaunchSwitchTests: XCTestCase {
         XCTAssertEqual(referenced, Set(ProbeFlags.all),
                        "ProbeFlags.all と実ソースのフラグが食い違う（拒否漏れか幽霊）")
 
-        // `--verify-symbols` は出荷版に残る唯一の入口なので、拒否対象にしてはならない。
-        XCTAssertFalse(ProbeFlags.all.contains("--verify-symbols"),
-                       "--verify-symbols を拒否対象に入れている（出荷版の診断が死ぬ）")
+        // 出荷版に残る診断入口は拒否対象にしてはならない（入れると診断が死ぬ）。
+        for shipped in Self.shippingDiagnosticFlags {
+            XCTAssertFalse(ProbeFlags.all.contains(shipped),
+                           "\(shipped) を拒否対象に入れている（出荷版の診断が死ぬ）")
+        }
         XCTAssertEqual(Set(ProbeFlags.all).count, ProbeFlags.all.count,
                        "ProbeFlags.all に重複がある")
 
@@ -108,7 +110,29 @@ final class LaunchSwitchTests: XCTestCase {
                           "フラグ突き合わせが空振りしている（増えたフラグを検出できない）")
     }
 
+    /// ★ 出荷版に残る診断入口が実際に main.swift から dispatch されていること。
+    ///   一覧（下の `shippingDiagnosticFlags`）だけを増やしても、`main.swift` に
+    ///   分岐が無ければ通常起動で GUI が立ち上がり、CLI から呼ぶ検証は
+    ///   **無言でハングする**（probe フラグで実測した壊れ方と同じ）。
+    func testEveryShippingDiagnosticFlagIsActuallyDispatchedByMainSwift() throws {
+        let sources = try Self.flagBearingSources()
+        let main = try XCTUnwrap(sources.first { $0.0.hasSuffix("main.swift") }?.1,
+                                 "main.swift を読めていない（pin が空振りする）")
+        for shipped in Self.shippingDiagnosticFlags {
+            XCTAssertTrue(main.contains("\"\(shipped)\""),
+                          "\(shipped) を main.swift が dispatch していない（無言ハングに戻る）")
+        }
+    }
+
     // MARK: - Helpers
+
+    /// probe ビルド専用ではなく**出荷版に残る**起動引数。
+    /// ここと `flagLiterals` の除外を 1 箇所で宣言する（2 箇所に書くとドリフトする）。
+    private static let shippingDiagnosticFlags = [
+        "--verify-symbols",          // 出荷版に残る唯一の入口（12 symbol の実在検査）
+        "--keychain-selftest",       // 診断入口その 2（計画 A WP5）
+        "--profile-store-inspect",   // 診断入口その 3（V3 WP-B 決定 4・5）
+    ]
 
     private static var repositoryRoot: URL {
         // .../Tests/SSTPUITests/LaunchSwitchTests.swift
@@ -148,7 +172,7 @@ final class LaunchSwitchTests: XCTestCase {
             }
             searchStart = close.upperBound
         }
-        found.remove("--verify-symbols")   // 出荷版に残る唯一の入口
+        for shipped in shippingDiagnosticFlags { found.remove(shipped) }
         return found
     }
 }

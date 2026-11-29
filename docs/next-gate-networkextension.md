@@ -100,3 +100,29 @@ curl -s -o /dev/null -w '%{http_code}\n' --max-time 15 http://timestamp.apple.co
 で別の TSA を指定することは構文上できるが、notary service が受け付けない。
 NTP サーバ（ntp.nict.jp など）は**別のプロトコル**（時刻同期、UDP/123）で、
 署名に入れる timestamp token を発行しない。
+
+## App Store 経路（appex）に必要なもの
+
+上の I3 は Developer ID / sysex 配布の資格だった。計画 A（appex / App Store 配布。
+`docs/plan-a-appex-keychain.md`）はこれとは別に、次の 3 つが要る
+（同計画 §5 の手順 1〜3。この Mac からは実行できない利用者ゲート）:
+
+1. Apple Developer ポータルで、App ID `com.ratrun.sstpclient` と
+   `com.ratrun.sstpclient.tunnel` の両方に **Network Extensions** capability
+   （appex 用の `packet-tunnel-provider`。サフィックス無し — sysex 用の
+   `packet-tunnel-provider-systemextension` とは別の値。上の「★ W0-2 で確実に踏む罠」
+   と同じ不一致に注意）を有効化する。
+2. Xcode → Settings → Accounts で、当該チーム（`2U5G544JTD`）の **Apple Development**
+   証明書と **Apple Distribution** 証明書を作成する。この Mac には現時点でどちらも無い
+   （計画 A §1 F6）。`security find-identity -v -p codesigning | grep 2U5G544JTD` に
+   両方が出ることを確認する。
+3. 開発用 provisioning profile 2 本（app / appex）を作成し、
+   `tmp/SSTPClient_Dev.provisionprofile` と `tmp/SSTPClient_Tunnel_Dev.provisionprofile`
+   へ置く。`security cms -D -i <profile> | plutil -p - | grep -A3 networkextension` に
+   `packet-tunnel-provider`（サフィックス無し）が出ることを確認する。App Store 提出
+   （`SSTP_SIGN=appstore`）にはさらに App Store 用 profile 2 本が要る（同計画 §5 手順 8）。
+
+3 つとも Apple Developer アカウント上の操作で、この関門と同じ理由（restricted
+entitlement はセルフサービスで有効化できる。承認待ちではない）でオーナー本人が
+数十分で終えられる作業。手順とビルド・接続の実機ゲートは
+`docs/appex-device-gate.md` にまとめてある。

@@ -23,15 +23,16 @@
 //      → OFF は `doNotReconnect` を返し、**エピソードとして数えない**
 //        （数えると、後から ON にした利用者が既に消費された枠で罰される）。
 //
-// ★ 切断の**理由**は使えない（使わない）。拡張からアプリへ理由を渡す経路が存在しない
-//   ことを 4 通り実測で確認している。だから「認証拒否なら再試行しない」という
-//   分類は**できない**。代わりに構造で被害を縛る:
+// ★ 切断の**理由**で分類するのは 691（認証拒否）だけ。拡張が安定した NSError code
+//   （`ProviderFailureCode`）で渡す理由のうち、認証拒否だけを呼び出し側が
+//   `forceGiveUpForAuthenticationRejection()` で即座に休眠へ倒す。それ以外の理由は
+//   「再試行しない」分類には使わない（使えない）。代わりに構造で被害を縛る:
 //     * 再試行するのは **一度 connected に到達したセッション**が落ちた場合だけ
 //       （その資格情報は直前に通っている ⇒ 認証起因の確率が低い）。
 //       手動接続の失敗は再試行しない — 判断は呼び出し側が持つ。
 //     * 1 エピソード 5 回まで（人が手で試す範囲。ロックアウトの閾値より下）。
 //     * 諦めたら休眠。
-//   これは分類の代わりの**緩和**であって、分類できているという主張ではない。
+//   これは 691 以外の理由を分類する代わりの**緩和**であって、分類できているという主張ではない。
 
 import Foundation
 
@@ -50,15 +51,26 @@ public struct ReconnectPolicy: Sendable, Equatable {
     /// （= 4 つ目の開始で発火）。
     public static let loopGuardEpisodeLimit = 3
 
-    public enum Decision: Sendable, Equatable {
+    /// 切断が起きたとき（`registerDropAndDecide`）の判断。
+    /// ★ `giveUp` を持たない: 切断の時点では試行が 1 回も無いので、「上限まで試した」は起きえない。
+    public enum DropDecision: Sendable, Equatable {
         /// 何もしない（OFF・休眠中）。
+        case doNotReconnect
+        /// この時間だけ待ってから `attempt` 回目を試す。
+        case wait(Duration, attempt: Int, of: Int)
+        /// 窓の中でエピソードが多すぎる。手で再開するまで休眠する。
+        case loopGuardTripped
+    }
+
+    /// 試行が失敗したとき（`registerAttemptFailureAndDecide`）の判断。
+    /// ★ `loopGuardTripped` を持たない: ループガードはエピソードの**開始**でだけ判定する。
+    public enum AttemptDecision: Sendable, Equatable {
+        /// 何もしない（休眠中・エピソード外）。
         case doNotReconnect
         /// この時間だけ待ってから `attempt` 回目を試す。
         case wait(Duration, attempt: Int, of: Int)
         /// 上限まで試して駄目だった。手で接続し直すまで休眠する。
         case giveUp
-        /// 窓の中でエピソードが多すぎる。手で再開するまで休眠する。
-        case loopGuardTripped
     }
 
     /// エピソードが**始まった**時刻。回復して落ちる flap を数えるためのもの。
@@ -77,7 +89,7 @@ public struct ReconnectPolicy: Sendable, Equatable {
     /// - Parameter autoReconnectEnabled: **その時点で**プロファイルから読んだ値。
     ///   呼び出し側はこれをキャッシュしてはならない（利用者が編集したら即座に効くべき）。
     public mutating func registerDropAndDecide(autoReconnectEnabled: Bool,
-                                               now: ContinuousClock.Instant) -> Decision {
+                                               now: ContinuousClock.Instant) -> DropDecision {
         // OFF は数えない。数えると後から ON にしたときに枠が減っている。
         guard autoReconnectEnabled else { return .doNotReconnect }
         guard !isDormant else { return .doNotReconnect }
@@ -96,7 +108,7 @@ public struct ReconnectPolicy: Sendable, Equatable {
 
     /// 試行が失敗したときの判断（`connected` に到達しなかった）。
     public mutating func registerAttemptFailureAndDecide(
-        now: ContinuousClock.Instant) -> Decision {
+        now: ContinuousClock.Instant) -> AttemptDecision {
         guard !isDormant, attempt > 0 else { return .doNotReconnect }
         guard attempt < Self.maxAttempts else {
             isDormant = true
@@ -132,6 +144,18 @@ public struct ReconnectPolicy: Sendable, Equatable {
         episodeStarts.removeAll()
         attempt = 0
         isDormant = false
+    }
+
+    /// 認証拒否（691）を受けて、試行回数を残していても**即座に**諦める
+    /// （V3 WP-C2）。誤ったパスワードのままサーバへ繰り返し試行すると、
+    /// サーバ側のアカウントロックを招きうる — この型がそもそも `maxAttempts` を
+    /// 置いた理由と同じ被害なので、回数を数えきる前に `giveUp` と同じ休眠へ倒す。
+    ///
+    /// ★ エピソードの履歴（`episodeStarts`）は消さない。ループガードは
+    ///   「回復しては落ちる」を数える別の関心事で、認証拒否の停止とは無関係。
+    public mutating func forceGiveUpForAuthenticationRejection() {
+        attempt = 0
+        isDormant = true
     }
 
     // MARK: - 内部

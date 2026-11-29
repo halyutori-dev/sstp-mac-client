@@ -46,6 +46,12 @@ enum ProfilePersistenceProbe {
         Task { @MainActor in
             let store = ProfileStoreObject()
             if let error = store.lastError { say("WARN \(error)") }
+            // ★ WP15: 連続操作では後の成功が `lastError` を消すので、途中の失敗は
+            //   各操作の戻り値（確認済みの永続化か）でその場で捕まえる。
+            var firstFailure: String?
+            @MainActor func noteUnverified(_ verified: Bool) {
+                if !verified, firstFailure == nil { firstFailure = store.lastError ?? "" }
+            }
 
             if let spec = arg("--profile-set-auto", in: arguments) {
                 // 形式: "<名前>=on|off"
@@ -56,7 +62,7 @@ enum ProfilePersistenceProbe {
                 var updated = target
                 updated.autoReconnect = (parts[1] == "on")
                 do {
-                    try store.save(updated)
+                    noteUnverified(try store.save(updated))
                     say("AUTO \(parts[0])=\(updated.autoReconnect)")
                 } catch {
                     say("FAILED \(error)"); exit(1)
@@ -64,6 +70,9 @@ enum ProfilePersistenceProbe {
             }
             if let name = arg("--profile-remove", in: arguments) {
                 say("\(remove(named: name, in: store).rawValue) \(name)")
+                // `remove(named:in:)` は列挙値で返す（REFUSED = 確認できなかった）ので、
+                // 直後の `lastError`（この操作の失敗はここに残る）で途中の失敗を拾う。
+                noteUnverified(store.lastError == nil)
             }
             if add {
                 let name = arg("--profile-add", in: arguments) ?? "PROBE"
@@ -74,7 +83,7 @@ enum ProfilePersistenceProbe {
                         port: Int(arg("--port", in: arguments) ?? "8443") ?? 8443,
                         sni: arg("--sni", in: arguments) ?? "",
                         username: arg("--user", in: arguments) ?? "probeuser")
-                    try store.save(profile)
+                    noteUnverified(try store.save(profile))
                     say("ADDED \(name)")
                 } catch {
                     say("FAILED \(error)")
@@ -84,7 +93,7 @@ enum ProfilePersistenceProbe {
 
             if let name = arg("--profile-select", in: arguments) {
                 if let target = store.profileSet.profiles.first(where: { $0.name == name }) {
-                    store.select(id: target.id)
+                    noteUnverified(store.select(id: target.id))
                     say(store.profileSet.selectedID == target.id
                         ? "SELECTED \(name)" : "SELECT FAILED \(name)")
                 } else {
@@ -94,7 +103,8 @@ enum ProfilePersistenceProbe {
             }
 
             // 保存に失敗していたら**ここで落とす**。probe が緑を返すと意味が無い。
-            if let error = store.lastError {
+            //   最後の `lastError` だけでなく、途中で確認できなかった操作も数える。
+            if let error = firstFailure ?? store.lastError {
                 say("FAILED 保存の検証が通らなかった: \(error)")
                 exit(1)
             }

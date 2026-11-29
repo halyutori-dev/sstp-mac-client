@@ -106,7 +106,7 @@ enum RootFileCredentials {
 
         // 上限まで読む。上限を超える入力は parse 前に拒否する。
         var buffer = [UInt8](repeating: 0, count: CredentialFileRecord.maxBytes + 1)
-        defer { for i in buffer.indices { buffer[i] = 0 } }
+        defer { zeroize(&buffer) }
         var n = 0
         var failed = false
         buffer.withUnsafeMutableBytes { raw in
@@ -126,15 +126,16 @@ enum RootFileCredentials {
         }
         var bytes = Array(buffer[0..<n])
 
-        defer { for i in bytes.indices { bytes[i] = 0 } }
+        defer { zeroize(&bytes) }
         do {
             let (user, decodedSecret) = try CredentialFileRecord.decode(
                 bytes, path: path, expectedUsername: expectedUsername)
-            // 渡す際の COW copy は InMemoryCredential 側が所有する。呼び出し側の
-            // mutable copy はここで必ず消去する（OS/XPC 側のコピーは管理対象外）。
+            // ★ 所有権を InMemoryCredential へ移す（値渡しして自分の複製を消すだけだと
+            //   COW のため実体は消えない。値渡しの初期化子はもう無く、consuming 版が唯一の
+            //   入口 — PacketTunnelProvider の keychain lane と同じ形）。
+            //   消去は InMemoryCredential.deinit に一本化する（OS/XPC 側のコピーは管理対象外）。
             var secret = decodedSecret
-            defer { for i in secret.indices { secret[i] = 0 } }
-            return .success(InMemoryCredential(username: user, bytes: secret))
+            return .success(InMemoryCredential(username: user, consuming: &secret))
         } catch let e as CredentialFileError {
             return .failure(e)
         } catch {

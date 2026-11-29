@@ -35,9 +35,10 @@ public final class EphemeralCredentialSender: @unchecked Sendable {
     public static let nonceCount = 16
     public static let publicKeyCount = 32
     public static let markerCount = 2 + nonceCount + publicKeyCount
-    /// The provider keeps its inbox open for this whole protocol window. The
-    /// app-side sender uses `senderExchangeTimeout`, which is deliberately
-    /// shorter so it fails before the provider gives up.
+    /// The provider-side budget for this whole protocol window (the extension
+    /// no longer keeps an inbox open on it; its credential comes from the root
+    /// file / keychain lane). The app-side sender uses `senderExchangeTimeout`,
+    /// which is deliberately shorter so it fails before the provider gives up.
     public static let providerCredentialWait: Duration = .seconds(20)
     public static let senderExchangeTimeout: Duration = .seconds(15)
     private static let maxUsername = 256

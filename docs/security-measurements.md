@@ -49,8 +49,10 @@ M1 の `READABLE` は System キーチェーン機構についての歴史的な
   正本は tracked な `scripts/measure-m1-rootfile-cross-user.py` で、tmp 配下の旧パスは互換wrapperである。
 * `sstpcred --install-file` は1番目と3番目の候補へ `root:wheel`、0600、ACLなしで保存した。
   2番目は親ディレクトリの metadata 不一致として SKIP になり、provider は1番目を採用した。
-* v22 production は rootFile 単一 lane。System Keychain と appSupplied は UI/runtime から除外し、
-  provider は explicit root-file 以外を接続前に拒否する。暗黙 fallback はない。
+* v22 production（sysex 配布）は rootFile 単一 lane。System Keychain と appSupplied は
+  UI/runtime から除外し、provider は explicit root-file 以外を接続前に拒否する。暗黙
+  fallback はない。appex（App Store 配布。計画 A）では keychainReference lane が別に
+  存在する（下記 M3 節、`docs/gui.md` 「keychainReference（appex / App Store 経路）」）。
 
 ### 2026-09-01 08:22 JST v22 最終 notarized 実機証拠
 
@@ -282,7 +284,7 @@ rootFile の独立読み取り監査と notarized provider 実機結果を出荷
 | 経路の型 | `SSTPCore/CredentialStrategy.swift` | `systemKeychain` / `rootFile` / `appSupplied`。**未知の値は fail-closed 側へ倒す**（漏れる経路を既定にしない） |
 | 経路の受け渡し | `providerConfiguration[credentialStrategy]` | アプリ → 拡張。v22 は explicit `root-file` のみ受理 |
 | 経路の永続化 | `SSTPApp/CredentialStrategyStore.swift` | App Group のファイル + 読み戻し確認（`UserDefaults` は跨プロセスで消える実測があるので使わない） |
-| 切替 UI | `SSTPApp/SettingsView.swift` | rootFile のみを表示。legacy lane は選択不可 |
+| 切替 UI | `SSTPApp/SettingsView.swift` | rootFile のみを表示（sysex 配布時。appex 配布では keychainReference のみを表示する — `AppPackaging.selectableStrategies`）。legacy lane は選択不可 |
 | rootFile の書き手 | `sstpcred --install-file` | 0600 root:wheel で**作成時から**閉じる。temp + atomic rename。**読み戻して検証** |
 | rootFile の読み手 | `SSTPTunnel/RootFileCredentials.swift` | 候補を順に試し、権限が 0600 root でないファイルは使わない |
 | ファイル形式 | `SSTPCore/CredentialFileRecord.swift` | `ProviderMessage` の framing を再利用（上限・非空検査・username 照合を共有） |
@@ -290,8 +292,10 @@ rootFile の独立読み取り監査と notarized provider 実機結果を出荷
 
 ### 実機記録の読み方と現状
 
-v22出荷版の「パスワードの保管場所」は rootFile 単一 lane。旧 lane を設定で切り替えない。
-provider は explicit root-file 以外を接続前に拒否し、別経路へ暗黙 fallback しない。
+v22出荷版（sysex 配布）の「パスワードの保管場所」は rootFile 単一 lane。旧 lane を設定で
+切り替えない。provider は explicit root-file 以外を接続前に拒否し、別経路へ暗黙
+fallback しない。appex 配布（計画 A）では keychainReference lane が別に存在する
+（末尾の M3 節）。
 
 ```
 log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' \
@@ -400,9 +404,11 @@ rm -rf build/swiftpm        # あるいは SSTP_PURGE_STALE_SCRATCH=1 を付け�
    気づかないまま進むことはない（override は SSTP_ALLOW_SAME_SYSEX_VERSION=1）。
 
 ```
-# 1. 拡張の版を上げる（コードを変えたなら必須）
+# 1. 拡張の版を上げる（コードを変えたなら必須）。3 つの Info.plist を同時に揃える
+#    （ProviderClassNamePinTests が 3 つの一致を要求する。build-app.sh の失敗文も同じ 3 つを案内する）
 plutil -replace CFBundleVersion -string "<次の番号>" \
-  Resources/SSTPTunnel/Info.plist Resources/SSTPApp/Info.plist
+  Resources/SSTPApp/Info.plist Resources/SSTPTunnel/Info.plist \
+  Resources/SSTPTunnelAppex/Info.plist
 
 # 2. probe 版を作る（配布不能な別成果物。timestamp は強制的に外れる）
 SSTP_PROBES=1 SSTP_SIGN=devid ./scripts/build-app.sh
@@ -490,7 +496,8 @@ v22の解決証拠はファイル冒頭に記録している。
   読み取り監査で候補の権限・接続中status・秘密漏洩なしを確認する。
 
 M1 の `READABLE` は System キーチェーンの歴史的事実であり、v22 provider がその項目を
-読むことを意味しない。現行 production は rootFile 単一 lane である。
+読むことを意味しない。現行 production の sysex 配布は rootFile 単一 lane である
+（appex 配布は keychainReference。末尾の M3 節）。
 
 ### 測定の実行方法
 
@@ -521,3 +528,34 @@ v22では冒頭に独立測定の結果を記録している。
 
 判定表そのものは `--self-check`（root 不要・キーチェーンに触らない）で検査でき、
 `scripts/test.sh` がそれを毎回走らせる。
+
+## M3 — keychain-reference lane（appex）の cross-user 測定（枠。まだ未測定）
+
+計画 A（`docs/plan-a-appex-keychain.md`）で追加する `keychainReference` lane は、appex
+（利用者権限で動く App Extension）が login キーチェーンの永続参照（`passwordReference`）
+を実際に解決できるか（U2）を**実機でしか確認できない**前提を持つ。この節はその測定手順の
+**枠**であり、測定はまだ実施していない。以下の手順を実施し、両条件が成立するまで、この節に
+結論を書かない（未測定を測定済みに見せない）。
+
+### 測定手順（`docs/appex-device-gate.md` 手順6〜7 と同一。実行はそちら経由で行う）
+
+1. appex（App Store entitlements、`dev` または `appstore` 署名）をビルドし、接続先に
+   パスワードを入力・保存してから接続する。
+   ```
+   log show --last 5m --predicate 'subsystem == "com.ratrun.sstpclient.tunnel"' --style compact \
+     | grep -E 'credential lane|AUTH ok|startTunnel completed'
+   ```
+   に `lane=keychain-reference` と `AUTH ok` が出ること。`ifconfig` の utun にアドレスが
+   載ることも確認する。出なければ U2 は偽で、`status=<OSStatus>` をこの節に記録して
+   停止する（計画 B へ切替を検討）。
+2. 接続中に**別の OS ユーザー**（例 `macports`）で cross-user 測定を行う:
+   ```
+   security find-generic-password -s com.ratrun.sstpclient.vpn
+   scutil --nc status "SSTP Client" | grep -ci password
+   ```
+   前者が非 0（別ユーザーの login キーチェーンには無い）、後者が 0 であることの両方が
+   成立すること。秘密本文は表示・保存しない。
+
+両方が成立したときにこの節へ追記する記録行の書式は `docs/appex-device-gate.md` 手順7と
+`scripts/build-app.sh` 「keychain lane の実測記録」節にある。測定が済んでいない現時点では、
+この節にその記録行を書かない。

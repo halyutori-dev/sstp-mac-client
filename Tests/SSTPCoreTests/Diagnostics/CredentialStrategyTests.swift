@@ -7,8 +7,8 @@ import XCTest
 final class CredentialStrategyTests: XCTestCase {
 
     func testProductionStrategiesExcludeLegacySystemKeychain() {
-        XCTAssertEqual(CredentialStrategy.availableCases, [.rootFile])
-        XCTAssertEqual(CredentialStrategy.allCases.count, 3) // legacy decode sentinel remains
+        XCTAssertEqual(CredentialStrategy.availableCases, [.rootFile, .keychainReference])
+        XCTAssertEqual(CredentialStrategy.allCases.count, 4) // legacy decode sentinel remains
         for s in CredentialStrategy.availableCases {
             XCTAssertEqual(CredentialStrategy(rawValue: s.rawValue), s)
             XCTAssertFalse(s.displayName.isEmpty)
@@ -55,6 +55,13 @@ final class CredentialStrategyTests: XCTestCase {
         XCTAssertEqual(CredentialStrategy.from(configuration: [
             CredentialStrategy.configurationKey: "app-supplied",
         ]), .rootFile)
+
+        // keychain-reference は明示扱いで、wasExplicit == true になること。
+        let resolution = CredentialStrategy.resolve(configuration: [
+            CredentialStrategy.configurationKey: "keychain-reference",
+        ])
+        XCTAssertEqual(resolution.strategy, .keychainReference)
+        XCTAssertTrue(resolution.wasExplicit, "keychain-reference が fallback 扱いになっている")
     }
 
     /// ★ `origin` が「設定にあった」と「壊れていて倒れた」を区別すること。
@@ -101,8 +108,12 @@ final class CredentialStrategyTests: XCTestCase {
                        "M1 = READABLE の実測と型が食い違っている")
         XCTAssertTrue(CredentialStrategy.rootFile.closesCrossUserBoundary)
         XCTAssertTrue(CredentialStrategy.appSupplied.closesCrossUserBoundary)
+        XCTAssertTrue(CredentialStrategy.keychainReference.closesCrossUserBoundary,
+                      "login キーチェーンは OS ユーザー単位なので境界を閉じるはず")
         // ログイン不在での成立可否（案の選択に効く事実）。
         XCTAssertTrue(CredentialStrategy.rootFile.worksWithoutLoggedInUser)
         XCTAssertFalse(CredentialStrategy.appSupplied.worksWithoutLoggedInUser)
+        XCTAssertFalse(CredentialStrategy.keychainReference.worksWithoutLoggedInUser,
+                       "login キーチェーンはログイン中のユーザーの区画にしかない")
     }
 }

@@ -29,6 +29,22 @@ if commandLineArguments.count == 2 && commandLineArguments[1] == "--verify-symbo
     exit(SymbolCatalogCheck.run() ? 0 : 1)
 }
 
+// `--keychain-selftest` も同じ理由で出荷版に残る診断入口（計画 A §3 L3 / WP5）。
+// production scope（`kSecAttrAccessGroup` 付き）でキーチェーンの往復ができるかを
+// 署名済みバイナリ自身に確かめさせる。`KeychainSelfTest.run()` の内部で exit する。
+if commandLineArguments.count == 2 && commandLineArguments[1] == "--keychain-selftest" {
+    KeychainSelfTest.run()
+}
+
+// `--profile-store-inspect` も出荷版に残る診断入口（V3 WP-B 決定 4・5）。
+// 保存ファイルは App Group コンテナの中、旧資格情報項目はキーチェーンの中にあり、
+// どちらも TCC / entitlement 越しなので、**署名済みのこのアプリ自身に訊く**以外に
+// 観測手段が無い（外から覗くと「無い」に見える）。出すのは件数・真偽値・
+// OSStatus・バイト数だけで、接続名・ホスト・ユーザーID の値は出さない。
+if commandLineArguments.count == 2 && commandLineArguments[1] == "--profile-store-inspect" {
+    ProfileStoreInspect.run()
+}
+
 #if SSTP_PROBES
 
 // `--activate-extension` は GUI を立てずにシステム拡張の有効化を要求し、**どの段で
@@ -84,12 +100,6 @@ if commandLineArguments.contains("--profile-list") {
 // mode: recover / cancel / off / userstop（詳細は ReconnectDrillProbe.swift）。
 if commandLineArguments.contains("--reconnect-drill") {
     ReconnectDrillProbe.run(arguments: commandLineArguments)   // 内部で exit する
-}
-
-// `--set-credential` はパスワードを **stdin から**受け取り、アプリのアクセスグループの
-// Keychain に入れ、その永続参照を VPN 構成に載せる。argv にもファイルにも出さない。
-if commandLineArguments.contains("--set-credential") {
-    VPNCredentialCommand.run(arguments: commandLineArguments)   // 内部で exit する
 }
 
 // `--start-tunnel` は VPN 構成を作ってトンネルを開始し、状態遷移と 30 秒の生存を

@@ -28,6 +28,8 @@ struct MainWindowView: View {
     @ObservedObject var coordinator: SessionCoordinator
     @ObservedObject var installer: SystemExtensionInstaller
     @ObservedObject var profiles: ProfileStoreObject
+    /// 世代交代の記録（V3 WP-A）。編集シートがこれを通して各段を記録する。
+    @ObservedObject var integrity: CredentialIntegrityModel
 
     @Environment(\.openWindow) private var openWindow
 
@@ -43,8 +45,13 @@ struct MainWindowView: View {
                 Divider().padding(.vertical, 14)
                 routeSection
                 Divider().padding(.vertical, 14)
-                extensionStatusRow
-                Divider().padding(.vertical, 14)
+                // ★ appex 版（App Store）ではこの行を出さない。導入すべき
+                //   システム拡張が存在しないので、状態チップは永遠に
+                //   「未インストール」になり、接続の前提条件を誤って伝える。
+                if AppPackaging.managesSystemExtension {
+                    extensionStatusRow
+                    Divider().padding(.vertical, 14)
+                }
                 ladderLog
             }
             .padding(20)
@@ -62,6 +69,7 @@ struct MainWindowView: View {
             .background(.regularMaterial)
         }
         .frame(minWidth: 520, minHeight: 480)
+        .navigationTitle(AppBuildIdentity.current.windowTitle)
         .task {
             // 検証用: 設定画面を開いた状態にする（実装者はクリックできない）。
             // **製品の操作面は増えない**（メニューと主画面のボタンが正規の入口）。
@@ -71,7 +79,8 @@ struct MainWindowView: View {
         }
         .sheet(item: $coordinator.editingProfile) {
             ProfileEditorSheet(draft: $coordinator.editingProfile,
-                               onCommit: { profile in coordinator.commitProfile(profile) },
+                               onCommit: { profile in try coordinator.commitProfile(profile) },
+                               journal: integrity,
                                initialPage: coordinator.sheetInitialPage)
         }
     }
@@ -138,7 +147,24 @@ struct MainWindowView: View {
                     .strokeBorder(Color(nsColor: .separatorColor)))
             }
 
-            if let error = coordinator.profileError ?? profiles.lastError {
+            // ★ 未移行（平文 username）が残っているなら件数と導線を出す。
+            //   出さないと「移行が止まっている」ことに気づく手段が無い
+            //   （実測: 5 件中 4 件が旧形式のまま残っていた）。
+            if profiles.profileSet.credentialMigrationCount > 0 {
+                migrationRow(profiles.profileSet.credentialMigrationCount)
+            }
+
+            // ★ 資格情報の整合性の未処理を主画面にも出す（V3 WP-C2 追加 A）。
+            //   設定画面（⌘,）を開いていないと `integrity` の状態が見えなくなる —
+            //   「参照切替の成否不明」「旧世代を消せない」が起きていても、
+            //   利用者が偶然設定を開かない限り一生気づけない。0 件なら描かない
+            //   （他の件数系の行と同じ規律。`integrity.summary` は 0 件でも
+            //   文を持つが、それは設定画面側の話でここには出さない）。
+            if integrity.entries.count > 0 {
+                credentialIntegrityRow(integrity.entries.count)
+            }
+
+            if let error = coordinator.profileBanner {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -157,7 +183,43 @@ struct MainWindowView: View {
             //   read-only（保存の一部を読めなかった）ときも同じ理由で塞ぐ:
             //   押しても書けないので、押せる見た目のままにすると「押しても何も
             //   起きない画面」になる。保護メッセージは上の Label に出ている。
-            .disabled(coordinator.isBusy || profiles.isReadOnly)
+            .disabled(coordinator.profileListLocked)
+        }
+    }
+
+    /// 未移行の件数と、次の 1 件を開く導線（V3 WP-B 決定 3）。
+    ///
+    /// ★ 一括では移行しない: 移行にはパスワードの再入力が要るので、
+    ///   1 件ずつ人が通す（ボタンは「次の 1 件」だけを開く）。
+    ///
+    /// ★ read-only（保存の一部が読めない）では押せない。押しても保存できないので、
+    ///   押せる見た目のままにすると「押しても何も起きない画面」になる。
+    private func migrationRow(_ count: Int) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Label(CredentialMigrationCopy.pendingCount(count),
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button(CredentialMigrationCopy.migrateNextButton) {
+                coordinator.beginMigratingNextProfile()
+            }
+            .disabled(coordinator.profileListLocked)
+        }
+    }
+
+    /// 資格情報の整合性の未処理件数と、設定画面を開く導線（V3 WP-C2 追加 A）。
+    /// 削除・再入力そのものは設定画面でしか行わない（このボタンは開くだけ）。
+    private func credentialIntegrityRow(_ count: Int) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Label(CredentialMigrationCopy.pendingIntegrityCount(count),
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button("設定を開く") { openWindow(id: SSTPClientApp.settingsWindowID) }
         }
     }
 
@@ -179,6 +241,14 @@ struct MainWindowView: View {
                     .foregroundStyle(.secondary)
                     .help("自動再接続: オン")
                     .accessibilityLabel("自動再接続オン")
+            }
+            // ★ 旧形式（ユーザーID が平文）の行に印を付ける。件数だけでは
+            //   「どれが未移行か」が分からず、利用者は編集画面を全件開くしかない。
+            if profile.needsCredentialMigration {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .help(CredentialMigrationCopy.rowBadge)
+                    .accessibilityLabel(CredentialMigrationCopy.rowBadge)
             }
             Spacer(minLength: 12)
             Text(profile.destinationLabel)
@@ -211,22 +281,14 @@ struct MainWindowView: View {
             .frame(width: 300)
             .disabled(coordinator.isBusy)
 
-            Text(routeExplanation)
+            // ★ WP19: 文言と警告色は `RouteExplanation` が resolve 後の値 1 つから決める
+            //   （表は `PresentationRouteExplanationTests`）。色の三項は残す — この形は
+            //   `Color.secondary` に推論される（`PresentationTint.secondary` の階層スタイルとは別物）。
+            let route = RouteExplanation(mode: RoutePlan.Mode.resolve(coordinator.routesMode))
+            Text(route.text)
                 .font(.footnote)
-                .foregroundStyle(coordinator.routesMode == RoutePlan.Mode.all.rawValue
-                                 ? .orange : .secondary)
+                .foregroundStyle(route.warns ? .orange : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var routeExplanation: String {
-        switch RoutePlan.Mode.resolve(coordinator.routesMode) {
-        case .all:
-            return "⚠️ この Mac の通信すべてがトンネルを通り、DNS もトンネル側になります。"
-        case .none:
-            return "経路を張りません。トンネルは上がりますが通信は通りません（配線の確認用）。"
-        case .vpnSubnet:
-            return "VPN 内部レンジ（払い出しアドレスの /16）だけがトンネルを通ります。"
         }
     }
 

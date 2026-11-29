@@ -36,7 +36,6 @@ enum ProbeFlags {
         "--profile-remove",
         "--profile-set-auto",
         "--reconnect-drill",
-        "--set-credential",
         "--start-tunnel",
         // 開発用 UI スイッチ（DevSwitches が見る）
         "--ui-settings",

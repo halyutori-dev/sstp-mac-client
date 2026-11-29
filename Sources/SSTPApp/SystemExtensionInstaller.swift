@@ -14,6 +14,7 @@
 import Foundation
 import SystemExtensions
 import os
+import SSTPCore
 
 @MainActor
 final class SystemExtensionInstaller: NSObject, ObservableObject {
@@ -24,7 +25,7 @@ final class SystemExtensionInstaller: NSObject, ObservableObject {
     /// デリゲート（nonisolated）から参照するため明示する。
     nonisolated static var tunnelBundleIdentifier: String {
         Bundle.main.object(forInfoDictionaryKey: "SSTPTunnelBundleIdentifier") as? String
-            ?? "com.ratrun.sstpclient.tunnel"
+            ?? TunnelBundle.identifier
     }
 
     enum Phase: Equatable {

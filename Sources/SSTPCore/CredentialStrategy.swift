@@ -23,9 +23,14 @@
 //   ⇒ **拡張側の挙動は probe ビルドでは一度も測れない。**
 //     だから両方を出荷版に実装し、設定 1 つで切り替えて比べる。
 //
-// ★ production の選択は rootFile のみ。`providerConfiguration` には経路名を載せるが、
-//   資格情報本体は root 専用ファイルから拡張が読む。旧 appSupplied/system-keychain
-//   値は resolve で rootFile に正規化し、接続中の暗黙 fallback は行わない。
+// ★ production で明示扱いする選択は 2 つ（`availableCases`）: sysex（root）配布では
+//   rootFile のみ、appex（利用者権限）配布では keychainReference が既定（計画 A。
+//   `AppPackaging.current` で分岐）。sysex では keychainReference を選んでも
+//   provider が `geteuid() != 0` の guard で fail-closed にする（root と利用者の
+//   キーチェーン領域が違う。F7）。`providerConfiguration` には経路名を載せるが、
+//   資格情報本体は選ばれた lane（root 専用ファイル、または Data Protection キーチェーンの
+//   保存項目）から拡張が読む。旧 appSupplied/system-keychain 値は resolve で
+//   rootFile に正規化し、経路間の暗黙 fallback は行わない。
 
 import Foundation
 
@@ -44,30 +49,40 @@ public enum CredentialStrategy: String, Sendable, Codable, CaseIterable {
     /// v22 の production lane では無効。暗号化 transport の将来再検証用に型だけ残す。
     case appSupplied = "app-supplied"
 
+    /// 計画 A: appex（利用者権限）がアプリの Data Protection キーチェーン保存項目を
+    /// `passwordReference`（永続参照）経由で解決する。sysex（root）では選べない
+    /// （root と利用者のキーチェーン領域が違う。旧方式のファイル型 login キーチェーンで
+    /// F7 = −25300 実測）。
+    case keychainReference = "keychain-reference"
+
     /// `providerConfiguration` に載せるキー。
     public static let configurationKey = "credentialStrategy"
 
-    /// Production UI/runtime choice. Both legacy values remain decodable so
-    /// old configurations can be migrated, but only rootFile is selectable.
-    public static let availableCases: [CredentialStrategy] = [.rootFile]
+    /// Production UI/runtime choice. Legacy values remain decodable so old
+    /// configurations can be migrated, but only these two are selectable.
+    public static let availableCases: [CredentialStrategy] = [.rootFile, .keychainReference]
 
     /// 画面と診断に出す名前。
     public var displayName: String {
         switch self {
-        case .systemKeychain: return "System キーチェーン（全ユーザーから読める）"
-        case .rootFile:       return "root 専用ファイル"
-        case .appSupplied:    return "接続時にアプリが渡す（v22では無効）"
+        case .systemKeychain:     return "System キーチェーン（全ユーザーから読める）"
+        case .rootFile:           return "root 専用ファイル"
+        case .appSupplied:        return "接続時にアプリが渡す（v22では無効）"
+        // ★ 現行方式は Data Protection キーチェーン（login キーチェーンではない）。
+        //   ピッカーに出る語なので、実装と逆方向に腐らないよう方式名で書く。
+        case .keychainReference:  return "Data Protection キーチェーン（appex）"
         }
     }
 
     /// この経路が cross-user 境界を閉じるか。
     ///
     /// ★ `systemKeychain` が false であることは**実測**（M1 = READABLE）。
-    ///   他の 2 つは設計上閉じるが、そもそも動くかは実測待ち。
+    ///   他は設計上閉じる。`keychainReference` は Data Protection キーチェーンの項目が
+    ///   OS ユーザー単位の区画にあることに基づく（cross-user 実測は appex 側で別途行う）。
     public var closesCrossUserBoundary: Bool {
         switch self {
         case .systemKeychain: return false
-        case .rootFile, .appSupplied: return true
+        case .rootFile, .appSupplied, .keychainReference: return true
         }
     }
 
@@ -78,7 +93,7 @@ public enum CredentialStrategy: String, Sendable, Codable, CaseIterable {
     public var worksWithoutLoggedInUser: Bool {
         switch self {
         case .systemKeychain, .rootFile: return true
-        case .appSupplied: return false
+        case .appSupplied, .keychainReference: return false
         }
     }
 
@@ -105,7 +120,7 @@ public enum CredentialStrategy: String, Sendable, Codable, CaseIterable {
     public static func resolve(configuration: [String: Any]) -> Resolution {
         guard let raw = configuration[configurationKey] as? String,
               let parsed = CredentialStrategy(rawValue: raw),
-              parsed == .rootFile else {
+              availableCases.contains(parsed) else {
             return Resolution(strategy: fallbackForUnknownValue, wasExplicit: false)
         }
         return Resolution(strategy: parsed, wasExplicit: true)

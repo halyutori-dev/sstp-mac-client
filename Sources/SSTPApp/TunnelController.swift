@@ -13,14 +13,30 @@
 //   どちらも「対象は動いているのに観測器が沈黙する」最悪の壊れ方だった。
 //   重いが、毎回取り直せば黙って壊れない。
 //
-// ★ v22 の production credential lane は root 専用ファイルだけ。旧 System キーチェーン
-//   と実機で成立しなかった appSupplied 値は保存時に root-file へ明示移行し、接続中に
-//   別経路へ暗黙 fallback しない。
+// ★ production の credential lane は配布形態が 1 つに決める（`AppPackaging`）:
+//   sysex 版は root 専用ファイル（rootFile）、appex 版は Data Protection キーチェーンの
+//   永続参照（keychainReference）。旧 System キーチェーンと実機で成立しなかった
+//   appSupplied 値は保存時に root-file へ明示移行し、接続中に別経路へ暗黙
+//   fallback しない（どの経路が動いたかが曖昧になり、比較の記録にならない）。
 
 import Foundation
 @preconcurrency import NetworkExtension
 import SSTPCore
+import SSTPKeychain
 import SSTPUI
+
+/// 資格情報 lane の停止理由のうち、**別のレイヤが文字列で照合するもの**。
+///
+/// ★ なぜ 1 箇所に宣言するか: `TunnelController` が投げる文言と
+///   `SessionCoordinator` が照合する文言が別々のリテラルだと、片方だけ直した
+///   ときに「接続は失敗するのに編集シートが開かない」黙った壊れ方になる。
+///   `CredentialLaneUIPinTests` がリテラルの単一宣言を固定している。
+enum CredentialLaneMessages {
+
+    /// keychainReference lane が選ばれているのに、この接続先の項目が
+    /// Data Protection キーチェーンに無い。
+    static let notStored = "パスワードが保存されていません"
+}
 
 @MainActor
 final class TunnelController: ObservableObject {
@@ -40,54 +56,81 @@ final class TunnelController: ObservableObject {
         ///   id だけを載せておけば、判断のたびにプロファイルから**その時点の値**を
         ///   読み直せる。拡張はこのキーを読まない（読む必要が無い）。
         var profileID: UUID?
+        var credentialID: UUID? = nil
     }
 
     enum Failure: Error, CustomStringConvertible {
         case invalidEndpoint(String)
         case save(String)
         case start(String)
+        /// ★ 「パスワードが保存されていません」。SC がこれを**型で**判別して編集シートを
+        ///   開く（文言の部分一致に頼ると、文言の変更で「接続は失敗するのにシートが開かない」
+        ///   黙った壊れ方になる）。description は従来の `.start(notStored)` と**完全に同じ**
+        ///   （SC は `String(describing:)` を `FAILED …` としてラダーへ出すので、接頭辞を
+        ///   落とすと画面の文言が変わる）。
+        case credentialNotStored
 
         var description: String {
             switch self {
             case .invalidEndpoint(let s): return "接続先が不正: \(s)"
             case .save(let s): return "VPN 構成の保存に失敗: \(s)"
             case .start(let s): return "トンネルの開始に失敗: \(s)"
+            case .credentialNotStored: return Failure.start(CredentialLaneMessages.notStored).description
             }
         }
     }
 
     @Published private(set) var status: NEVPNStatus = .invalid
-    @Published private(set) var configuredRoutes: String = "vpn-subnet"
+    @Published private(set) var configuredRoutes: String = RoutePlan.Mode.vpnSubnet.rawValue
     /// ★ 拡張が**実際に utun へ載せた**アドレス。`nil` は「まだ知らない」。
     ///   ここに推測を入れてはならない（画面に出た範囲を利用者は確かめられない）。
     @Published private(set) var assignedAddress: String?
     /// 拡張が**実際に適用した**経路モード。構成に書いた値ではなく、適用された値。
     @Published private(set) var appliedRoutes: String?
     /// いま NE に保持されている構成が、どのプロファイルで張られたか。
-    /// **アプリを再起動してもトンネルが生きていれば読める**（自動再接続の判断に使う）。
+    /// アプリを再起動してもトンネルが生きていれば、起動時の polling で読める。
+    /// ただし使うのは自動再接続の判断（`SessionCoordinator.considerAutoReconnect`）で、
+    /// それを呼ぶ同期は `startSession` からしか始まらないので、再起動後は
+    /// 「接続」を押すまで落ちたトンネルをこの値に紐づけて扱うことはない。
     @Published private(set) var configuredProfileID: UUID?
     @Published private(set) var lastErrorText: String?
 
-    /// 資格情報をどこから得るか。v22 production は rootFile のみ。
+    /// 資格情報をどこから得るか。配布形態が 1 つに決める（sysex → rootFile、
+    /// appex → keychainReference）。
     ///
     /// ★ M1 の実測で `systemKeychain` はこの Mac の全 OS ユーザーから読めることが
     ///   確定し、appSupplied の provider-message も実機で届かなかったため、
-    ///   旧設定は `CredentialStrategyStore` が rootFile へ移行する。
+    ///   旧設定は起動時に `CredentialStrategyStore.migrateLegacyIfNeeded` が packaging の
+    ///   既定へ移行する（計画 C C16。ここは読むだけ）。
     var credentialStrategy: CredentialStrategy { CredentialStrategyStore.current }
     /// 拡張への問い合わせが**どう転んだか**。検証用（届かない理由を推測しないため）。
     @Published private(set) var lastProviderQueryDetail: String?
-    /// 失敗理由。**いまは必ず nil**（拡張からアプリへ理由を渡す経路が存在しないことを
-    /// 3 通り実測で確認した）。面だけ残してあるのは、経路が見つかったときの受け口。
-    /// **埋めるまでは「知らない」と言う。**
+    /// 失敗理由。macOS 13+ の `fetchLastDisconnectError` から埋める
+    /// （V3 WP-C）。従来の provider-message 経路は拡張からアプリへ理由を渡す
+    /// 経路が存在しないことを 3 通り実測で確認したが、これは NE が別に持つ
+    /// 経路（`cancelTunnelWithError` / startTunnel completion）を読むだけなので
+    /// 別の話。**実機で実際に届くかは未検証** — 届かなければ nil のままで、
+    /// 従来の「理由を受け取れませんでした」が残る（悪化しない）。
     @Published private(set) var providerFailureReason: String?
-    /// 直近の観測時刻。**観測が止まっていないこと**を UI から見えるようにする。
+    /// `providerFailureReason` と対になる分類 code。画面の文言だけでなく、
+    /// 「691（認証拒否）なら資格情報ページを開く」という**挙動**の分岐に使うので、
+    /// 文字列とは別に持つ（`SessionCoordinator.shouldOpenCredentialSheet`）。
+    @Published private(set) var providerFailureCode: ProviderFailureCode?
+    /// 直近の観測時刻（`loadAllFromPreferences` が成功した時刻）。現状これを読む UI は無い。
     @Published private(set) var lastPolledAt: Date?
 
     private var poll: Task<Void, Never>?
+    /// ★ 計画 C C11 / §5 S10: `pollOnce` は `connect()`/`disconnect()` の末尾と 1 秒ループから
+    ///   重なって走る。await で待っている古い呼び出しが、後から始まった呼び出しの結果を
+    ///   古い観測で上書きしないよう、呼び出しごとに世代を進めて書き込み前に照合する。
+    private var pollGeneration = 0
+
+    /// 自分（`mine`）がまだ最新の `pollOnce` か。古ければ何も公開せずに戻る。
+    nonisolated static func isLatestPoll(mine: Int, current: Int) -> Bool { mine == current }
 
     static var tunnelBundleIdentifier: String {
         Bundle.main.object(forInfoDictionaryKey: "SSTPTunnelBundleIdentifier") as? String
-            ?? "com.ratrun.sstpclient.tunnel"
+            ?? TunnelBundle.identifier
     }
 
     // MARK: - 観測
@@ -103,35 +146,73 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    func stopPolling() {
-        poll?.cancel()
-        poll = nil
-    }
-
     func pollOnce() async {
+        pollGeneration += 1
+        let mine = pollGeneration
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            guard Self.isLatestPoll(mine: mine, current: pollGeneration) else { return }
             lastPolledAt = Date()
             guard let m = managers.first else {
                 status = .invalid
+                configuredProfileID = nil
                 configuredRoutes = "（構成なし）"
                 return
             }
-            status = m.connection.status
+            let previousStatus = status
+            let newStatus = m.connection.status
+            // ★ `.disconnected` へ遷移するときは、**status を公開する前に**切断理由を
+            //   取り終える（WP-C self-audit 指摘 P1）。`SessionCoordinator.syncFromTunnel`
+            //   は別の 1 秒ループで `tunnel.status` のエッジを一度きり消費するので、
+            //   status を先に公開すると `fetchLastDisconnectError` の await 中に
+            //   MainActor が再入し、理由 nil のままエッジが消費されて 691 の専用文言と
+            //   2 ページ目の自動オープンが間欠的に不発になる。
+            //   毎秒呼ぶのではなく遷移エッジで 1 回だけ（下のコメントも参照）。
+            if previousStatus != .disconnected, newStatus == .disconnected {
+                await observeProviderFailure(connection: m.connection)
+                guard Self.isLatestPoll(mine: mine, current: pollGeneration) else { return }
+            }
+            status = newStatus
             if let proto = m.protocolConfiguration as? NETunnelProviderProtocol,
                let conf = proto.providerConfiguration {
                 if let r = conf["routes"] as? String { configuredRoutes = r }
-                // ★ アプリを再起動してもここから読める。これが無いと、再起動後に
-                //   落ちたトンネルがどのプロファイルのものか分からず、
-                //   接続先ごとの設定を守れない。
+                // ★ アプリを再起動してもここから読める（起動時の polling が拾う）。
+                //   ただし自動再接続の判断が走るのは `startSession` 後の同期だけなので、
+                //   再起動後は「接続」を押すまでこの値が使われることはない。
                 configuredProfileID = (conf["profileID"] as? String).flatMap(UUID.init(uuidString:))
             }
             // ★ 接続済みの間だけ、拡張に「いま何が適用されているか」を問い合わせる。
             //   接続していない間は答えが無いので、前回の値を消す
             //   （消さないと、切断後も古いアドレスが画面に残る）。
             observeAssignedAddress()
+            // ★ 切断理由の問い合わせは上（status 公開の前）で 1 回だけ行っている。
+            //   毎秒呼ぶと NE への問い合わせが増えるだけでなく、次に切断するまで
+            //   古い理由を何度も上書きし続けて「いつの理由か」が曖昧になる。
         } catch {
+            // ★ 世代照合（`isLatestPoll`）をしない: 古い poll の失敗でも読み出しの失敗は事実で、
+            //   `status` は書き換えない。SC は同じ文言を 1 回だけラダーへ出す（計画 C C10 / C11）。
             lastErrorText = "状態の読み出しに失敗: \(error.localizedDescription)"
+        }
+    }
+
+    /// `.disconnected` への遷移を受けて、拡張が渡した最後の失敗理由を 1 回だけ読む
+    /// （V3 WP-C）。`providerFailureReason` / `providerFailureCode` を埋める
+    /// （見つからなければ両方 nil のまま = 従来の表示が残る）。
+    private func observeProviderFailure(connection: NEVPNConnection) async {
+        guard let error = await Self.fetchLastDisconnectError(connection) as NSError? else {
+            return
+        }
+        // ★ 文言と分類の決定は ProviderFailurePresentation（純粋関数）へ
+        //   委譲する。userInfo の任意文字列はここでも読まない。
+        providerFailureCode = ProviderFailurePresentation.code(for: error)
+        providerFailureReason = ProviderFailurePresentation.text(for: error)
+    }
+
+    private static func fetchLastDisconnectError(_ connection: NEVPNConnection) async -> Error? {
+        await withCheckedContinuation { continuation in
+            connection.fetchLastDisconnectError { error in
+                continuation.resume(returning: error)
+            }
         }
     }
 
@@ -170,6 +251,7 @@ final class TunnelController: ObservableObject {
         assignedAddress = nil
         appliedRoutes = nil
         providerFailureReason = nil
+        providerFailureCode = nil
         lastProviderQueryDetail = nil
         interfacesBeforeConnect = TunnelInterfaceWitness.current()
     }
@@ -181,18 +263,18 @@ final class TunnelController: ObservableObject {
     func connect(_ endpoint: Endpoint,
                  credentialStrategy: CredentialStrategy? = nil) async throws {
         guard !endpoint.host.isEmpty else { throw Failure.invalidEndpoint("ホストが空") }
-        guard !endpoint.username.isEmpty else { throw Failure.invalidEndpoint("ユーザー名が空") }
+        guard !endpoint.username.isEmpty || endpoint.credentialID != nil else { throw Failure.invalidEndpoint("ユーザー名が空") }
         guard (1...65535).contains(endpoint.port) else {
             throw Failure.invalidEndpoint("ポート \(endpoint.port)")
         }
-        guard ["all", "vpn-subnet", "none"].contains(endpoint.routes) else {
+        guard RoutePlan.Mode(rawValue: endpoint.routes) != nil else {
             throw Failure.invalidEndpoint("routes=\(endpoint.routes)")
         }
         // Capture once. Preferences and provider startup must describe the same lane;
         // a mutable setting must not be read again after saving the configuration.
         let selectedStrategy = credentialStrategy ?? self.credentialStrategy
         guard CredentialStrategy.availableCases.contains(selectedStrategy) else {
-            throw Failure.start("資格情報経路は root-file のみ有効です")
+            throw Failure.start("資格情報経路は root-file / keychain-reference のみ有効です")
         }
 
         let managers: [NETunnelProviderManager]
@@ -209,11 +291,36 @@ final class TunnelController: ObservableObject {
             ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = Self.tunnelBundleIdentifier
         proto.serverAddress = endpoint.host
-        proto.username = endpoint.username
-        // No credential-bearing NetworkExtension field is used.  In
-        // particular, clear a legacy persistent reference even if an old
-        // configuration selected the retired system-keychain lane.
-        proto.passwordReference = nil
+        proto.username = selectedStrategy == .keychainReference ? nil : endpoint.username
+        // ★ `passwordReference` を載せるのは keychainReference lane のときだけ。
+        //   代入は「nil 1 箇所 + 永続参照 1 箇所」の 2 箇所に限る（§2.6）。
+        //   3 箇所目を足すと「どの lane でも参照が載る」経路になりうるので、
+        //   `CredentialPathPinTests.testPasswordReferenceIsSetOnlyForTheKeychainReferenceLane`
+        //   が個数と位置を固定している。
+        if selectedStrategy == .keychainReference {
+            // 参照はアプリが保存した項目からしか作らない。取れなければ**止まる** —
+            // 経路間フォールバックは書かない（どの経路が動いたか曖昧になる）。
+            guard let profileID = endpoint.profileID else {
+                throw Failure.credentialNotStored
+            }
+            let stored: Data?
+            do {
+                stored = try KeychainCredentialStore.persistentReference(
+                    profileID: ConnectionProfile.credentialAccount(credentialID: endpoint.credentialID,
+                                                                   id: profileID),
+                    scope: .production)
+            } catch {
+                // 値はログに出さない。`KeychainCredentialError` は status と長さだけ。
+                throw Failure.start("キーチェーンを読み出せませんでした: \(error)")
+            }
+            guard let stored else { throw Failure.credentialNotStored }
+            proto.passwordReference = stored
+        } else {
+            // No credential-bearing NetworkExtension field is used.  In
+            // particular, clear a legacy persistent reference even if an old
+            // configuration selected the retired system-keychain lane.
+            proto.passwordReference = nil
+        }
         // ★ providerConfiguration は ただの plist。資格情報や旧キーチェーンの
         //   service/reference を入れてはならない。
         proto.providerConfiguration = [
@@ -237,6 +344,9 @@ final class TunnelController: ObservableObject {
         // on-demand は入れない。人が明示的に起動したときだけ動く。
         manager.isOnDemandEnabled = false
 
+        // ★ 計画 C C8 / §5 S21a: 中止された開始は構成を書かずに戻る。下の do/catch の中に
+        //   置くと `Failure.save` に包まれ、呼び出し側が中止と読めなくなる。
+        try Task.checkCancellation()
         do {
             try await manager.saveToPreferences()
             // ★ save の直後は再ロードが必要。省くと startVPNTunnel が
@@ -245,21 +355,18 @@ final class TunnelController: ObservableObject {
         } catch {
             throw Failure.save(error.localizedDescription)
         }
+        // ★ 保存待ちの間に中止されたら、トンネルを張らずに戻る（張ってから止めると、
+        //   その停止が後から始まった新しい接続を切りうる）。utun の基準も取り直さない。
+        try Task.checkCancellation()
 
         // ★ **開始の直前**に基準を取る。ここより後で取ると自分の utun が
         //   「前からあった」側に入り、永久に特定できなくなる。
         interfacesBeforeConnect = TunnelInterfaceWitness.current()
-        var startedSession: NETunnelProviderSession?
         do {
-            startedSession = manager.connection as? NETunnelProviderSession
             try manager.connection.startVPNTunnel()
         } catch {
-            // startVPNTunnel can return before the provider handshake/ACK is
-            // known. Once it has succeeded, every later failure must stop the
-            // same session before the error escapes.
-            startedSession?.stopVPNTunnel()
-            if error is CancellationError { throw error }
-            if let f = error as? Failure { throw f }
+            // ★ 計画 C C11 / §5 S17: この do は startVPNTunnel() だけを囲む。throw したなら
+            //   トンネルは始まっていないので、止める NE 呼び出しは要らない。
             throw Failure.start(error.localizedDescription)
         }
         configuredRoutes = endpoint.routes
@@ -279,24 +386,10 @@ final class TunnelController: ObservableObject {
 
     // MARK: - 契約への写像
 
-    /// `NEVPNStatus` を UI の契約へ写す。
-    ///
     /// ★ `routed`（この Mac の通信がトンネルを通るか）は **`routes == "all"` のときだけ true**。
     ///   `vpn-subnet` では VPN 内部レンジしか通らないので、見出しで「接続済み」と
     ///   言い切ると過大主張になる。詳細行に実際の経路モードを出す。
-    var snapshotPhase: TunnelSnapshot.Phase {
-        switch status {
-        case .invalid: return .loading
-        case .disconnected: return .idle
-        case .connecting: return .connecting(.finalizing)
-        case .connected: return .established
-        case .reasserting: return .connecting(.finalizing)
-        case .disconnecting: return .disconnecting
-        @unknown default: return .loading
-        }
-    }
-
-    var isRouted: Bool { status == .connected && configuredRoutes == "all" }
+    var isRouted: Bool { status == .connected && configuredRoutes == RoutePlan.Mode.all.rawValue }
 
     /// 画面に出す経路の範囲。**拡張が適用した実測値**から組む。
     /// アドレスが未知なら `subnet(cidr: 範囲不明)` になる — 適当な CIDR を出さない。
@@ -315,4 +408,11 @@ final class TunnelController: ObservableObject {
         @unknown default: return "不明(\(status.rawValue))"
         }
     }
+}
+
+/// `SessionCoordinator` の継ぎ目（計画 B WP10）。
+extension TunnelController: TunnelDriving {
+    /// ★ 既定引数付きの `startPolling(interval:)` は引数 0 個の要求を満たさないので、
+    ///   同じ呼び出しを引数 0 個で受ける（間隔は既定値と同じ 1 秒）。
+    func startPolling() { startPolling(interval: .seconds(1)) }
 }

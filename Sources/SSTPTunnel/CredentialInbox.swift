@@ -1,7 +1,7 @@
-// CredentialInbox.swift — アプリから XPC 経路で届く資格情報の受け口。
+// CredentialInbox.swift — 拡張がメモリ上だけで持つ資格情報（`InMemoryCredential`）。
 //
-// ★ v22 production は root 専用ファイル経路だけを使う。この inbox は将来の
-//   provider-message 再検証用の隔離部品として残すが、現行 runtime からは到達不能。
+// ★ `InMemoryCredential` は rootFile / keychainReference lane が解決した秘密の入れ物として
+//   実行時に使われる。
 //
 // ★ 秘密はプロセス内のみ。ディスクにもログにも出さない。deinit でゼロ消去する。
 
@@ -13,53 +13,26 @@ final class InMemoryCredential: CredentialProvider {
     let username: String
     private var bytes: [UInt8]
 
-    init(username: String, bytes: [UInt8]) {
+    /// 所有権を移す init（唯一の初期化子）。Array は copy-on-write なので、値渡しの
+    /// 初期化子（削除済みの `bytes:` 版）に渡した後で呼び出し側が自分の変数を
+    /// ゼロ消去しても、それは**別バッファへの複製**を消すだけで、保持側の実体は
+    /// 消えない（本物の秘密は deinit まで生き残る）。
+    ///
+    /// ここでは呼び出し側の `inout` 変数をこの init の中で空配列へ
+    /// 差し替える。代入だけなら既存バッファを書き換えないので複製は
+    /// 起きず、差し替え後は `self.bytes` がその場で唯一の所有者になる
+    /// （呼び出し側は自分でゼロ消去する必要がない — deinit に一本化）。
+    init(username: String, consuming bytes: inout [UInt8]) {
         self.username = username
         self.bytes = bytes
+        bytes = []
     }
 
     deinit {
-        for i in bytes.indices { bytes[i] = 0 }
+        zeroize(&bytes)
     }
 
     func withSecret<R>(_ body: (borrowing SecretBytes) throws -> R) throws -> R {
         try body(SecretBytes(bytes))
-    }
-}
-
-/// 受け口。`startTunnel(options:)` が置き、セッション開始側が取る。
-/// ロックで守った箱をポーリングする形にしてある（continuation + timeout より
-/// 明らかに正しく、拡張のライフサイクルで取りこぼしが起きない）。
-final class CredentialInbox {
-    private let lock = NSLock()
-    private var pending: InMemoryCredential?
-
-    /// アプリから届いた。既に入っていれば上書きする（再送を受け付ける）。
-    func deliver(_ credential: InMemoryCredential) {
-        lock.lock(); pending = credential; lock.unlock()
-    }
-
-    /// Discard a credential left by an earlier/aborted start. This is deliberately
-    /// idempotent so every provider lifecycle boundary can call it.
-    func clear() {
-        lock.lock(); pending = nil; lock.unlock()
-    }
-
-    private func take() -> InMemoryCredential? {
-        lock.lock(); defer { lock.unlock() }
-        let c = pending
-        pending = nil
-        return c
-    }
-
-    /// 期限まで待って取り出す。**時間切れは nil を返す**（例外にしない。
-    /// 呼び出し側が「無いまま進む」を選べないよう、戻り値で強制する）。
-    func wait(until deadline: ContinuousClock.Instant) async -> InMemoryCredential? {
-        while ContinuousClock.now < deadline {
-            if let c = take() { return c }
-            try? await Task.sleep(for: .milliseconds(200))
-            if Task.isCancelled { return nil }
-        }
-        return take()
     }
 }

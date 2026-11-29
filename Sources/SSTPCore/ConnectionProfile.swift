@@ -6,9 +6,14 @@
 //   * 画面に出すのは Windows の SSTP 設定と同じ **接続名と接続先だけ**。
 //     ホストと SNI を両方並べない（どちらか一方）。
 //
-// ★ ここに**秘密は入らない**。パスワードは root-file または login キーチェーンから
-//   接続時に解決し、System キーチェーンは使わない。プロファイルは plist として
-//   保存されるので、秘密を入れたら平文で置くことになる。
+// ★ ここに**秘密は入らない**。パスワードは root 専用ファイル（sysex）または
+//   Data Protection キーチェーン（appex）から接続時に解決し、System キーチェーンは
+//   使わない。プロファイルは JSON として保存されるので、秘密を入れたら平文で
+//   置くことになる。
+//
+// ★ `credentialID` を持つ新形式では `username` も保存に載らない（暗号化保存の
+//   ペイロード側に入る）。旧形式は `username` を平文で持つので、移行が必要かを
+//   `needsCredentialMigration` で導出する。
 //
 // ★ 検査を通らない値は**作れない**（`make` が唯一の入口で throw する）。
 //   「保存できたのに接続できないプロファイル」を作らせないため。押しても
@@ -50,6 +55,8 @@ public struct ConnectionProfile: Codable, Sendable, Equatable, Identifiable {
     /// TLS の SNI。空なら `host` を使う。IP を host にしたときだけ意味を持つ。
     public var sni: String
     public var username: String
+    /// Non-secret generation identifier. When present, username is memory-only.
+    public var credentialID: UUID? = nil
     /// 認証方式。要件どおりプロファイルの一部だが、受理される値は 1 つだけ。
     public var auth: RequestedAuthMethod
     /// 切れたときに自動で張り直すか。**接続先ごとの設定**（利用者の要求）。
@@ -92,10 +99,28 @@ public struct ConnectionProfile: Codable, Sendable, Equatable, Identifiable {
         host = try c.decode(String.self, forKey: .host)
         port = try c.decode(Int.self, forKey: .port)
         sni = try c.decode(String.self, forKey: .sni)
-        username = try c.decode(String.self, forKey: .username)
+        credentialID = try c.decodeIfPresent(UUID.self, forKey: .credentialID)
+        username = credentialID == nil ? try c.decode(String.self, forKey: .username) : ""
         auth = try c.decode(RequestedAuthMethod.self, forKey: .auth)
         // 旧形式にはこのキーが無い。**既定は OFF**（挙動を黙って変えない）。
         autoReconnect = try c.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? false
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, host, port, sni, username, auth, autoReconnect, credentialID
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(host, forKey: .host)
+        try c.encode(port, forKey: .port)
+        try c.encode(sni, forKey: .sni)
+        try c.encode(auth, forKey: .auth)
+        try c.encode(autoReconnect, forKey: .autoReconnect)
+        try c.encodeIfPresent(credentialID, forKey: .credentialID)
+        if credentialID == nil { try c.encode(username, forKey: .username) }
     }
 
     /// 唯一の入口。**検査を通った値しか作れない。**
@@ -106,25 +131,28 @@ public struct ConnectionProfile: Codable, Sendable, Equatable, Identifiable {
                             sni: String,
                             username: String,
                             auth: RequestedAuthMethod = .msChapV2,
-                            autoReconnect: Bool = false) throws -> ConnectionProfile {
+                            autoReconnect: Bool = false,
+                            credentialID: UUID? = nil) throws -> ConnectionProfile {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let s = sni.trimmingCharacters(in: .whitespacesAndNewlines)
         let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !n.isEmpty else { throw ProfileError.emptyName }
         guard !h.isEmpty else { throw ProfileError.emptyHost }
-        guard !u.isEmpty else { throw ProfileError.emptyUsername }
+        guard !u.isEmpty || credentialID != nil else { throw ProfileError.emptyUsername }
         guard (1...65_535).contains(port) else { throw ProfileError.portOutOfRange(port) }
-        return ConnectionProfile(id: id, name: n, host: h, port: port,
+        var result = ConnectionProfile(id: id, name: n, host: h, port: port,
                                  sni: s, username: u, auth: auth,
                                  autoReconnect: autoReconnect)
+        result.credentialID = credentialID
+        return result
     }
 
     /// 保存済みの値を検査し直す（復元経路で使う。手で編集された plist を通さない）。
     public func revalidated() throws -> ConnectionProfile {
         try Self.make(id: id, name: name, host: host, port: port,
                       sni: sni, username: username, auth: auth,
-                      autoReconnect: autoReconnect)
+                      autoReconnect: autoReconnect, credentialID: credentialID)
     }
 
     /// TLS で実際に検証される名前。SNI が空ならホスト名がそれになる。
@@ -143,6 +171,29 @@ public struct ConnectionProfile: Codable, Sendable, Equatable, Identifiable {
 
     /// 認証方式の表示名。
     public var authLabel: String { auth.displayName }
+
+    /// 旧形式（`username` を平文で保存し、暗号化保存への参照を持たない）か。
+    ///
+    /// ★ 判定をここ 1 箇所に置く理由: 「未移行かどうか」は一覧のバッジ・未移行の
+    ///   件数・移行導線が開く「次の 1 件」・診断出力の 4 面が読む。各所で
+    ///   `credentialID == nil` と書くと判定が 4 つに増え、片方だけ変えたときに
+    ///   「バッジは出ないのに件数には入る」という食い違いが作れる。
+    public var needsCredentialMigration: Bool { credentialID == nil }
+
+    /// 資格情報項目（キーチェーン）の account。**新形式は `credentialID`、旧形式は `id`。**
+    ///
+    /// ★ 保存・削除・案内・旧世代の掃除が同じキーを指す必要がある。各所で
+    ///   `credentialID` と `id` の合成を書くと、片方だけ直したときに
+    ///   「削除したつもりの項目が残る」食い違いが作れるので、導出はここに 1 つだけ置く
+    ///   （`CredentialAccountTests` が `Sources` 全体で直書きを禁じている）。
+    public var credentialAccount: UUID {
+        Self.credentialAccount(credentialID: credentialID, id: id)
+    }
+
+    /// プロファイルそのものを持たない呼び出し側（`TunnelController.Endpoint`）向けの同じ導出。
+    public static func credentialAccount(credentialID: UUID?, id: UUID) -> UUID {
+        credentialID ?? id
+    }
 }
 
 /// 保存された接続先の集合と、いま選ばれているもの。
@@ -180,6 +231,22 @@ public struct ProfileSet: Codable, Sendable, Equatable {
     public var selected: ConnectionProfile? {
         guard let selectedID else { return nil }
         return profiles.first { $0.id == selectedID }
+    }
+
+    /// 未移行（平文 username のまま）のプロファイル。**保存順を保つ**。
+    /// 順序が安定していないと、移行導線の「次の 1 件」が同じ操作で違う
+    /// プロファイルを開く。
+    public var profilesNeedingCredentialMigration: [ConnectionProfile] {
+        profiles.filter(\.needsCredentialMigration)
+    }
+
+    /// 画面に出す「未移行 N 件」の N。
+    public var credentialMigrationCount: Int { profilesNeedingCredentialMigration.count }
+
+    /// 移行導線が選んで開く「次の 1 件」。件数と同じ集合から取る
+    /// （別々に導出すると、件数と対象が食い違う）。
+    public var nextProfileNeedingCredentialMigration: ConnectionProfile? {
+        profilesNeedingCredentialMigration.first
     }
 
     /// 追加または更新。id が一致するものがあれば**その場で置き換える**

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  appex.entitlements — アプリ拡張（appex / App Store 配布）向け
+
+  規律 1: このファイルの <plist> より内側に XML コメントを置いてはならない。
+    AMFI の entitlements パーサ (AMFIUnserializeXML) がコメントを拒否し、
+    codesign が "Failed to parse entitlements: syntax error" で落ちる。
+    plutil -lint は通ってしまうので、lint を根拠にしてはいけない（実測で踏んだ）。
+
+  規律 2: NE の値は **サフィックス無しの packet-tunnel-provider**。
+    `packet-tunnel-provider-systemextension` は「Developer ID profile で署名する
+    システム拡張」用の値で、appex では認可されない
+    （Apple "Network Extensions Entitlement"。計画 A §7）。
+
+  規律 3: com.apple.developer.system-extension.install は**持たない**。
+    appex はシステム拡張ではないので、導入する側も導入される側もこの権限を要さない。
+    コンテナアプリ側も App Store 配布では持たない
+    （Resources/SSTPApp/app-appstore.entitlements）。
+
+  規律 4: NEMachServiceName は sysex 専用なので appex の Info.plist には無い。
+    それでも com.apple.security.application-groups は残す — アプリと拡張が
+    同じ App Group に居ることが keychain-access-groups の前提になっている
+    （AppGroup.identifier が唯一の正）。
+
+  規律 5: keychain-access-groups が keychainReference lane の要である。
+    アプリが login キーチェーンへ入れた項目を、同じ team・同じ group の appex が
+    passwordReference から解決する（計画 A §2.5、U2 は実機ゲートで測る）。
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>2U5G544JTD.com.ratrun.sstpclient</string>
+	</array>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>packet-tunnel-provider</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>2U5G544JTD.com.ratrun.sstpclient</string>
+	</array>
+</dict>
+</plist>

@@ -33,21 +33,46 @@ struct SSTPClientApp: App {
     @StateObject private var store: AppTunnelStore
     @StateObject private var coordinator: SessionCoordinator
     @StateObject private var installer = SystemExtensionInstaller()
+    /// 資格情報の整合性（V3 WP-A）。`ProfileStoreObject` を coordinator と**共有する**
+    /// （別インスタンスを作れば、照合が読む保存と画面が描く保存が食い違う）。
+    @StateObject private var integrity: CredentialIntegrityModel
 
     init() {
+        // ★ 計画 C C16: 保存済みの legacy lane（systemKeychain / appSupplied）の書き戻しは
+        //   起動時のここで 1 回だけ。以後の `CredentialStrategyStore.current` は読むだけ。
+        CredentialStrategyStore.migrateLegacyIfNeeded()
         let store = AppTunnelStore()
+        let profiles = ProfileStoreObject()
+        // ★ V8 WP-2 (F7-02): `CredentialIntegrityModel` を先に作り、
+        //   `SessionCoordinator` の `journal` 注入点へ渡す。`removeSelectedProfile`
+        //   が削除前に復旧用の記録を保存できるようにする。削除が届いた後に
+        //   読み戻しや資格情報の削除に失敗しても、残存項目を追跡できる。
+        let integrity = CredentialIntegrityModel(profiles: profiles)
         _store = StateObject(wrappedValue: store)
-        _coordinator = StateObject(wrappedValue: SessionCoordinator(store: store))
+        _coordinator = StateObject(wrappedValue: SessionCoordinator(store: store,
+                                                                    profiles: profiles,
+                                                                    journal: integrity))
+        _integrity = StateObject(wrappedValue: integrity)
     }
 
     var body: some Scene {
-        WindowGroup(id: Self.mainWindowID) {
+        WindowGroup(Text(AppBuildIdentity.current.windowTitle), id: Self.mainWindowID) {
             MainWindowView(store: store, coordinator: coordinator,
-                           installer: installer, profiles: coordinator.profiles)
+                           installer: installer, profiles: coordinator.profiles,
+                           integrity: integrity)
                     .task {
+                        // ★ 起動時の照合（V3 WP-A 決定 2）。前回の実行が
+                        //   「参照切替の成否不明」「旧世代を消せない」「孤児が残った」
+                        //   のどれかで終わっていたら、ここで**ディスクの事実**と
+                        //   突き合わせて復旧する。やらないと、記録があっても
+                        //   誰も読まないので障害は永久に残る。
+                        integrity.reconcile()
                         // ★ 起動時に実インストール状態を問い合わせる。
                         //   やらないと入っているのに「未インストール」と表示し続ける。
-                        installer.refreshInstalledState()
+                        //   appex 版（App Store）には導入すべきシステム拡張が無いので
+                        //   ゲートが問い合わせを止める（問い合わせれば必ず
+                        //   「未インストール」になり、画面が実態と食い違う）。
+                        installer.refreshInstalledStateIfManaged()
                         // 検証用: 設定画面を開いた状態で起動する。
                         //   `SettingsLink` はクリックしないと開かず、実装者は
                         //   クリックできない（Accessibility 権限が無い）。開ける穴が
@@ -72,8 +97,9 @@ struct SSTPClientApp: App {
         // ★ システム拡張の設定はここ（⌘, か「SSTP Client > 設定…」）。
         //   主画面には状態の 1 行だけ残す。一度きりの導入作業を接続操作の周りに
         //   常駐させない（利用者の要求）。
-        WindowGroup(id: Self.settingsWindowID) {
-            SettingsView(installer: installer)
+        WindowGroup(Text(AppBuildIdentity.current.settingsTitle), id: Self.settingsWindowID) {
+            SettingsView(installer: installer, integrity: integrity,
+                         coordinator: coordinator)
         }
         .defaultSize(width: 560, height: 440)
         .windowResizability(.contentMinSize)

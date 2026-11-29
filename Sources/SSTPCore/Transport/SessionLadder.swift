@@ -42,9 +42,13 @@ public enum SSTPSessionEvent: Sendable, Equatable {
 public struct SSTPSessionFailure: Error, Equatable, Sendable {
     public let stage: SSTPSessionStage
     public let reason: String
-    public init(stage: SSTPSessionStage, reason: String) {
+    /// MS-CHAPv2 の `E=<n>`（`AuthFailure.badCredentials(msChapError:)` の番号）。
+    /// ★ 691 の判定は `reason`（160 字で切られる診断文字列）ではなくこの値で行う。
+    public let msChapError: Int?
+    public init(stage: SSTPSessionStage, reason: String, msChapError: Int? = nil) {
         self.stage = stage
         self.reason = SSTPLadder.sanitize(reason)
+        self.msChapError = msChapError
     }
 }
 
