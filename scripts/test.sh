@@ -7,6 +7,12 @@ cd "$(dirname "$0")/.."
 bash scripts/test-release-security-gate.sh
 RC=$?
 [ $RC -eq 0 ] || { echo "FAIL: R4-1 release security gate test が非 0 終了 (rc=$RC)"; exit 1; }
+# SDK のライブラリが iOS 向けにビルドできること（SSTP_SKIP_IOS_BUILD=1 で省略）。
+if [ "${SSTP_SKIP_IOS_BUILD:-0}" != "1" ]; then
+  bash scripts/test-ios-build.sh
+  RC=$?
+  [ $RC -eq 0 ] || { echo "FAIL: iOS build gate が非 0 終了 (rc=$RC)"; exit 1; }
+fi
 # build-app.sh のシェル方言（bash 3.2 × set -u × 空配列）。ソース grep では
 # 捕まらない形なので、実フラグメントを実行して見張る。
 bash scripts/test-build-app-shell.sh

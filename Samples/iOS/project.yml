@@ -1,0 +1,81 @@
+# Samples/iOS/project.yml — SSTP SDK の iOS サンプル（XcodeGen）。
+#
+#   cp Config/Local.xcconfig.example Config/Local.xcconfig   # チーム ID と bundle 接頭辞を入れる
+#   xcodegen generate
+#   open SSTPSample.xcodeproj
+#
+# ★ チーム ID・bundle ID はリポジトリに書かない（Config/Local.xcconfig は .gitignore）。
+# ★ SDK は local package（リポジトリのルート）として参照する。appex は SwiftPM では作れないので
+#   このプロジェクトの Extension ターゲットが SDK の provider（SSTPPacketTunnelProvider）を
+#   継承せずに principal class として使う（Tunnel/ProviderAnchor.swift がリンクの錨）。
+name: SSTPSample
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Config/Signing.xcconfig
+  Release: Config/Signing.xcconfig
+packages:
+  SSTPClient:
+    path: ../..
+targets:
+  SSTPSample:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies:
+      - package: SSTPClient
+        product: SSTPKit
+      - target: SSTPSampleTunnel
+        embed: true
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: SSTP Sample
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        SSTPTunnelBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER).tunnel
+        SSTPKeychainAccessGroup: $(AppIdentifierPrefix)$(SSTP_BUNDLE_PREFIX).sstpsample
+        SSTPKeychainService: $(SSTP_BUNDLE_PREFIX).sstpsample.credential
+        ITSAppUsesNonExemptEncryption: true
+    entitlements:
+      path: App/SSTPSample.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        keychain-access-groups: [$(AppIdentifierPrefix)$(SSTP_BUNDLE_PREFIX).sstpsample]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SSTP_BUNDLE_PREFIX).sstpsample
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: NO
+  SSTPSampleTunnel:
+    type: app-extension
+    platform: iOS
+    sources: [Tunnel]
+    dependencies:
+      - package: SSTPClient
+        product: SSTPTunnelKit
+      - sdk: NetworkExtension.framework
+    info:
+      path: Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: SSTP Sample Tunnel
+        SSTPKeychainAccessGroup: $(AppIdentifierPrefix)$(SSTP_BUNDLE_PREFIX).sstpsample
+        SSTPKeychainService: $(SSTP_BUNDLE_PREFIX).sstpsample.credential
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: SSTPPacketTunnelProvider
+    entitlements:
+      path: Tunnel/SSTPSampleTunnel.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        keychain-access-groups: [$(AppIdentifierPrefix)$(SSTP_BUNDLE_PREFIX).sstpsample]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SSTP_BUNDLE_PREFIX).sstpsample.tunnel
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: NO
+        APPLICATION_EXTENSION_API_ONLY: YES

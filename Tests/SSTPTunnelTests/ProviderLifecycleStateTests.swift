@@ -1,4 +1,5 @@
 import XCTest
+import SSTPCore
 @testable import SSTPTunnelKit
 
 /// `ProviderLifecycleState` の世代ゲートの振る舞い。production が呼ぶ API だけで書く
@@ -66,7 +67,7 @@ final class ProviderLifecycleStateTests: XCTestCase {
         let first = state.begin(startedAt: .now)
         let task = Task<Void, Never> { try? await Task.sleep(for: .seconds(30)) }
         first.sessionTask = task
-        first.routesMode = "all"
+        first.networkSource = .mode(.all)
         first.readBatches = 7
 
         let second = state.begin(startedAt: .now)
@@ -76,7 +77,7 @@ final class ProviderLifecycleStateTests: XCTestCase {
         XCTAssertNil(second.sessionTask)
         XCTAssertNil(second.heartbeat)
         XCTAssertNil(second.transport)
-        XCTAssertNil(second.routesMode, "古い世代の状態が新しい世代へ漏れた")
+        XCTAssertEqual(second.networkSource, .mode(.vpnSubnet), "古い世代の状態が新しい世代へ漏れた")
         XCTAssertEqual(second.readBatches, 0)
         XCTAssertFalse(state.isCurrent(first.generation))
         XCTAssertTrue(state.isCurrent(second.generation))

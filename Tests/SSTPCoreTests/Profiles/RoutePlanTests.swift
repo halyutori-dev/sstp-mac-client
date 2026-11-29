@@ -73,8 +73,18 @@ final class RoutePlanTests: XCTestCase {
         let text = try String(contentsOf: url, encoding: .utf8)
         XCTAssertFalse(text.isEmpty, "拡張のソースが読めない — 0 件走査を緑にしない")
 
-        XCTAssertTrue(text.contains("RoutePlan.subnet"),
-                      "拡張が RoutePlan を通していない（/16 の手書きが復活している）")
+        // SDK 化: 導出は SSTPCore の `TunnelNetworkPlan` に移った。拡張はそれを呼び、
+        // `TunnelNetworkPlan` が `RoutePlan.subnet` を呼ぶ（単一の正は変わらない）。
+        XCTAssertTrue(text.contains("TunnelNetworkPlan.make("),
+                      "拡張が TunnelNetworkPlan を通していない（導出の手書きが復活している）")
+        let plan = try String(contentsOf: SecretHygieneTests.repoRoot
+            .appendingPathComponent("Sources/SSTPCore/TunnelNetworkPlan.swift"), encoding: .utf8)
+        let planCode = plan.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !SourceScan.isComment(String($0)) }.joined(separator: "\n")
+        XCTAssertTrue(planCode.contains("RoutePlan.subnet(forAssignedAddress"),
+                      "TunnelNetworkPlan が RoutePlan を通していない（/16 の手書きが復活している）")
+        XCTAssertFalse(planCode.contains("255.255.0.0"),
+                       "TunnelNetworkPlan にサブネットマスクのリテラルがある（導出が 2 箇所ある）")
         // 手書きの痕跡そのものを禁じる。
         let code = text.split(separator: "\n", omittingEmptySubsequences: false)
             .filter { !SourceScan.isComment(String($0)) }

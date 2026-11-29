@@ -8,6 +8,7 @@
 import Foundation
 import Security
 import XCTest
+import SSTPTestSupport
 @testable import SSTPKeychain
 
 final class KeychainCredentialStoreTests: XCTestCase {

@@ -29,11 +29,15 @@ extension ProviderStartError {
             code = .badConfiguration
         case .tls:
             code = .tls
-        case .session(_, let msChapError):
+        case .session(_, let msChapError, let stage):
             // `PacketTunnelProvider.runSession` は `SSTPSessionFailure.msChapError` を
             // ここへ運ぶ。691（MS-CHAPv2 の認証拒否）だけを専用 code に上げる。
             // ★ 診断文字列（160 字で切られる）は見ない。691 以外・番号なしは汎用 code（fail-closed）。
             code = msChapError == 691 ? .authenticationRejected : .session
+            // ★ 実機で「どこで止まったか」をアプリが示せるよう、段の名前（固定の列挙値）と
+            //   MS-CHAPv2 の番号だけを載せる。診断文字列は載せない（host 等が入りうる）。
+            if let stage { userInfo["stage"] = stage.rawValue }
+            if let msChapError { userInfo["msChapError"] = msChapError }
         case .credentialUnavailable(let lane, let detail):
             code = .credentialUnavailable
             // lane/detail は `CredentialStrategy.rawValue` や

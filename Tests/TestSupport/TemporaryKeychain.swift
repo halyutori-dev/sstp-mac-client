@@ -9,6 +9,7 @@
 //   `Package.swift` は warnings-as-errors ではないので、ビルドは通る。
 //   これが将来 API 撤去で消えたら、L1 (`swift test`) が赤になって知らせる。
 
+#if os(macOS)
 import Foundation
 import Security
 
@@ -18,12 +19,12 @@ enum TemporaryKeychainError: Error {
 
 /// テストごとに使い捨てる、ファイル型の一時キーチェーン。
 /// `XCTestCase.tearDown` から必ず `remove()` を呼ぶこと。
-final class TemporaryKeychain {
+public final class TemporaryKeychain {
 
-    let keychain: SecKeychain
+    public let keychain: SecKeychain
     private let directory: URL
 
-    init() throws {
+    public init() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("sstp-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -53,8 +54,9 @@ final class TemporaryKeychain {
     }
 
     /// テストの `tearDown` で必ず呼ぶ。二重呼び出しは安全（失敗しても無視する）。
-    func remove() {
+    public func remove() {
         SecKeychainDelete(keychain)
         try? FileManager.default.removeItem(at: directory)
     }
 }
+#endif

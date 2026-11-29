@@ -12,27 +12,92 @@ import SSTPCore
 // @preconcurrency で警告へ落とす。
 @preconcurrency import Security
 
-/// キーチェーン項目の scope。production か、テスト専用の一時キーチェーンか。
+/// キーチェーン項目の scope。Data Protection Keychain（本番）か、テスト専用の一時キーチェーンか。
+///
+/// ★ SDK 化（iOS 対応）: 一時キーチェーン（`SecKeychain`）は macOS にしか無いので、
+///   `keychain` と、それを受ける初期化子は `#if os(macOS)` の内側に置く。
+///   iOS で使える初期化子は Data Protection Keychain 専用の `init(accessGroup:service:)` だけ。
+/// ★ `service` はホストアプリから注入する（SDK に識別子を埋め込まない）。従来の
+///   macOS 用初期化子と `.production` は既存項目を読み続けるため従来の service のまま。
 public struct KeychainScope: Sendable {
+    #if os(macOS)
     /// nil = 既定の検索リスト（production）。テストは一時キーチェーンを渡す。
     public var keychain: SecKeychain?
+    #endif
     /// production は AppGroup.identifier。一時キーチェーンでは nil（F2）。
     public var accessGroup: String?
+    /// 項目の `kSecAttrService`。
+    public var service: String
 
-    public init(keychain: SecKeychain?, accessGroup: String?) {
+    #if os(macOS)
+    public init(keychain: SecKeychain?, accessGroup: String?,
+                service: String = KeychainCredentialStore.service) {
         self.keychain = keychain
         self.accessGroup = accessGroup
+        self.service = service
+    }
+    #endif
+
+    /// Data Protection Keychain の scope（全プラットフォーム）。値の検証は呼び出し側の責任で、
+    /// 外部入力から作るときは `init?(validatingAccessGroup:service:)` を使う。
+    public init(accessGroup: String, service: String) {
+        #if os(macOS)
+        self.keychain = nil
+        #endif
+        self.accessGroup = accessGroup
+        self.service = service
     }
 
-    /// アプリと appex が実際に使う scope。テストはこれを**一切使わない**。
-    public static let production = KeychainScope(keychain: nil, accessGroup: AppGroup.identifier)
+    /// 空・空白だけの識別子を拒否する。空の access group は「既定の検索」へ広がるため。
+    public init?(validatingAccessGroup accessGroup: String, service: String) {
+        guard !accessGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !service.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        self.init(accessGroup: accessGroup, service: service)
+    }
+
+    /// Info.plist のキー（アプリと appex が同じ名前を使う）。値はビルド設定から展開する。
+    public static let infoAccessGroupKey = "SSTPKeychainAccessGroup"
+    public static let infoServiceKey = "SSTPKeychainService"
+
+    /// 署名済みバンドルの Info.plist から作る。欠損・空・型違い・未展開の `$(…)` は nil（fail-closed）。
+    /// ★ provider を継承させずに識別子を渡すための経路（継承は async 版の override で
+    ///   lifecycle を迂回できるため採らない。監査 round 2）。
+    public init?(infoDictionary: [String: Any]?) {
+        guard let group = infoDictionary?[Self.infoAccessGroupKey] as? String,
+              let service = infoDictionary?[Self.infoServiceKey] as? String,
+              !group.contains("$("), !service.contains("$(") else { return nil }
+        self.init(validatingAccessGroup: group, service: service)
+    }
+
+    /// provider の scope の決め方。両キーとも**無い**ときだけ `legacy`（macOS の既存配布物の値）へ倒す。
+    /// 片方だけ・空・型違い・未展開の値は誤設定なので nil（接続しない）。
+    public static func forProvider(infoDictionary: [String: Any]?, legacy: KeychainScope?) -> KeychainScope? {
+        let info = infoDictionary ?? [:]
+        if info[infoAccessGroupKey] == nil, info[infoServiceKey] == nil { return legacy }
+        return KeychainScope(infoDictionary: info)
+    }
+
+    /// 既存の macOS アプリと appex が実際に使う scope。テストはこれを**一切使わない**。
+    public static let production = KeychainScope(accessGroup: AppGroup.identifier,
+                                                 service: KeychainCredentialStore.service)
+
+    /// 一時キーチェーン（macOS のテスト専用）を指しているか。iOS では常に false。
+    var usesTemporaryKeychain: Bool {
+        #if os(macOS)
+        return keychain != nil
+        #else
+        return false
+        #endif
+    }
 
     /// Production never falls back to the legacy file keychain. Explicit temporary
     /// keychains remain available solely for isolated, unsigned unit tests.
     var queryAttributes: [String: Any] {
+        #if os(macOS)
         if let keychain {
             return [kSecMatchSearchList as String: [keychain] as CFArray]
         }
+        #endif
         var attributes: [String: Any] = [
             kSecUseDataProtectionKeychain as String: true,
             kSecAttrSynchronizable as String: false,
@@ -51,6 +116,20 @@ public enum KeychainCredentialError: Error, Equatable {
     /// `delete` が `SecItemDelete` を呼んだ後、再確認したら項目がまだ残っていた
     /// （Codex 第三者監査 round 2 指摘 2）。
     case notDeleted
+}
+
+extension KeychainCredentialError {
+    /// ログ・画面に出してよい短い記述。**値（username・秘密・パス）は含まない**（case 名か OSStatus だけ）。
+    public var caseName: String {
+        switch self {
+        case .notFound: return "notFound"
+        case .empty: return "empty"
+        case .usernameMismatch: return "usernameMismatch"
+        case .status(let status, let operation): return "status(\(status),\(operation))"
+        case .noPersistentReference: return "noPersistentReference"
+        case .notDeleted: return "notDeleted"
+        }
+    }
 }
 
 public enum KeychainCredentialStore {
@@ -85,7 +164,7 @@ public enum KeychainCredentialStore {
     static func matchQuery(profileID: UUID, scope: KeychainScope) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: scope.service,
             kSecAttrAccount as String: profileID.uuidString,
         ]
         // 検索リスト（一時キーチェーン）と本番の Data Protection / 同期フラグ / access group は
@@ -138,7 +217,7 @@ public enum KeychainCredentialStore {
         case errSecItemNotFound:
             var add: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: service,
+                kSecAttrService as String: scope.service,
                 kSecAttrAccount as String: profileID.uuidString,
                 kSecAttrGeneric as String: CredentialPayload.marker,
                 kSecAttrLabel as String: "SSTP Client credential",
@@ -147,12 +226,17 @@ public enum KeychainCredentialStore {
             if let accessGroup = scope.accessGroup {
                 add[kSecAttrAccessGroup as String] = accessGroup
             }
+            #if os(macOS)
             if let keychain = scope.keychain {
                 add[kSecUseKeychain as String] = keychain
             } else {
                 add.merge(scope.queryAttributes) { _, scoped in scoped }
                 add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             }
+            #else
+            add.merge(scope.queryAttributes) { _, scoped in scoped }
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            #endif
             let status = SecItemAdd(add as CFDictionary, nil)
             guard status == errSecSuccess else {
                 throw KeychainCredentialError.status(status, operation: "SecItemAdd")
@@ -231,14 +315,14 @@ public enum KeychainCredentialStore {
             kSecValuePersistentRef as String: reference,
             kSecReturnAttributes as String: true,
         ]
-        if scope.keychain != nil {
+        if scope.usesTemporaryKeychain {
             attributeQuery[kSecReturnRef as String] = true
         }
         attributeQuery.merge(scope.queryAttributes) { _, scoped in scoped }
         // Persistent-reference queries must not carry a synchronizable filter.
         // The item is created non-synchronizable; its reference identifies it.
         attributeQuery.removeValue(forKey: kSecAttrSynchronizable as String)
-        if scope.keychain == nil {
+        if !scope.usesTemporaryKeychain {
             attributeQuery.removeValue(forKey: kSecClass as String)
             attributeQuery.removeValue(forKey: kSecAttrAccessGroup as String)
             attributeQuery[kSecReturnPersistentRef as String] = true
@@ -251,7 +335,7 @@ public enum KeychainCredentialStore {
         ]
         dataQuery.merge(scope.queryAttributes) { _, scoped in scoped }
         dataQuery.removeValue(forKey: kSecAttrSynchronizable as String)
-        if scope.keychain == nil {
+        if !scope.usesTemporaryKeychain {
             dataQuery.removeValue(forKey: kSecClass as String)
             dataQuery.removeValue(forKey: kSecAttrAccessGroup as String)
         }
@@ -289,12 +373,12 @@ public enum KeychainCredentialStore {
         guard let attrs = attributeOut as? [String: Any] else {
             throw KeychainCredentialError.notFound
         }
-        guard attrs[kSecAttrService as String] as? String == service,
+        guard attrs[kSecAttrService as String] as? String == scope.service,
               let account = attrs[kSecAttrAccount as String] as? String,
               UUID(uuidString: account) != nil else {
             throw KeychainCredentialError.notFound
         }
-        if scope.keychain == nil {
+        if !scope.usesTemporaryKeychain {
             guard attrs[kSecValuePersistentRef as String] as? Data == persistentReference else {
                 throw KeychainCredentialError.status(errSecDecode, operation: "referenceIdentity")
             }
@@ -303,6 +387,7 @@ public enum KeychainCredentialStore {
             }
         }
 
+        #if os(macOS)
         if let expectedKeychain = scope.keychain {
             // `as? SecKeychainItem` は CoreFoundation ブリッジ型では「常に成功する」
             // 判定になり Swift コンパイラがエラーにする。だから実行時の CFTypeID を
@@ -325,6 +410,7 @@ public enum KeychainCredentialStore {
                 throw KeychainCredentialError.notFound
             }
         }
+        #endif
 
         let foundGeneric = attrs[kSecAttrGeneric as String] as? Data ?? Data()
         let expected = Data((expectedUsername ?? "").utf8)

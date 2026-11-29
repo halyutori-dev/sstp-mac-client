@@ -1,12 +1,10 @@
 // PacketTunnelProvider.swift — W3-2 の前半。**実サーバへ SSTP セッションを張り、
 // サーバが払い出したアドレスと DNS を utun に適用する。**
 //
-// ★ 経路の広さは構成の `routes`（`RoutePlan.Mode`: none / vpn-subnet / all）で決まる。
-//   既定は `vpn-subnet`（VPN 内部レンジだけ）で、経路が 1 本も入らないのは
-//   `none` のとき（と、払い出しアドレスから範囲を作れないとき）だけ。その場合は
-//   この Mac の通信は 1 バイトもトンネルに入らず、utun は生えてアドレスも付くが誰も使わない。
-//   「トンネルが上がった」と「通信がトンネルを通る」を分けて到達させるための設計で、
-//   経路を入れる処理は `handle(_:…)` の `RoutePlan.Mode` の switch にある。
+// ★ 経路の広さは構成の `routes`（`RoutePlan.Mode`: none / vpn-subnet / all、または SDK の
+//   custom = 宛先 CIDR + Split DNS）で決まる。導出は SSTPCore の `TunnelNetworkPlan` に 1 つだけあり、
+//   ここ（`handle(_:…)`）は結果を NE の型へ写すだけ。既定は `vpn-subnet`（VPN 内部レンジだけ）。
+//   経路が 1 本も入らないのは `none` のとき（と、払い出しアドレスから範囲を作れないとき）だけ。
 //
 // ★ 完了条件は「startTunnel が成功した」ではなく:
 //     1. 拡張の中で TLS が張れ、SSTP の CALL_CONNECT_ACK を受けた
@@ -33,7 +31,8 @@ final class ProviderLifecycleContext: @unchecked Sendable {
     let startedAt: ContinuousClock.Instant
     let outboundIPv4 = IPv4PacketQueue(capacity: 512)
     var heartbeat: DispatchSourceTimer?
-    var routesMode: String?
+    /// 経路と DNS の出所。startTunnel の冒頭で構成から決め、IPCP 後に `TunnelNetworkPlan.make` へ渡す。
+    var networkSource: TunnelNetworkPlan.Source = .mode(.vpnSubnet)
     var readBatches = 0
     var sessionTask: Task<Void, Never>?
     var transport: NWTLSTransport?
@@ -169,8 +168,25 @@ final class ProviderLifecycleState: @unchecked Sendable {
 //
 // ★ `public` の理由: 2 つの入口ターゲット（`SSTPTunnelSysex` / `SSTPTunnelAppex`）が
 //   別モジュールから `PacketTunnelProvider.self` を参照してリンクの錨にする。
+// ★ `final` の理由（SDK 化）: ホストアプリの appex には継承させず、このクラスをそのまま
+//   principal class にする。Swift の async 版（`startTunnel(options:) async` など）を override
+//   すると ObjC の実装が差し替わり、lifecycle と資格情報の検査を迂回できるため（監査で実測）。
+//   識別子は appex の署名済み Info.plist から読む（`ProviderSDKPinTests` が固定）。
 @objc(SSTPPacketTunnelProvider)
 public final class PacketTunnelProvider: NEPacketTunnelProvider {
+
+    /// keychain-reference lane が `passwordReference` を解決する scope。
+    /// appex の Info.plist（`SSTPKeychainAccessGroup` / `SSTPKeychainService`）から読む。
+    /// 両キーとも無いとき: macOS の既存配布物だけは従来の値へ倒す。他の OS では nil（接続しない）。
+    /// 片方だけ・空・未展開などの誤設定は、どの OS でも nil。
+    private var keychainScope: KeychainScope? {
+        #if os(macOS)
+        let legacy: KeychainScope? = .production
+        #else
+        let legacy: KeychainScope? = nil
+        #endif
+        return KeychainScope.forProvider(infoDictionary: Bundle.main.infoDictionary, legacy: legacy)
+    }
 
     private static let log = Logger(subsystem: "com.ratrun.sstpclient.tunnel",
                                     category: "provider")
@@ -182,15 +198,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// （case 名か OSStatus だけ）。`KeychainCredentialError` 以外は想定しないが、
     /// 未知の error 型が来ても secret を露出しない形で `"unknown"` に落とす。
     private static func keychainFailureDescription(_ error: Error) -> String {
-        guard let e = error as? KeychainCredentialError else { return "unknown" }
-        switch e {
-        case .notFound: return "notFound"
-        case .empty: return "empty"
-        case .usernameMismatch: return "usernameMismatch"
-        case .status(let status, let operation): return "status(\(status),\(operation))"
-        case .noPersistentReference: return "noPersistentReference"
-        case .notDeleted: return "notDeleted"
-        }
+        (error as? KeychainCredentialError)?.caseName ?? "unknown"
     }
 
     // MARK: - startTunnel
@@ -222,7 +230,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         // ★ 受理する方式は MS-CHAPv2 だけ。構成に別の値が入っていても
         //   PAP へ落ちる経路は存在しない（型から消してある）。
         let auth: RequestedAuthMethod = .msChapV2
-        context.routesMode = (conf["routes"] as? String) ?? RoutePlan.Mode.vpnSubnet.rawValue
+        // ★ 経路と DNS の構成は**接続前に**検証する（custom の誤りを認証後に知らない）。
+        do {
+            context.networkSource = try TunnelNetworkPlan.source(for: conf)
+        } catch {
+            return settle(completionHandler, generation: generation,
+                          ProviderStartError.badConfiguration("経路の構成が不正: \(error)"))
+        }
 
         let resolution = CredentialStrategy.resolve(configuration: conf)
         let strategy = resolution.strategy
@@ -248,6 +262,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard proto.passwordReference != nil else {
                 return settle(completionHandler, generation: generation,
                               ProviderStartError.badConfiguration("passwordReference が無い"))
+            }
+            // scope（appex の Info.plist）が無ければ、サーバへ接続する前に止める。
+            guard keychainScope != nil else {
+                return settle(completionHandler, generation: generation,
+                              ProviderStartError.credentialUnavailable(lane: strategy.rawValue,
+                                                                        detail: "noKeychainScope"))
             }
         }
 
@@ -374,12 +394,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             // ★ ログは lane 名を必ず含める。「経路 X を通った」ことは副作用の
             //   不在ではなく記録に残る経路識別子で確かめる（監査ガイドの教訓）。
             //   秘密・username は 1 バイトも log に出さない。
-            if let ref = passwordReference {
+            if let ref = passwordReference, let keychainScope {
                 do {
                     var (foundUsername, secret) = try KeychainCredentialStore.resolve(
                         persistentReference: ref,
                         expectedUsername: nil,
-                        scope: .production)
+                        scope: keychainScope)
                     // ★ Array は copy-on-write なので、値渡しの配列を呼び出し側の
                     //   defer でゼロ消去しても「複製」を消すだけで本物の秘密は消せない
                     //   （self-audit 指摘）。InMemoryCredential の唯一の初期化子は
@@ -397,8 +417,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             } else {
                 // startTunnel の guard がここへ来る前に拒否しているはずだが、
                 // 防御的に同じ lane 識別子でログを残す。
-                credentialFailureDetail = "noPersistentReference"
-                Self.log.error("credential lane=keychain-reference status=noPersistentReference")
+                credentialFailureDetail = passwordReference == nil ? "noPersistentReference" : "noKeychainScope"
+                Self.log.error("credential lane=keychain-reference status=\(credentialFailureDetail, privacy: .public)")
             }
         }
         // ★ 経路間のフォールバックはしない（実測に基づく判断）。
@@ -500,7 +520,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             //   失敗理由の行は `settleAndCancel` が 1 回だけ出す（計画 C C14）。
             settleAndCancel(completionHandler, generation: generation, context: context,
                             error: ProviderStartError.session(
-                                text, msChapError: (error as? SSTPSessionFailure)?.msChapError),
+                                text, msChapError: (error as? SSTPSessionFailure)?.msChapError,
+                                stage: (error as? SSTPSessionFailure)?.stage),
                             cancellationError: error)
         }
     }
@@ -519,55 +540,28 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: address)
         let ipv4 = NEIPv4Settings(addresses: [address], subnetMasks: ["255.255.255.255"])
 
-        // ★ 経路の広さは構成で決める。**既定は VPN 内部レンジだけ**。
-        //
-        //   `all`（0.0.0.0/0）にした瞬間に、この Mac の全通信がトンネルへ吸われる。
-        //   データプレーンに不具合があればネットワークが丸ごと死ぬので、既定にしない。
-        //   `vpn-subnet` なら、通常の通信は en0 のまま・トンネル内の宛先だけが
-        //   トンネルを通るので、**データプレーンを壊さずに検証できる**。
-        //
-        //   /16 を採るのは、SoftEther の SecureNAT が払い出すアドレス
-        //   （例 10.255.0.16）と内部 DNS（例 10.255.170.254）が同じ /16 に載るため。
-        //   /24 だと DNS に届かず「データプレーンが動かない」と誤診する。
-        //
-        // ★ 範囲の導出は `RoutePlan`（SSTPCore）に 1 つだけ置く。ここに手書きで
-        //   書き戻すと、**画面に出る範囲と実際に入る経路が食い違う**（利用者はその差を
-        //   確かめられない）。ソース走査の pin がこの委譲を固定している。
-        let mode = RoutePlan.Mode.resolve(context.routesMode)
-        switch mode {
-        case .none:
-            ipv4.includedRoutes = []
-        case .all:
-            ipv4.includedRoutes = [NEIPv4Route.default()]
-        case .vpnSubnet:
-            if let subnet = RoutePlan.subnet(forAssignedAddress: address) {
-                ipv4.includedRoutes = [NEIPv4Route(destinationAddress: subnet.network,
-                                                   subnetMask: subnet.mask)]
-            } else {
-                ipv4.includedRoutes = []
-            }
+        // ★ 経路と DNS の導出は `TunnelNetworkPlan`（SSTPCore の純関数）に 1 つだけ置く。
+        //   既存 3 モードの規則（all は全ドメインの DNS、vpn-subnet は /16 で DNS を奪わない、
+        //   none は何も入れない）と custom（宛先 CIDR + Split DNS）はそちらのテストが固定する。
+        //   ここに手書きで書き戻すと、画面・構成と実際の経路が食い違う。
+        let plan: TunnelNetworkPlan
+        do {
+            plan = try TunnelNetworkPlan.make(source: context.networkSource,
+                                              assignedAddress: address, offeredDNS: dns)
+        } catch {
+            settleAndCancel(completionHandler, generation: generation, context: context,
+                            error: ProviderStartError.badConfiguration("経路の導出に失敗: \(error)"))
+            return
         }
-        ipv4.excludedRoutes = []
+        ipv4.includedRoutes = plan.included.map(Self.neRoute)
+        ipv4.excludedRoutes = plan.excluded.map(Self.neRoute)
         settings.ipv4Settings = ipv4
         settings.mtu = NSNumber(value: 1400)
-        // ★ DNS は**経路の広さと連動させる**。実測で両方向の失敗を踏んだ。
-        //
-        //   誤り 1: `matchDomains = [""]` を「何にも一致しない」つもりで書いた。
-        //     **空文字はすべてのドメインに一致する**（= 全 DNS をトンネルへ送る）が正解。
-        //     データプレーンが無い段でこれをやったので、接続中の名前解決が劣化した。
-        //
-        //   誤り 2: それを受けて「DNS は設定しない」に振り切った。すると
-        //     `routes=all` のときに壊れる — 既定経路が utun へ移ると LAN のリゾルバ
-        //     (例 192.168.8.1) に届かなくなる。実測: `ping 8.8.8.8` は 3/3 通るのに
-        //     `curl https://api.ipify.org` は空（名前解決だけが落ちていた）。
-        //
-        //   ⇒ 正しい対応:
-        //     * routes=all        … トンネルの DNS を**使う**（matchDomains=[""] で全ドメイン）
-        //     * routes=vpn-subnet … 設定しない（LAN のリゾルバは生きているので奪わない）
-        //     * routes=none       … 設定しない
-        if mode == .all, !dns.isEmpty {
-            let resolver = NEDNSSettings(servers: dns)
-            resolver.matchDomains = [""]   // 空文字 = 全ドメインに一致
+        if let planned = plan.dns {
+            let resolver = NEDNSSettings(servers: planned.servers)
+            resolver.matchDomains = planned.matchDomains
+            // custom の Split DNS は検索ドメインに足さない（短い名前を社内 DNS へ送らない）。
+            if planned.matchDomains != [""] { resolver.matchDomainsNoSearch = true }
             settings.dnsSettings = resolver
         }
 
@@ -598,8 +592,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     Self.log.notice("""
                         utun settings applied addr=\(address, privacy: .public) \
                         offered_dns=\(dns.joined(separator: ","), privacy: .public) \
-                        routes=\(routeText, privacy: .public) mode=\(mode.rawValue, privacy: .public) \
-                        dns=\(settings.dnsSettings == nil ? "not-applied" : "applied-all-domains", privacy: .public)
+                        routes=\(routeText, privacy: .public) mode=\(plan.label, privacy: .public) \
+                        dns=\(plan.dns.map { $0.matchDomains == [""] ? "applied-all-domains" : "applied-split(\($0.matchDomains.count))" } ?? "not-applied", privacy: .public)
                         """)
                     // ★ 経路が入ってから読み取りを始める。先に始めても届く先が無い。
                     self.startPacketFlowReadLoop(generation: generation, context: context)
@@ -622,6 +616,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
         }
+    }
+
+    /// `TunnelNetworkPlan.Route` を NE の型へ写す（既定経路は NE の既定値を使う）。
+    private static func neRoute(_ route: TunnelNetworkPlan.Route) -> NEIPv4Route {
+        route.isDefault ? NEIPv4Route.default()
+            : NEIPv4Route(destinationAddress: route.network, subnetMask: route.mask)
     }
 
     /// utun から出てくるパケットを読み、トンネルへ送るキューに積む。
@@ -816,7 +816,8 @@ enum ProviderStartError: Error, CustomStringConvertible {
     case badConfiguration(String)
     case tls(String)
     /// `msChapError` は `SSTPSessionFailure.msChapError`（691 の判定は文字列でなくこれで行う）。
-    case session(String, msChapError: Int?)
+    /// `stage` は止まった段（固定の列挙値）。アプリへは段の名前だけを渡す。
+    case session(String, msChapError: Int?, stage: SSTPSessionStage? = nil)
     case sessionEnded
     case diagnosticOnly(String)
     /// 資格情報を（サーバへ問い合わせる前に）取得できなかった。
@@ -828,7 +829,7 @@ enum ProviderStartError: Error, CustomStringConvertible {
         switch self {
         case .badConfiguration(let s): return "構成が不正: \(s)"
         case .tls(let s): return "TLS: \(s)"
-        case .session(let s, _): return "セッション: \(s)"
+        case .session(let s, _, _): return "セッション: \(s)"
         case .sessionEnded: return "セッションが終了した（相手が切断）"
         case .diagnosticOnly(let s): return "診断モード: \(s)"
         case .credentialUnavailable(let lane, let detail):

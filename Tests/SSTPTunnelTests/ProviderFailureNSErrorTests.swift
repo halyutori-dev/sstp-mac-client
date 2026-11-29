@@ -133,6 +133,28 @@ final class ProviderFailureNSErrorTests: XCTestCase {
         XCTAssertEqual(error.code, ProviderFailureCode.session.rawValue)
     }
 
+    // MARK: - 段の名前（SDK: 実機で「どこで止まったか」をアプリが示せるように）
+
+    /// セッション失敗は、止まった**段の名前**（固定の列挙値）と MS-CHAPv2 の番号だけを
+    /// userInfo に載せる。診断文字列（reason）は載せない（host 等が入りうる）。
+    func testSessionFailureCarriesOnlyTheStageNameAndMSCHAPNumber() {
+        let failure = SSTPSessionFailure(stage: .auth, reason: "serverReportedError host=leak.example.internal",
+                                         msChapError: 649)
+        let error = ProviderStartError.session(SSTPLadder.failureLine(failure), msChapError: 649,
+                                               stage: failure.stage).asNSError()
+        XCTAssertEqual(error.code, ProviderFailureCode.session.rawValue)
+        XCTAssertEqual(error.userInfo["stage"] as? String, "auth")
+        XCTAssertEqual(error.userInfo["msChapError"] as? Int, 649)
+        XCTAssertFalse(error.userInfo.values.contains { "\($0)".contains("leak.example.internal") })
+        XCTAssertEqual(Set(error.userInfo.keys), [NSLocalizedDescriptionKey, "stage", "msChapError"])
+    }
+
+    func testSessionFailureWithoutAStageCarriesNoStageKey() {
+        let error = ProviderStartError.session("x", msChapError: nil).asNSError()
+        XCTAssertNil(error.userInfo["stage"])
+        XCTAssertNil(error.userInfo["msChapError"])
+    }
+
     // MARK: - 定型文であること（associated value を丸ごと出さない）
 
     func testLocalizedDescriptionsNeverEmbedTheRawAssociatedString() {

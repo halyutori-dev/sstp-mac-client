@@ -290,7 +290,7 @@ if strategy == .keychainReference {
 | L3 署名済みセルフテスト | 署名済み .app の `SSTPApp --keychain-selftest` | production scope で store → 参照解決 → 削除の往復が組み上がったバイナリで動くこと。**属性に group が入る検査は F12 によりファイル型キーチェーンでは成立しない**（adhoc/devid とも `SKIPPED` exit 3 を期待値にする。dev/appstore は観測して記録し、exit 1（実失敗）だけを止める） | appex 側から読めるか（U2）、access group の意味論 |
 | L4 実機 | §5 の手順（利用者ゲート） | appex が `passwordReference` を解決して `AUTH ok`。別 OS ユーザーから読めない | — |
 
-L1 の一時キーチェーン helper は `Tests/SSTPKeychainTests/Support/TemporaryKeychain.swift` に置く:
+L1 の一時キーチェーン helper は `Tests/TestSupport/TemporaryKeychain.swift` に置く:
 `SecKeychainCreate(path, pwLen, pw, false, nil, &kc)` → `SecKeychainUnlock` → 使用 → `SecKeychainDelete`。
 `XCTestCase.tearDown` で必ず削除。パスは `FileManager.default.temporaryDirectory/sstp-tests-<UUID>/t.keychain-db`。
 `SecKeychainCreate` は deprecated 警告が出るが、`Package.swift` は warnings-as-errors ではない。消えたら L1 が赤で知らせる。

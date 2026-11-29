@@ -3,7 +3,10 @@ import PackageDescription
 
 let package = Package(
     name: "SSTPClient",
-    platforms: [.macOS(.v14)],
+    // iOS: SDK のライブラリ（SSTPCore / SSTPKeychain / SSTPTunnelKit / SSTPKit）だけが対象。
+    // `scripts/test-ios-build.sh` が generic iOS でのビルドを門にする。macOS 専用の
+    // 実行ファイル（SSTPApp・sysex・sstpctl・sstpcred）は iOS 向けにはビルドしない。
+    platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         // プロトコルコア。NetworkExtension を import しない（W1-1 の pin で強制）。
         .library(name: "SSTPCore", type: .static, targets: ["SSTPCore"]),
@@ -14,6 +17,12 @@ let package = Package(
         // NetworkExtension / AppKit は import しない。SSTPCore が Keychain を
         // 呼ばない不変条件（DevHarnessPinTests）を守るための分離（計画 A §2.5）。
         .library(name: "SSTPKeychain", type: .static, targets: ["SSTPKeychain"]),
+        // SDK: packet tunnel provider 本体（`public final class PacketTunnelProvider`、
+        // ObjC 名 `SSTPPacketTunnelProvider`）。ホストアプリの appex（Xcode のターゲット）が
+        // 継承せずに principal class として使い、keychain の scope は appex の Info.plist で渡す。
+        .library(name: "SSTPTunnelKit", type: .static, targets: ["SSTPTunnelKit"]),
+        // SDK: アプリ開発者向けの接続管理 API（構成・資格情報・接続・状態）。
+        .library(name: "SSTPKit", type: .static, targets: ["SSTPKit"]),
         // 開発専用の CLI ハーネス。製品バンドルには入れない（W3-1 の pin で強制）。
         .executable(name: "sstpctl", targets: ["sstpctl"]),
         // System キーチェーンに拡張用の資格情報を置く管理ツール。root で実行する。
@@ -35,6 +44,9 @@ let package = Package(
     targets: [
         .target(name: "SSTPCore", swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "SSTPUI", dependencies: ["SSTPCore"],
+                swiftSettings: [.swiftLanguageMode(.v6)]),
+        // SDK のアプリ向け API。NetworkExtension（NETunnelProviderManager）を import する。
+        .target(name: "SSTPKit", dependencies: ["SSTPCore", "SSTPKeychain"],
                 swiftSettings: [.swiftLanguageMode(.v6)]),
         // Security のみ import。NetworkExtension / AppKit は import しない。
         // SSTPCore が Keychain を呼ばない不変条件（DevHarnessPinTests）を守るための
@@ -101,7 +113,12 @@ let package = Package(
                     swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "SSTPUITests", dependencies: ["SSTPUI", "SSTPCore", "SSTPApp"],
                     swiftSettings: [.swiftLanguageMode(.v6)]),
-        .testTarget(name: "SSTPKeychainTests", dependencies: ["SSTPKeychain", "SSTPCore"],
+        // テスト専用の一時キーチェーン（macOS のみ）。製品からは依存しない。
+        .target(name: "SSTPTestSupport", path: "Tests/TestSupport",
+                swiftSettings: [.swiftLanguageMode(.v6)]),
+        .testTarget(name: "SSTPKitTests", dependencies: ["SSTPKit", "SSTPCore", "SSTPKeychain", "SSTPTestSupport"],
+                    swiftSettings: [.swiftLanguageMode(.v6)]),
+        .testTarget(name: "SSTPKeychainTests", dependencies: ["SSTPKeychain", "SSTPCore", "SSTPTestSupport"],
                     swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "SSTPTunnelTests", dependencies: ["SSTPTunnelKit"],
                     swiftSettings: [.swiftLanguageMode(.v5)]),
