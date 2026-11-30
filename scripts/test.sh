@@ -24,6 +24,11 @@ RC=$?
 bash scripts/test-sstpcred-warning.sh
 RC=$?
 [ $RC -eq 0 ] || { echo "FAIL: sstpcred warning test が非 0 終了 (rc=$RC)"; exit 1; }
+# 環境変数で走る macOS アプリの自動試験（scripts/app-e2e.sh）の判定と後始末。
+# 道具はすべて偽物に差し替える（VPN にもキーチェーンにも触れない）。
+bash scripts/test-app-e2e.sh
+RC=$?
+[ $RC -eq 0 ] || { echo "FAIL: app-e2e test が非 0 終了 (rc=$RC)"; exit 1; }
 # M1 測定スクリプトの判定表（root 不要・キーチェーンに触らない）。
 # 「非 root が読めなかった」を無条件に DENIED と読み替えない性質を固定する。
 bash scripts/measure-m1-keychain-acl.sh --self-check

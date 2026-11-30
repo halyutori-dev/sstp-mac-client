@@ -41,6 +41,39 @@ scripts/test.sh
 scripts/local-e2e.sh
 ```
 
+## 自動試験（インストール済みのアプリ、環境変数で実行）
+
+`scripts/app-e2e.sh` が、アプリの VPN 構成を OS の道具（`scutil --nc`）で起動・停止し、トンネル内の DNS、経路、拡張のログを確かめます。出荷版の拡張そのものを試します（probe ビルドの拡張は有効化できないため）。
+
+前提として、初回だけ次を手で行います。
+
+1. アプリを `/Applications` に置いて起動する。
+2. 経路が「VPN 内部」の接続先を保存し、1 回接続する。
+   - 「すべて」だと T-04b が、「なし」だと T-04a が必ず FAIL になります。
+   - 拡張の承認と VPN 構成の追加はここで求められます。
+   - appex 版はパスワードもアプリで保存します。
+3. アプリを終了する（アプリ側の自動再接続が試験と干渉するため）。
+4. パスワードを login キーチェーンに入れる。
+
+```bash
+security add-generic-password -s sstp-test -a test -w
+```
+
+```bash
+SSTP_TEST_PACKAGING=sysex SSTP_TEST_HOST=xxx.vpnazure.net SSTP_TEST_USER=test SSTP_TEST_KEYCHAIN_SERVICE=sstp-test SSTP_TEST_DNS_SERVER=10.255.170.254 scripts/app-e2e.sh
+```
+
+- **対象**: T-01、T-02、T-03、T-04a、T-04b、T-07、T-16、T-20。
+- **T-16・T-20・T-07 の範囲**: 確かめるのは拡張と OS だけです。アプリは終了させているので、アプリ側の再接続や状態観測は対象外です。
+- **sysex（Developer ID 版）**:
+  - root 専用ファイルへのパスワードの書き込みに `sudo sstpcred` を使います。最初に sudo のパスワードを求められ、試験中は期限を延長し続けます。
+  - T-07 では誤ったパスワードを一時的に入れ、終了時（中断時を含む）に正しい値へ戻します。戻せなかった場合は `RESTORE-FAILED` を出して終了コード 1 で終わります。
+- **appex（App Store 版）**: パスワードはアプリのキーチェーンにあり、スクリプトからは書けません。そのため T-01 と T-07 は SKIP です。
+- **SKIP になる項目**: T-04c、T-05、T-06 はアプリにその設定が無いので SKIP です。
+- **同じ名前の構成**: 両方の版を入れて「SSTP Client」の構成が 2 つある場合は始めません。試さない版の構成を削除してください。
+- **パスワードの渡し方**: パイプでだけ渡し、引数、環境変数、出力には出しません。
+- **終了コード**: 0 は FAIL なし、1 は FAIL あり、2 は前提不足で未実施です。
+
 ## ビルド
 
 ```bash
