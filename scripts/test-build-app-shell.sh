@@ -401,6 +401,36 @@ else
   FAILED=$((FAILED + 1))
 fi
 
+# ── 拡張の Info.plist の資格情報の場所（SSTPRootCredentialDirectories / SSTPKeychain*）──
+# ★ 拡張は資格情報の場所を自分の Info.plist から読み、無ければ接続しない。swift test も
+#   local-e2e も拡張の plist を読まないので、preflight の die が効くことをここで実際に走らせて確かめる。
+for LANE_CASE in sysex_dirs_missing appex_service_wrong; do
+  LANE_ROOT="$TMP_ROOT/gate-checkout-$LANE_CASE"
+  mkdir -p "$LANE_ROOT/scripts" "$LANE_ROOT/docs" "$LANE_ROOT/Resources" || exit 1
+  cp "$BUILD_APP" "$LANE_ROOT/scripts/build-app.sh" || exit 1
+  cp "$REPO/scripts/release-security-gate.sh" "$LANE_ROOT/scripts/release-security-gate.sh" || exit 1
+  cp "$GATE_ROOT/docs/security-measurements.md" "$LANE_ROOT/docs/security-measurements.md" || exit 1
+  cp -R "$REPO/Resources/." "$LANE_ROOT/Resources/" || exit 1
+done
+# 観測床: 実 plist には両方のキーがある（欠損・食い違いは下の書き換えだけが作る）。
+if plutil -extract SSTPRootCredentialDirectories json -o - "$REPO/Resources/SSTPTunnel/Info.plist" >/dev/null 2>&1 \
+   && [ "$(plutil -extract SSTPKeychainService raw -o - "$REPO/Resources/SSTPTunnelAppex/Info.plist" 2>/dev/null)" = "com.ratrun.sstpclient.vpn" ]; then
+  echo "PASS lane_keys baseline: 実 plist に資格情報の場所のキーがある"
+else
+  echo "FAIL lane_keys baseline: 実 plist に資格情報の場所のキーが無い"
+  FAILED=$((FAILED + 1))
+fi
+plutil -remove SSTPRootCredentialDirectories "$TMP_ROOT/gate-checkout-sysex_dirs_missing/Resources/SSTPTunnel/Info.plist" || exit 1
+expect_die sysex_dirs_missing 'SSTPRootCredentialDirectories = None' "$TMP_ROOT/gate-checkout-sysex_dirs_missing" \
+  SSTP_SIGN=adhoc SSTP_PROBES=0
+plutil -replace SSTPKeychainService -string "com.example.wrong.service" \
+  "$TMP_ROOT/gate-checkout-appex_service_wrong/Resources/SSTPTunnelAppex/Info.plist" || exit 1
+expect_die appex_service_wrong "SSTPKeychainService = 'com.example.wrong.service'" "$TMP_ROOT/gate-checkout-appex_service_wrong" \
+  SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=adhoc SSTP_PROBES=0
+# PYTHONOPTIMIZE でも検査が消えない（assert に頼らない）。
+expect_die sysex_dirs_missing_optimized 'SSTPRootCredentialDirectories = None' \
+  "$TMP_ROOT/gate-checkout-sysex_dirs_missing" PYTHONOPTIMIZE=1 SSTP_SIGN=adhoc SSTP_PROBES=0
+
 # ── M1 local-verification lane ───────────────────────────────────────────────
 # The explicit lane may continue past the unresolved gate for local
 # notarized verification, but leaves durable non-distributable evidence and

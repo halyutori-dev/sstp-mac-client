@@ -5,6 +5,7 @@ import PackageDescription
 //
 // ★ SSTP・PPP・認証・provider 本体・接続管理は SDK のもの（SSTPCore / SSTPKeychain /
 //   SSTPTunnelKit / SSTPKit）を使う。このパッケージが持つのは macOS 固有の部分だけ:
+//     * 製品の識別子（SSTPMacIdentity。SDK は持たない）
 //     * 画面（SSTPApp）と UI 状態モデル（SSTPUI）
 //     * provider の入口 2 本（sysex = Developer ID 配布、appex = App Store 配布）
 //     * 開発用 CLI（sstpctl）と root 専用の資格情報ツール（sstpcred）
@@ -33,6 +34,12 @@ let package = Package(
         .package(path: "../sstp-sdk"),
     ],
     targets: [
+        // macOS アプリの識別子（拡張の bundle ID・App Group・keychain の service・root 専用ファイルの候補）。
+        // 以前は SDK にあった。SDK は製品の識別子を持たない（拡張は Info.plist から読む）。
+        .target(name: "SSTPMacIdentity",
+                dependencies: [.product(name: "SSTPCore", package: "sstp-sdk"),
+                               .product(name: "SSTPKeychain", package: "sstp-sdk")],
+                swiftSettings: [.swiftLanguageMode(.v6)]),
         // UI 状態モデル。AppKit / SwiftUI を import しない（W4-1 の pin で強制）。
         .target(name: "SSTPUI",
                 dependencies: [.product(name: "SSTPCore", package: "sstp-sdk")],
@@ -40,13 +47,14 @@ let package = Package(
         .executableTarget(name: "sstpctl",
                           dependencies: [.product(name: "SSTPCore", package: "sstp-sdk")],
                           swiftSettings: [.swiftLanguageMode(.v6)]),
-        // ★ SSTPCore 依存の理由: 資格情報ファイルの候補パスと App Group の識別子を
-        //   **単一の正**（SSTPCore.CredentialFilePaths / AppGroup）から取るため。
+        // ★ SSTPMacIdentity 依存の理由: 資格情報ファイルの候補パスと App Group の識別子と keychain の
+        //   service を**単一の正**（SSTPMacIdentity。sysex の Info.plist も同じ値）から取るため。
         .executableTarget(name: "sstpcred",
-                          dependencies: [.product(name: "SSTPCore", package: "sstp-sdk")],
+                          dependencies: ["SSTPMacIdentity", .product(name: "SSTPCore", package: "sstp-sdk"),
+                                         .product(name: "SSTPKeychain", package: "sstp-sdk")],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "SSTPApp",
-                          dependencies: ["SSTPUI",
+                          dependencies: ["SSTPUI", "SSTPMacIdentity",
                                          .product(name: "SSTPCore", package: "sstp-sdk"),
                                          .product(name: "SSTPKeychain", package: "sstp-sdk"),
                                          .product(name: "SSTPKit", package: "sstp-sdk")],
@@ -72,7 +80,7 @@ let package = Package(
         .target(name: "MacTestSupport", path: "Tests/MacTestSupport",
                 swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "SSTPUITests",
-                    dependencies: ["SSTPUI", "SSTPApp", "MacTestSupport",
+                    dependencies: ["SSTPUI", "SSTPApp", "MacTestSupport", "SSTPMacIdentity",
                                    .product(name: "SSTPCore", package: "sstp-sdk"),
                                    .product(name: "SSTPKeychain", package: "sstp-sdk")],
                     swiftSettings: [.swiftLanguageMode(.v6)]),
@@ -80,7 +88,9 @@ let package = Package(
         // ソースを読んで固定する pin（以前は SDK の SSTPCoreTests にあった）。SDK のソースは
         // `SDKLocation` が探す（SSTP_SDK_ROOT → 隣の ../sstp-sdk → SwiftPM の checkout）。
         .testTarget(name: "SSTPMacPinTests",
-                    dependencies: ["MacTestSupport", .product(name: "SSTPCore", package: "sstp-sdk")],
+                    dependencies: ["MacTestSupport", "SSTPMacIdentity",
+                                   .product(name: "SSTPCore", package: "sstp-sdk"),
+                                   .product(name: "SSTPKeychain", package: "sstp-sdk")],
                     exclude: ["probe-type-names.txt"],
                     swiftSettings: [.swiftLanguageMode(.v6)]),
     ]

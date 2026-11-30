@@ -1,5 +1,6 @@
 import Foundation
 import SSTPCore
+import SSTPMacIdentity
 import SSTPKeychain
 
 /// UIと同じ資格情報アクセスを合成データで実行するための境界。

@@ -9,10 +9,11 @@ import Foundation
 import XCTest
 @testable import SSTPApp
 import SSTPCore
+import SSTPMacIdentity
 
 final class ProviderFailurePresentationTests: XCTestCase {
 
-    private static let ownDomain = ProviderFailureDomain.name
+    private static let ownDomain = ProviderFailureDomain.name(providerBundleIdentifier: TunnelBundle.identifier)
 
     // MARK: - 自 domain の各 code
 

@@ -15,6 +15,7 @@ import AppKit
 import Foundation
 @preconcurrency import NetworkExtension
 import SSTPCore
+import SSTPMacIdentity
 import SSTPKeychain
 import SSTPUI
 

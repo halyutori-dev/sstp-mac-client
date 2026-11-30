@@ -20,6 +20,12 @@
 	<string>37</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>SSTPRootCredentialDirectories</key>
+	<array>
+		<string>/var/root/Library/Group Containers/2U5G544JTD.com.ratrun.sstpclient</string>
+		<string>/Library/Application Support/com.ratrun.sstpclient</string>
+		<string>/var/db/com.ratrun.sstpclient</string>
+	</array>
 	<key>NSSystemExtensionUsageDescription</key>
 	<string>VPN 接続の経路を張るために、このネットワーク拡張が必要です。</string>
 	<key>NetworkExtension</key>

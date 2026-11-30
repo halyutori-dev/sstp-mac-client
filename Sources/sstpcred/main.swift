@@ -17,9 +17,11 @@
 import Foundation
 import Security
 import SSTPCore
+import SSTPKeychain
+import SSTPMacIdentity
 import Darwin
 
-let service = "com.ratrun.sstpclient.vpn"
+let service = KeychainCredentialStore.service   // SSTPMacIdentity（golden は MacIdentityPinTests）
 let systemKeychainPath = "/Library/Keychains/System.keychain"
 
 /* RootCredentialFileStore owns the file publish/read/remove implementation. */

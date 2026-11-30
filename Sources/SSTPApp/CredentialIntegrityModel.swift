@@ -15,6 +15,7 @@
 
 import Foundation
 import SSTPCore
+import SSTPMacIdentity
 import SSTPKeychain
 
 /// キーチェーン項目の**存在確認**の経路。`credentialExists` は確認自体が

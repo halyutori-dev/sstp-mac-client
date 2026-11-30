@@ -31,6 +31,7 @@
 import Foundation
 @preconcurrency import NetworkExtension
 import SSTPCore
+import SSTPMacIdentity
 
 enum VPNTunnelProbe {
 

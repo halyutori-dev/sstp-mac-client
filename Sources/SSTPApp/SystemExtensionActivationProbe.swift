@@ -18,6 +18,7 @@ import Foundation
 import SystemExtensions
 import os
 import SSTPCore
+import SSTPMacIdentity
 
 enum SystemExtensionActivationProbe {
 

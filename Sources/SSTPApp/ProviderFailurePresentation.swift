@@ -11,6 +11,7 @@
 
 import Foundation
 import SSTPCore
+import SSTPMacIdentity
 
 enum ProviderFailurePresentation {
 
@@ -32,7 +33,7 @@ enum ProviderFailurePresentation {
     }
 
     private static func ownCode(_ error: NSError) -> ProviderFailureCode? {
-        guard error.domain == ProviderFailureDomain.name else { return nil }
+        guard error.domain == ProviderFailureDomain.name(providerBundleIdentifier: TunnelBundle.identifier) else { return nil }
         return ProviderFailureCode(rawValue: error.code)
     }
 

@@ -21,7 +21,7 @@ final class AppWholeTreePinTests: XCTestCase {
         let scan = try SourceScan(root: SDKLocation.appRoot.appendingPathComponent("Sources"))
         // 分離時点のアプリ側は 49 ファイル（SSTPApp / SSTPUI / sstpctl / sstpcred / 入口 2 本）。
         XCTAssertGreaterThanOrEqual(scan.files.count, 30, "アプリの Sources を走査できていない（空振り）")
-        for dir in ["SSTPApp/", "SSTPUI/", "sstpctl/", "sstpcred/", "SSTPTunnelSysex/", "SSTPTunnelAppex/"] {
+        for dir in ["SSTPApp/", "SSTPUI/", "SSTPMacIdentity/", "sstpctl/", "sstpcred/", "SSTPTunnelSysex/", "SSTPTunnelAppex/"] {
             XCTAssertTrue(scan.files.contains { $0.relativePath.hasPrefix(dir) }, "走査に \(dir) が無い")
         }
         return scan
@@ -46,6 +46,23 @@ final class AppWholeTreePinTests: XCTestCase {
             // ★ CredentialPathPinTests は削除処理のソースに `scope: .production` があることを
             //   検査する（分離前の SDK 側 pin も同じファイル名で自分を除外していた）。
             if rel.hasSuffix("CredentialPathPinTests.swift") { continue }
+            // ★ MacIdentityPinTests は本番 scope の**値**（access group と service の字面）を golden で
+            //   比べるだけで、キーチェーンには触れない。許した形（allowlist）だけであることを確かめてから除外する:
+            //   `KeychainCredentialStore.` は `.service` だけ、本番 scope は `.accessGroup` / `.service` だけ、SecItem は無し。
+            if rel.hasSuffix("MacIdentityPinTests.swift") {
+                let text = try String(contentsOf: testsRoot.appendingPathComponent(rel), encoding: .utf8)
+                XCTAssertFalse(text.contains("SecItem"), "MacIdentityPinTests が SecItem を使っている")
+                let storeUses = text.components(separatedBy: "KeychainCredentialStore.").dropFirst()
+                XCTAssertFalse(storeUses.isEmpty, "MacIdentityPinTests を読めていない（空振り）")
+                for use in storeUses where !use.hasPrefix("service") {
+                    XCTFail("MacIdentityPinTests が KeychainCredentialStore.\(use.prefix(20)) を使っている")
+                }
+                for use in text.components(separatedBy: "KeychainScope." + scopeWord).dropFirst()
+                where !(use.hasPrefix(".accessGroup") || use.hasPrefix(".service")) {
+                    XCTFail("MacIdentityPinTests が本番 scope を値の比較以外に使っている: \(use.prefix(20))")
+                }
+                continue
+            }
             // ★ CredentialLaneUIPinTests は ProfileEditorSheet.swift の**ソーステキスト**に
             //   `scope: .production` の字面があるかを検査するメタテストで、自分では叩かない。
             if rel.hasSuffix("CredentialLaneUIPinTests.swift") { continue }

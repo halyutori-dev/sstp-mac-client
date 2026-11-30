@@ -136,16 +136,14 @@ final class ProviderClassNamePinTests: XCTestCase {
     /// アプリ側の 4 箇所（TC / SystemExtensionInstaller / 2 つの probe）が
     /// `?? "…"` で個別に書いていた綴りを、定数への参照に畳んだことを固定する。
     ///
-    /// ★ `Sources` 配下にこの字面が残ってよいのは、**値が同じだが役割が別**の 2 箇所だけ:
-    ///   `ProviderFailureDomain.name`（アプリへ渡す NSError の domain。wire 上の定数で
-    ///   `ProviderFailureClassificationTests` が別に固定している）と、拡張の
-    ///   `Logger(subsystem:)`（ログの絞り込みキー。`/usr/bin/log show` の述語に使う）。
-    ///   増えたら、ここへ足す前に `TunnelBundle.identifier` で足りないかを考える。
+    /// ★ 以前は SDK に同じ字面が 2 つ（NSError の domain と拡張の `Logger(subsystem:)`）あった。
+    ///   今はどちらも拡張自身の bundle ID から作るので、アプリ・SDK の両方を合わせて
+    ///   字面は SSTPMacIdentity の宣言 1 つだけ（golden は MacIdentityPinTests）。
     func testTheTunnelBundleIdentifierLiteralLivesInOnePlaceInSources() throws {
         let literal = "\"com.ratrun.sstpclient.tunnel\""
         var hits: [String: Int] = [:]
         var scanned = 0
-        // アプリと SDK の両方の Sources を走査する（TunnelBundle.swift は SDK の SSTPCore にある）。
+        // アプリと SDK の両方の Sources を走査する（SDK 側に字面が無いことも確かめる。定数は SSTPMacIdentity にある）。
         var urls: [URL] = []
         for (sources, floor) in [(Self.repositoryRoot.appendingPathComponent("Sources"), 30),
                                  (try SDKLocation.root().appendingPathComponent("Sources"), 40)] {
@@ -163,12 +161,8 @@ final class ProviderClassNamePinTests: XCTestCase {
             if count > 0 { hits[url.lastPathComponent] = count }
         }
         XCTAssertGreaterThan(scanned, 50, "Sources を走査できていない（\(scanned) ファイル）— 0 件走査を緑にしない")
-        XCTAssertEqual(hits["TunnelBundle.swift"], 1,
-                       "拡張の bundle ID の字面は TunnelBundle.swift にちょうど 1 つ: \(hits)")
-        XCTAssertEqual(hits, ["TunnelBundle.swift": 1,
-                              "ProviderFailureClassification.swift": 1,
-                              "PacketTunnelProvider.swift": 1],
-                       "拡張の bundle ID の字面が TunnelBundle.swift 以外に増えている"
+        XCTAssertEqual(hits, ["MacIdentity.swift": 1],
+                       "拡張の bundle ID の字面が SSTPMacIdentity の宣言以外にある"
                        + "（個別に `?? \"…\"` と書かず TunnelBundle.identifier を参照する）")
     }
 

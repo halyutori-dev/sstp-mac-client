@@ -10,6 +10,7 @@
 
 import Foundation
 import SSTPCore
+import SSTPMacIdentity
 @preconcurrency import Security
 import SSTPKeychain
 

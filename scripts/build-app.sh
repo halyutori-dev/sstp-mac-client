@@ -64,6 +64,7 @@ EXECUTABLE="SSTPApp"                     # Info.plist の CFBundleExecutable と
 TUNNEL_TARGET="SSTPTunnel"               # SwiftPM の product 名（PACKAGING で切替）
 TUNNEL_ID="com.ratrun.sstpclient.tunnel" # bundle ID。sysex では**実行ファイル名も同一**
 APP_ID="com.ratrun.sstpclient"
+KEYCHAIN_SERVICE="com.ratrun.sstpclient.vpn"  # 保存済み項目の kSecAttrService（SSTPMacIdentity と同じ。変えない）
 TEAM="2U5G544JTD"
 
 # ★ 出力先。`SSTP_OUT_DIR` で退避できる（実測で踏んだ、2026-08-31）。
@@ -821,6 +822,43 @@ if [ "$PACKAGING" = "sysex" ]; then
     *) die "NEMachServiceName '$NEMACH' が app group '$FIRST_GROUP' で始まっていない" ;;
   esac
 fi
+# ★ 拡張は資格情報の場所を**自分の Info.plist から**読む（SDK は製品の値を持たない。キーが無ければ
+#   接続しない）。swift test / local-e2e は拡張の Info.plist を読まないので、ここで値まで確かめる。
+#   値は SSTPMacIdentity の定数と同じ（Swift 側の一致と golden は MacIdentityPinTests）。
+#     sysex: SSTPRootCredentialDirectories（sstpcred が書く場所。順序も同じ）、keychain のキーは持たない
+#     appex: SSTPKeychainAccessGroup = app group / SSTPKeychainService、root 専用ファイルの候補は持たない
+# ★ `python3 -I`（PYTHON* の環境変数を無視する）と、assert ではなく明示の exit で判定する
+#   （assert は PYTHONOPTIMIZE / -O で消え、検査が空振りで通る — 監査で実測）。
+LANE_CHECK=$(python3 -I - "$EXT_PLIST_SRC" "$PACKAGING" "$FIRST_GROUP" "$KEYCHAIN_SERVICE" <<'PY' 2>&1
+import plistlib, sys
+path, packaging, group, service = sys.argv[1:5]
+with open(path, "rb") as f:
+    info = plistlib.load(f)
+dirs_key, group_key, service_key = "SSTPRootCredentialDirectories", "SSTPKeychainAccessGroup", "SSTPKeychainService"
+def fail(msg):
+    print(msg)
+    sys.exit(1)
+if packaging == "sysex":
+    want = ["/var/root/Library/Group Containers/" + group,
+            "/Library/Application Support/com.ratrun.sstpclient", "/var/db/com.ratrun.sstpclient"]
+    got = info.get(dirs_key)
+    if got != want:
+        fail(f"{dirs_key} = {got!r}（期待 {want!r}）")
+    if group_key in info or service_key in info:
+        fail("sysex に keychain のキーがある")
+    print(f"{dirs_key} = {got!r}")
+else:
+    got_group, got_service = info.get(group_key), info.get(service_key)
+    if got_group != group:
+        fail(f"{group_key} = {got_group!r}（期待 {group!r}）")
+    if got_service != service:
+        fail(f"{service_key} = {got_service!r}（期待 {service!r}）")
+    if dirs_key in info:
+        fail("appex に root 専用ファイルの候補がある")
+    print(f"{group_key} = {got_group} / {service_key} = {got_service}")
+PY
+) && ok "extension の資格情報の場所: $LANE_CHECK" \
+  || die "extension の Info.plist の資格情報の場所が不正: $LANE_CHECK"
 # macOS では app group 識別子はチーム ID で始まらなければならない。
 case "$FIRST_GROUP" in
   "$TEAM".*) ok "app group はチーム ID で始まる" ;;

@@ -20,6 +20,10 @@
 	<string>37</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>SSTPKeychainAccessGroup</key>
+	<string>2U5G544JTD.com.ratrun.sstpclient</string>
+	<key>SSTPKeychainService</key>
+	<string>com.ratrun.sstpclient.vpn</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>

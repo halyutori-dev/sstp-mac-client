@@ -9,33 +9,23 @@ import Foundation
 import XCTest
 import MacTestSupport
 @testable import SSTPCore
+import SSTPMacIdentity
 
 final class CredentialPathPinTests: XCTestCase {
 
+    /// App Group の字面は SSTPMacIdentity の宣言 1 箇所だけ（アプリ・ツール・SDK のどこにも書かない）。
+    /// 例外は root 専用ファイルの候補パスの文字列補間（`\(AppGroup.identifier)`）で、これは字面ではない。
     func testTheAppGroupIdentifierIsDeclaredOnlyOnceInSources() throws {
-        let root = Self.repositoryRoot
+        let scan = try CombinedSourceScan()
         var offenders: [String] = []
-        for module in ["Sources/SSTPApp", "Sources/SSTPUI", "Sources/SSTPCore",
-                       "Sources/SSTPTunnel", "Sources/sstpcred", "Sources/sstpctl"] {
-            _ = root
-            let dir = try SDKLocation.url(module)
-            guard let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil)
-            else { continue }
-            for case let url as URL in e where url.pathExtension == "swift" {
-                let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-                let code = text.split(separator: "\n", omittingEmptySubsequences: false)
-                    .map { line -> String in
-                        guard let r = line.range(of: "//") else { return String(line) }
-                        return String(line[line.startIndex..<r.lowerBound])
-                    }
-                    .joined(separator: "\n")
-                // リテラルとして書いている箇所を探す（宣言そのものは除く）。
-                if code.contains("\"2U5G544JTD.com.ratrun.sstpclient\"") {
-                    offenders.append(url.path.replacingOccurrences(of: dir.path, with: module))
-                }
-            }
+        for file in scan.files {
+            let code = file.lines.map { line -> String in
+                guard let r = line.range(of: "//") else { return line }
+                return String(line[line.startIndex..<r.lowerBound])
+            }.joined(separator: "\n")
+            if code.contains("\"2U5G544JTD.com.ratrun.sstpclient\"") { offenders.append(file.relativePath) }
         }
-        XCTAssertEqual(offenders, ["Sources/SSTPCore/CredentialFilePaths.swift"],
+        XCTAssertEqual(offenders, ["SSTPMacIdentity/MacIdentity.swift"],
                        "App Group の識別子がリテラルで複数箇所に散っている（ドリフトする）")
         XCTAssertEqual(AppGroup.identifier, "2U5G544JTD.com.ratrun.sstpclient")
     }

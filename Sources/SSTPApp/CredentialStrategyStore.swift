@@ -19,6 +19,7 @@
 import Foundation
 import os
 import SSTPCore
+import SSTPMacIdentity
 
 @MainActor
 enum CredentialStrategyStore {

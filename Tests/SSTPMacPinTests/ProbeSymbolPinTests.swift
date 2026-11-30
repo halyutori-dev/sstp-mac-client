@@ -268,7 +268,7 @@ final class ProbeSymbolPinTests: XCTestCase {
     private static func scannedAppSources() throws -> [(String, String)] {
         var scanned: [(String, String)] = []
         // Package.swift の SSTPApp の依存と同じ集合（SSTPCore / SSTPKeychain / SSTPKit は SDK のリポジトリにある）。
-        for module in ["Sources/SSTPApp", "Sources/SSTPUI", "Sources/SSTPCore",
+        for module in ["Sources/SSTPApp", "Sources/SSTPUI", "Sources/SSTPMacIdentity", "Sources/SSTPCore",
                        "Sources/SSTPKeychain", "Sources/SSTPKit"] {
             let root = try SDKLocation.url(module)
             let files = try swiftFiles(under: root)

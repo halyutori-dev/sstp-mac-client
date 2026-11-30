@@ -15,6 +15,7 @@ macOS 用の SSTP VPN クライアントです。SSTP・PPP・認証・Packet Tu
 
 - SDK は隣のディレクトリ（`../sstp-sdk`）を path で参照します（`Package.swift`）。リポジトリを置き換えた後は、GitLab の URL（タグ）に切り替える予定です。
 - Provider 本体は SDK の `SSTPTunnelKit` です（ObjC 名 `SSTPPacketTunnelProvider`）。
+- 製品の識別子（拡張の bundle ID、App Group、keychain の service、root 専用ファイルの候補）は `SSTPMacIdentity` にあります（SDK は持ちません）。拡張は同じ値を自分の Info.plist から読みます: sysex は `SSTPRootCredentialDirectories`、appex は `SSTPKeychainAccessGroup` / `SSTPKeychainService`。値は既存の資格情報を見つけるためのものなので変えません（golden と plist の一致は `MacIdentityPinTests`、ビルド時の検査は `build-app.sh` の preflight）。
   - 入口の 2 ターゲットは、どちらもこれを principal class にします。
   - システム拡張版は root 専用ファイルの lane を、アプリ拡張版は Data Protection Keychain の lane を使います。
 - VPN 構成（providerConfiguration）のキーは、SDK の `SSTPProviderConfiguration` で組み立てて読みます（`TunnelController.providerConfiguration(for:lane:)`。分離前の辞書との一致は golden テストで固定）。例外は開発用の診断 probe（`VPNTunnelProbe`）で、構成が無いときだけ診断用の固定構成を手書きします。

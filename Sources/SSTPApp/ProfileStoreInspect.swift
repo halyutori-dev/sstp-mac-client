@@ -21,6 +21,7 @@
 import Foundation
 @preconcurrency import Security
 import SSTPCore
+import SSTPMacIdentity
 import SSTPKeychain
 
 enum ProfileStoreInspect {

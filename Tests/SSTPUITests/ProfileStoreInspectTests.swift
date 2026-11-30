@@ -14,6 +14,7 @@ import Foundation
 import XCTest
 @testable import SSTPApp
 @testable import SSTPCore
+import SSTPMacIdentity
 
 final class ProfileStoreInspectTests: XCTestCase {
 

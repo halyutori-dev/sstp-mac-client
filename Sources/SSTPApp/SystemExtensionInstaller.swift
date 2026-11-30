@@ -15,6 +15,7 @@ import Foundation
 import SystemExtensions
 import os
 import SSTPCore
+import SSTPMacIdentity
 
 @MainActor
 final class SystemExtensionInstaller: NSObject, ObservableObject {

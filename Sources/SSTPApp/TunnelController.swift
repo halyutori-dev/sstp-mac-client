@@ -22,6 +22,7 @@
 import Foundation
 @preconcurrency import NetworkExtension
 import SSTPCore
+import SSTPMacIdentity
 import SSTPKeychain
 import SSTPKit
 import SSTPUI
