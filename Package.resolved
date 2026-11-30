@@ -1,0 +1,15 @@
+{
+  "originHash" : "922b2daa38736f10413d74b184d6e110852dd9f7747777dfbbf773774bed3bd0",
+  "pins" : [
+    {
+      "identity" : "sstp-sdk",
+      "kind" : "remoteSourceControl",
+      "location" : "git@gitlab-local:ratran/sstp-sdk.git",
+      "state" : {
+        "revision" : "b3a3d4d579eda3dabdf36b99d1e125f5a32e44d8",
+        "version" : "0.1.0"
+      }
+    }
+  ],
+  "version" : 3
+}

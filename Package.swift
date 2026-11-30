@@ -9,8 +9,9 @@ import PackageDescription
 //     * 画面（SSTPApp）と UI 状態モデル（SSTPUI）
 //     * provider の入口 2 本（sysex = Developer ID 配布、appex = App Store 配布）
 //     * 開発用 CLI（sstpctl）と root 専用の資格情報ツール（sstpcred）
-// ★ SDK は既定で隣のディレクトリ（../sstp-sdk）を path で参照する。
-//   リポジトリを置き換えた後は GitLab の URL（タグ）へ切り替える想定。
+// ★ SDK は GitLab の URL と厳密な版（タグ）で参照する。解決結果は Package.resolved に残す
+//   （SDKDependencyPinTests が固定）。SDK を手元で直しながら試すときは
+//   `swift package edit sstp-sdk --path ../sstp-sdk` を使う（manifest は書き換えない）。
 let package = Package(
     name: "SSTPMacClient",
     platforms: [.macOS(.v14)],
@@ -31,7 +32,7 @@ let package = Package(
         .executable(name: "SSTPTunnelAppex", targets: ["SSTPTunnelAppex"]),
     ],
     dependencies: [
-        .package(path: "../sstp-sdk"),
+        .package(url: "git@gitlab-local:ratran/sstp-sdk.git", exact: "0.1.0"),
     ],
     targets: [
         // macOS アプリの識別子（拡張の bundle ID・App Group・keychain の service・root 専用ファイルの候補）。
@@ -86,7 +87,7 @@ let package = Package(
                     swiftSettings: [.swiftLanguageMode(.v6)]),
         // macOS アプリ ⇄ SDK の provider・資格情報の lane・開発ハーネスの契約を、両方の
         // ソースを読んで固定する pin（以前は SDK の SSTPCoreTests にあった）。SDK のソースは
-        // `SDKLocation` が探す（SSTP_SDK_ROOT → 隣の ../sstp-sdk → SwiftPM の checkout）。
+        // `SDKLocation` が探す（SSTP_SDK_ROOT → SwiftPM の checkout。checkout は Package.resolved の revision であること）。
         .testTarget(name: "SSTPMacPinTests",
                     dependencies: ["MacTestSupport", "SSTPMacIdentity",
                                    .product(name: "SSTPCore", package: "sstp-sdk"),

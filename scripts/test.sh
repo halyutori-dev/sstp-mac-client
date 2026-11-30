@@ -65,7 +65,20 @@ if [ -n "${TEST_SCRATCH_PATH:-}" ]; then
   SWIFT_TEST_ARGS=(--scratch-path "$TEST_SCRATCH_PATH")
   echo "swift test scratch: $TEST_SCRATCH_PATH"
 fi
+# ★ SSTP_SDK_ROOT は pin に手元の SDK の木を読ませる逃げ道（swift package edit の作業中）。
+#   その間はビルドした SDK と走査した SDK の一致を確かめられないので、黙って緑にせず目立たせる。
+if [ -n "${SSTP_SDK_ROOT:-}" ]; then
+  echo "⚠️  SSTP_SDK_ROOT=${SSTP_SDK_ROOT} — SDK の pin は手元の木を読む（Package.resolved の版との一致は確かめない）"
+fi
 OUT="$(swift test ${SWIFT_TEST_ARGS[@]+"${SWIFT_TEST_ARGS[@]}"} 2>&1)"; RC=$?
+# ★ swift test は走る前に解決し直し、古い Package.resolved を黙って書き換える。コミットされた
+#   lockfile が manifest と食い違っていたら、ここで捕まえる（書き換え・削除を FAIL にする）。
+if [ -z "${SSTP_SDK_ROOT:-}" ] && ! git diff --quiet -- Package.resolved 2>/dev/null; then
+  echo "$OUT"
+  echo "FAIL: swift test が Package.resolved を書き換えた（コミットされた lockfile が manifest と食い違っている）"
+  git diff --stat -- Package.resolved
+  exit 1
+fi
 echo "$OUT"
 # 'All tests' スイートの行に固定する（サブスイートの行を tail -1 で拾うと
 # 失敗しているのに TESTS_FAILED=0 と報告されうる。実測で確認済み）

@@ -926,8 +926,10 @@ for PROD in "$EXECUTABLE" "$TUNNEL_TARGET"; do
   #   probe シンボルの不在検査より手前で、**その検査が一度も走っていなかった。**
   #   回帰は scripts/test-build-app-shell.sh が実フラグメントを実行して見張る。
   BUILD_LOG="$OUT_DIR/.build-$PROD.log"
+  # ★ `--force-resolved-versions`: 出荷物はコミットされた Package.resolved の SDK だけから作る
+  #   （古い lockfile を黙って解決し直さない。食い違えば swift build が失敗する）。
   # ★ 出力は端末へ出しつつ捕まえる。判定は PIPESTATUS[0]（パイプは exit を握り潰す）。
-  swift build -c release --scratch-path "$SCRATCH" ${SWIFT_PROBE_ARGS[@]+"${SWIFT_PROBE_ARGS[@]}"} --product "$PROD" 2>&1 | tee "$BUILD_LOG"
+  swift build -c release --scratch-path "$SCRATCH" --force-resolved-versions ${SWIFT_PROBE_ARGS[@]+"${SWIFT_PROBE_ARGS[@]}"} --product "$PROD" 2>&1 | tee "$BUILD_LOG"
   RC=${PIPESTATUS[0]}
   if [ $RC -ne 0 ] && grep -qE "$STALE_SCRATCH_PATTERN" "$BUILD_LOG"; then
     if [ "${SSTP_PURGE_STALE_SCRATCH:-0}" = "1" ]; then
@@ -935,7 +937,7 @@ for PROD in "$EXECUTABLE" "$TUNNEL_TARGET"; do
       echo "  stale scratch を検出。SSTP_PURGE_STALE_SCRATCH=1 なので捨てて再試行します。"
       rm -rf "$SCRATCH"
       [ $? -eq 0 ] || die "scratch を捨てられなかった: $SCRATCH"
-      swift build -c release --scratch-path "$SCRATCH" ${SWIFT_PROBE_ARGS[@]+"${SWIFT_PROBE_ARGS[@]}"} --product "$PROD" 2>&1 | tee "$BUILD_LOG"
+      swift build -c release --scratch-path "$SCRATCH" --force-resolved-versions ${SWIFT_PROBE_ARGS[@]+"${SWIFT_PROBE_ARGS[@]}"} --product "$PROD" 2>&1 | tee "$BUILD_LOG"
       RC=${PIPESTATUS[0]}
     else
       explain_stale_scratch

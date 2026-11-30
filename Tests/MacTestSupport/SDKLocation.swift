@@ -1,7 +1,7 @@
 // SDKLocation.swift — macOS アプリの pin テストが SDK（sstp-sdk）のソースを読むための場所。
 //
-// ★ 探す順: 環境変数 SSTP_SDK_ROOT → このリポジトリの隣の ../sstp-sdk（Package.swift の path 依存と同じ）
-//   → SwiftPM の checkout（.build/checkouts/sstp-sdk。URL 依存へ切り替えた後）。
+// ★ 探す順: 環境変数 SSTP_SDK_ROOT → SwiftPM の checkout（ビルドに使われた木。
+//   Package.resolved の revision と一致するものだけ）。隣の ../sstp-sdk は見ない（別の版でありうる）。
 //   見つからなければテストを**失敗**させる（スキップにすると pin が空振りで緑になる）。
 
 import Foundation
@@ -9,18 +9,22 @@ import XCTest
 
 public enum SDKLocation {
 
+    /// Package.swift の SDK の参照（SDKDependencyPinTests が manifest と一致を確かめる）。
+    public static let sdkURL = "git@gitlab-local:ratran/sstp-sdk.git"
+    public static let sdkVersion = "0.1.0"
+
     /// このリポジトリ（sstp-sdk-based-mac-client）のルート。
     public static let appRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()   // MacTestSupport
         .deletingLastPathComponent()   // Tests
         .deletingLastPathComponent()   // repository root
 
+    /// SwiftPM の checkout の候補（既定の .build と、test.sh の TEST_SCRATCH_PATH）。
     public static var candidates: [URL] {
         var out: [URL] = []
-        if let env = ProcessInfo.processInfo.environment["SSTP_SDK_ROOT"], !env.isEmpty {
-            out.append(URL(fileURLWithPath: env))
+        if let scratch = ProcessInfo.processInfo.environment["TEST_SCRATCH_PATH"], !scratch.isEmpty {
+            out.append(URL(fileURLWithPath: scratch).appendingPathComponent("checkouts/sstp-sdk"))
         }
-        out.append(appRoot.deletingLastPathComponent().appendingPathComponent("sstp-sdk"))
         out.append(appRoot.appendingPathComponent(".build/checkouts/sstp-sdk"))
         return out
     }
@@ -30,9 +34,55 @@ public enum SDKLocation {
             atPath: url.appendingPathComponent("Sources/SSTPTunnel/PacketTunnelProvider.swift").path)
     }
 
-    /// SDK のルート。`Sources/SSTPTunnel/PacketTunnelProvider.swift` がある最初の候補。
-    /// ★ SSTP_SDK_ROOT を指定したのに SDK でなければ**失敗**する（黙って隣のリポジトリへ落ちると、
-    ///   ビルドしたのとは別の木を走査したまま緑になる）。
+    public struct ResolvedPin: Equatable {
+        public let location: String
+        public let version: String?
+        public let revision: String
+    }
+
+    /// Package.resolved の sstp-sdk の行。無ければ throw（解決されていない＝走査対象が決まらない）。
+    public static func resolvedPin() throws -> ResolvedPin {
+        let data = try Data(contentsOf: appRoot.appendingPathComponent("Package.resolved"))
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pins = json["pins"] as? [[String: Any]],
+              let pin = pins.first(where: { ($0["identity"] as? String) == "sstp-sdk" }),
+              let location = pin["location"] as? String,
+              let state = pin["state"] as? [String: Any],
+              let revision = state["revision"] as? String else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return ResolvedPin(location: location, version: state["version"] as? String, revision: revision)
+    }
+
+    /// SSTP_SDK_ROOT で手元の SDK の木を明示しているか（`swift package edit` の作業中など）。
+    public static var isOverridden: Bool {
+        !(ProcessInfo.processInfo.environment["SSTP_SDK_ROOT"]?.isEmpty ?? true)
+    }
+
+    /// git の作業木の HEAD。
+    public static func headRevision(of root: URL) throws -> String {
+        try revision(of: "HEAD", in: root)
+    }
+
+    /// git の rev（`HEAD`・`refs/tags/<版>^{commit}` など）が指す commit。
+    public static func revision(of rev: String, in root: URL) throws -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = ["-C", root.path, "rev-parse", "--verify", rev]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        try p.run()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw CocoaError(.fileReadUnknown) }
+        return String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// SDK のルート。
+    /// * SSTP_SDK_ROOT があればそれ（SDK でなければ**失敗**。ほかの候補へは落ちない）。
+    /// * 無ければ SwiftPM の checkout のうち、**Package.resolved の revision と一致する**もの。
+    ///   一致するものが無ければ失敗する（古い clone や別の版を読んで緑にしない）。
     public static func root(file: StaticString = #filePath, line: UInt = #line) throws -> URL {
         if let env = ProcessInfo.processInfo.environment["SSTP_SDK_ROOT"], !env.isEmpty {
             let url = URL(fileURLWithPath: env)
@@ -42,11 +92,15 @@ public enum SDKLocation {
             }
             return url
         }
+        let pinned = try resolvedPin().revision
+        var seen: [String] = []
         for c in candidates where looksLikeTheSDK(c) {
-            return c
+            let head = (try? headRevision(of: c)) ?? "?"
+            if head == pinned { return c }
+            seen.append("\(c.path)@\(head.prefix(12))")
         }
-        XCTFail("SDK（sstp-sdk）のソースが見つからない: \(candidates.map(\.path))。SSTP_SDK_ROOT で指定できる",
-                file: file, line: line)
+        XCTFail("Package.resolved の revision \(pinned.prefix(12)) の SDK の checkout が無い（見つけたもの: \(seen)）。"
+                + "swift package resolve を実行するか、SSTP_SDK_ROOT で指定する", file: file, line: line)
         throw CocoaError(.fileNoSuchFile)
     }
 

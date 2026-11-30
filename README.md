@@ -13,7 +13,18 @@ macOS 用の SSTP VPN クライアントです。SSTP・PPP・認証・Packet Tu
 
 ## SDK との関係
 
-- SDK は隣のディレクトリ（`../sstp-sdk`）を path で参照します（`Package.swift`）。リポジトリを置き換えた後は、GitLab の URL（タグ）に切り替える予定です。
+- SDK は GitLab の URL と版で参照します（`Package.swift`: `git@gitlab-local:ratran/sstp-sdk.git`、`exact: "0.1.0"`）。解決結果は `Package.resolved` に入っています。このリポジトリだけを取り出してビルドできます。
+  - GitLab への SSH 接続が要ります。`gitlab-local` は `~/.ssh/config` の Host 名なので、別の Mac や CI でも同じ Host を設定してください。接続できず SwiftPM のキャッシュも無いときは、解決の段階で失敗します（黙って古い版を使うことはありません）。
+  - `scripts/test.sh` と `scripts/build-app.sh` は、コミットされた `Package.resolved` の版だけでビルドします（食い違えば失敗します）。
+  - **SDK の版を上げる手順**:
+    1. SDK に新しいタグを付けて push する。
+    2. 次の 3 か所の版を変える: `Package.swift`、`Tests/MacTestSupport/SDKLocation.swift` の `sdkVersion`、この README の版。
+    3. `swift package resolve` を実行する。
+    4. 書き換わった `Package.resolved` と一緒にコミットする。
+  - **SDK を手元で直しながら試す**: `swift package edit sstp-sdk --path ../sstp-sdk` を使います（`Package.swift` は書き換えません。戻すときは `swift package unedit sstp-sdk`）。注意点が 3 つあります。
+    - 編集中は SwiftPM が `Package.resolved` を作業木から外し、`Packages/` に symlink を作ります。**編集中はコミットしないでください**（unedit で戻ります）。
+    - 編集が効くのは既定の `.build` だけです。`TEST_SCRATCH_PATH` や `build-app.sh`（`build/swiftpm`）では 0.1.0 のままビルドされます。
+    - pin のテストには `SSTP_SDK_ROOT=../sstp-sdk` を渡してください（checkout ではなく手元の木を読ませるため。`scripts/test.sh` はその旨を表示します）。
 - Provider 本体は SDK の `SSTPTunnelKit` です（ObjC 名 `SSTPPacketTunnelProvider`）。
 - 製品の識別子（拡張の bundle ID、App Group、keychain の service、root 専用ファイルの候補）は `SSTPMacIdentity` にあります（SDK は持ちません）。拡張は同じ値を自分の Info.plist から読みます: sysex は `SSTPRootCredentialDirectories`、appex は `SSTPKeychainAccessGroup` / `SSTPKeychainService`。値は既存の資格情報を見つけるためのものなので変えません（golden と plist の一致は `MacIdentityPinTests`、ビルド時の検査は `build-app.sh` の preflight）。
   - 入口の 2 ターゲットは、どちらもこれを principal class にします。
@@ -32,8 +43,7 @@ scripts/test.sh
 - アプリ側と、アプリと SDK の契約を固定する pin（`Tests/SSTPMacPinTests`）が含まれます。分離前に SDK の whole-tree pin がアプリも見ていた検査（本番 keychain scope を使わない、注入不能な RNG が無い、など）は、アプリの木に対して `AppWholeTreePinTests` で同じことを確かめます。
 - pin は SDK のソースを次の順で探します。見つからなければ失敗します。
   1. 環境変数 `SSTP_SDK_ROOT`（指定したのに SDK でなければ失敗し、ほかの候補へは落ちない）
-  2. 隣の `../sstp-sdk`
-  3. SwiftPM の checkout
+  2. SwiftPM の checkout（`.build/checkouts/sstp-sdk`、`TEST_SCRATCH_PATH` を使うときはその下）。`Package.resolved` の revision と一致するものだけを使います（ビルドに使った木と別の版を読まない）。
 
 ローカルの SoftEther（Docker）に対して、TLS から IPCP までの全段を通すテストもあります。`scripts/local-server/` で SoftEther を起動してから実行します。
 

@@ -9,3 +9,6 @@ build/
 
 # provisioning profile などローカル環境固有の資材（秘密ではないが source ではない）。
 tmp/
+
+# `swift package edit sstp-sdk --path ../sstp-sdk` が作る、手元の SDK への symlink（絶対パス）。
+/Packages/
