@@ -1,4 +1,4 @@
-// KeychainFieldPresentation.swift — 編集シート 2 ページ目（keychainReference lane）の
+// KeychainFieldPresentation.swift — 編集シートのパスワード欄（keychainReference lane）の
 // パスワード欄まわりの表示（計画 B WP19 段 1）。
 //
 // ★ どの文言・どの記号・削除ボタン・ヒントを出すかの判断はここに置き、

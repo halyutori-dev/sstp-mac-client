@@ -61,7 +61,7 @@ extension LaneDescription {
                             + "設定はターミナルから: sudo sstpcred --install-file --user <名前>",
                         systemImage: "info.circle", tint: .secondary)
         } else if strategy == .keychainReference {
-            note = Line(text: "パスワードは接続先の編集画面（2 ページ目）で保存・削除します。",
+            note = Line(text: "パスワードは接続先の編集画面（ユーザーの欄の下）で保存・変更・削除します。",
                         systemImage: "info.circle", tint: .secondary)
         } else {
             note = nil

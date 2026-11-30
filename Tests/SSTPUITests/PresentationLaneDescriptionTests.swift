@@ -33,7 +33,7 @@ final class PresentationLaneDescriptionTests: XCTestCase {
         text: "保存時の暗号化はありません（FileVault が全体を守ります）。"
             + "設定はターミナルから: sudo sstpcred --install-file --user <名前>",
         systemImage: "info.circle", tint: .secondary)
-    static let keychainNote = Line(text: "パスワードは接続先の編集画面（2 ページ目）で保存・削除します。",
+    static let keychainNote = Line(text: "パスワードは接続先の編集画面（ユーザーの欄の下）で保存・変更・削除します。",
                                    systemImage: "info.circle", tint: .secondary)
 
     /// lane ごとの期待値。`switch` は網羅なので、lane が増えるとコンパイルエラーになる。

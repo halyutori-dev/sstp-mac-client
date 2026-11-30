@@ -86,7 +86,7 @@ final class SecureProfileEditorSession: ObservableObject {
     ///   （legacy 値の書き戻しは計画 C C16 から起動時の 1 回だけ）。SwiftUI の `body` から直接呼ぶと打鍵ごとに（説明文・コマンド表示・
     ///   コピーの 3 箇所で）読み直していた。`selectableStrategies` は配布形態ごとに 1 値なので、
     ///   1 回解決すれば以後の解決と必ず同じ値になる。
-    /// ★ `lazy`: 参照されないテストや 1 ページ目では、コンテナに一切触れない。
+    /// ★ `lazy`: 参照されないテストでは、コンテナに一切触れない。
     private(set) lazy var strategy: CredentialStrategy = resolveStrategy()
 
     init(credentials: EditorCredentialAccess = KeychainEditorCredentialAccess(),
@@ -253,8 +253,8 @@ final class SecureProfileEditorSession: ObservableObject {
                 //   そのまま進めると `KeychainCredentialStore.store` が `.empty` で弾き、
                 //   「保存・検証できませんでした」という**原因を示さないロック**になる。
                 //   どの経路でも空のユーザーID は保存できないので、ここで欄を名指しして止める。
-                //   何も触っていないのでロックはしない（1 ページ目で入れ直せば保存できる）。
-                return "ユーザーIDが空です。「戻る」で 1 ページ目にユーザーIDを入力してください。"
+                //   何も触っていないのでロックはしない（ユーザーの欄に入れ直せば保存できる）。
+                return "ユーザーIDが空です。ユーザーの欄にユーザーIDを入力してください。"
             case .originalUsernameUnknown:
                 return "保存したユーザーIDを確認できません。パスワードを入力するか、編集を開き直してください。"
             case .enteredPasswordUnsaved:

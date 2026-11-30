@@ -7,7 +7,7 @@
 
 見た目確認（署名不要・すぐ試せる）: `SSTP_PROBES=1 ./scripts/build-app.sh` で作った
 `"build/SSTP Client (probes).app/Contents/MacOS/SSTPApp" --ui-sheet-credential` で
-2 ページ目（パスワード入力）を開いた状態で起動できる。
+編集シートをパスワード欄に焦点を置いた状態で起動できる（2026-11-30 から編集シートは 1 ページ）。
 
 ---
 

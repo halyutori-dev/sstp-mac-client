@@ -6,14 +6,15 @@
 //     ⇒ SNI はここ（編集シート）の「詳細」にだけ置く。IP 直打ちのときしか要らない。
 //   * 資格情報の経路を常設の説明文で固定せず、**プロファイルを登録するときに
 //     選択中の経路をダイアログで確認する**。
-//     ⇒ このシートは 2 ページ構成。保存を押すと資格情報の確認ページへ進み、
-//       そこで確認してから初めて保存が確定する。
+//     ⇒ 資格情報の入力面（と経路の説明）はこのシートの**ユーザーの欄のすぐ下**にある。
+//       以前は 2 ページ構成（「次へ」で資格情報の確認ページへ進む）だったが、利用者の判断で
+//       1 ページにした（2026-11-30: パスワードを変える画面が見つからない。ページを分ける利点が無い）。
 //
 // ★ パスワードを**この画面で受け取るのは keychainReference lane のときだけ**
 //   （計画 A §2.6）。rootFile lane は root 専用ファイルが唯一の入り口なので、
 //   ここに入力欄を出すと「置き場所の無い秘密」を打たせることになる。
-//   ⇒ 2 ページ目は lane で分岐し、`SecureField` は keychainReference の側だけに置く
-//     （`CredentialLaneUIPinTests` が構造を固定している）。
+//   ⇒ 資格情報の入力面（`credentialSection`）は lane で分岐し、`SecureField` は
+//     keychainReference の側だけに置く（`CredentialLaneUIPinTests` が構造を固定している）。
 //
 // ★ 入力した秘密の扱い（§0 の規律）:
 //   `SecureField` は `String` しか扱えないので、`@State` に一度は載る。だから
@@ -93,21 +94,23 @@ struct ProfileEditorSheet: View {
     ///   「記録の無い保存」を静かに作れる（＝障害後に復旧できない状態へ戻る）。
     let journal: CredentialJournalWriting
 
-    /// 検証用に**最初に出すページ**を指定できる。既定は 1 ページ目。
-    ///
-    /// ★ なぜ要るか: 実装者は UI をクリックできない（Accessibility 権限が無い）。
-    ///   「保存を押したら資格情報の確認が出る」を目で確かめる手段が無いと、
-    ///   2 ページ目は**一度も見られないまま出荷される**。だから CLI から開ける穴を
-    ///   1 つ空けてある（`--ui-sheet-credential`）。製品の操作面は増えない。
+    /// 開き方。`.credential` は「資格情報を直すために開く」（パスワードが保存されていない・
+    /// 認証が拒否された・設定画面の「パスワードを再入力」）で、パスワード欄に焦点を置いて開く。
+    /// 画面は 1 ページなので、どちらでも同じ内容を出す。
+    /// （検証用の CLI フラグ `--ui-sheet-credential` もこの指定を使う）
     var initialPage: Page = .form
 
     enum Page { case form, credential }
 
-    @State private var page: Page = .form
     @State private var showAdvanced = false
     @State private var error: String?
-    @State private var pending: ConnectionProfile?
     @State private var copied = false
+    @FocusState private var passwordFocused: Bool
+    /// 開いた時点の接続先（新規なら nil）。資格情報の表示・削除はこれを使う。
+    /// ★ 入力中の値（どこかの欄が空・不正だと検査に通らず nil）から作ると、保存済みの
+    ///   新形式の項目に「旧形式の保存です」と出たり、削除ボタンが押せなくなったりする。
+    ///   資格情報の項目の鍵（id / credentialID）は編集中に変わらないので、これで足りる。
+    @State private var identity: ConnectionProfile?
 
     // MARK: keychainReference lane の入力状態
 
@@ -121,10 +124,7 @@ struct ProfileEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let draft {
-                switch page {
-                case .form:       form(draft)
-                case .credential: credentialConfirmation(pending)
-                }
+                form(draft)
             }
         }
         .frame(width: 460)
@@ -132,21 +132,23 @@ struct ProfileEditorSheet: View {
         // ★ F7-05(a): `.form` を直書きすると、提示中のシートが別の接続先へ
         //   差し替わったときに `startingAt: .credential` の指定が捨てられる
         //   （「パスワードが保存されていません」で資格情報ページを開き直す経路が
-        //   1 ページ目に落ちる）。要求ページは `initialPage` が持っている。
+        //   通常の開き方に落ちる）。要求は `initialPage` が持っている。
         .onChange(of: draft?.id) { _, _ in beginEditor(at: initialPage) }
     }
 
     private func beginEditor(at initial: Page) {
         guard editor.begin(draft: &draft, packaging: AppPackaging.current) else { return }
-        page = initial
         password = ""
         error = nil
         credentialError = nil
         copied = false
-        pending = initial == .credential ? try? draft?.validated() : nil
+        identity = try? draft?.validated()
+        refreshStoredPasswordFlag(identity, strategy: editor.strategy)
+        // macOS のシートは表示直後に最初の応答者を決め直すので、焦点は次の周回で置く。
+        DispatchQueue.main.async { passwordFocused = initial == .credential }
     }
 
-    // MARK: - 1 ページ目: プロファイル本体
+    // MARK: - 編集画面（1 ページ）
 
     @ViewBuilder
     private func form(_ current: ProfileDraft) -> some View {
@@ -172,6 +174,9 @@ struct ProfileEditorSheet: View {
                 labelled("ユーザー") {
                     TextField("ユーザー名", text: binding.username)
                 }
+                // ★ 資格情報の入力面はユーザーの欄のすぐ下（lane で分岐）。表示は開いた時点の
+                //   接続先から、案内のコマンドは入力中のユーザー名から作る。
+                credentialSection(identity, username: current.username)
                 labelled("認証") {
                     // 受理される値が 1 つしかないので選択肢にしない。
                     // 増えたら `RequestedAuthMethod.allCases` を並べる Picker にする。
@@ -203,62 +208,6 @@ struct ProfileEditorSheet: View {
                     .font(.footnote).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            Divider()
-
-            HStack {
-                Button("キャンセル") { draft = nil }
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button("次へ") { advance(binding.wrappedValue) }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-        .textFieldStyle(.roundedBorder)
-        .padding(20)
-    }
-
-    private func advance(_ current: ProfileDraft) {
-        do {
-            pending = try current.validated()
-            error = nil
-            page = .credential
-        } catch {
-            // 何が悪いのかを名指しする。「保存できません」だけでは直せない。
-            self.error = "\(error)"
-        }
-    }
-
-    // MARK: - 2 ページ目: 資格情報の確認（要件どおりダイアログで一度だけ確認する）
-
-    @ViewBuilder
-    private func credentialConfirmation(_ profile: ConnectionProfile?) -> some View {
-        // ★ WP18: lane は編集セッションが 1 回だけ解決した値。`body` の評価ごとに
-        //   コンテナのファイルを読み直さない。
-        let strategy = editor.strategy
-
-        VStack(alignment: .leading, spacing: 14) {
-            Label("資格情報の確認・登録", systemImage: "key.fill")
-                .font(.headline)
-
-            // ★ Markdown 記法（**強調** / `コード`）を書いてはならない。
-            //   SwiftUI の `Text` が Markdown を解釈するのは**コンパイル時の文字列
-            //   リテラル**のときだけで、`+` で連結した実行時の String では
-            //   記号がそのまま描かれる（実測: 画面に `**System キーチェーン**` と出た）。
-            Text(CredentialSetupInstructions.explanation(for: strategy))
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-
-            // ★ lane で分岐する。`SecureField` は keychainReference の腕だけに置く
-            //   （rootFile lane では打った秘密を置く場所が無い）。
-            switch strategy {
-            case .keychainReference:
-                keychainReferenceFields(profile)
-            case .rootFile, .systemKeychain, .appSupplied:
-                terminalInstructions(profile)
-            }
-
             if let credentialError = editor.error ?? credentialError {
                 Label(credentialError, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote).foregroundStyle(.orange)
@@ -268,20 +217,60 @@ struct ProfileEditorSheet: View {
             Divider()
 
             HStack {
-                Button(editor.mustReopen ? "閉じる" : "戻る") {
-                    if editor.mustReopen { draft = nil } else { page = .form }
-                }
+                Button(editor.mustReopen ? "閉じる" : "キャンセル") { draft = nil }
+                    .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(draft?.isNew == true ? "この接続先を保存" : "変更を保存") {
-                    commit(profile, strategy: strategy)
+                Button(current.isNew ? "この接続先を保存" : "変更を保存") {
+                    save(binding.wrappedValue)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(profile == nil || editor.mustReopen)
+                // 入力の不正では無効にしない（押すと何が悪いかを名指しする）。
+                .disabled(editor.mustReopen)
             }
         }
+        .textFieldStyle(.roundedBorder)
         .padding(20)
-        .onAppear { refreshStoredPasswordFlag(profile, strategy: strategy) }
+    }
+
+    /// 保存ボタン。検査を通した値だけを保存へ渡す（何が悪いのかは名指しする）。
+    private func save(_ current: ProfileDraft) {
+        do {
+            let profile = try current.validated()
+            error = nil
+            commit(profile, strategy: editor.strategy)
+        } catch {
+            // 何が悪いのかを名指しする。「保存できません」だけでは直せない。
+            // 1 ページなので、前回の保存失敗の文言を横に残さない。
+            credentialError = nil
+            self.error = "\(error)"
+        }
+    }
+
+    // MARK: - 資格情報の入力面（ユーザーの欄のすぐ下）
+
+    @ViewBuilder
+    private func credentialSection(_ profile: ConnectionProfile?, username: String) -> some View {
+        // ★ WP18: lane は編集セッションが 1 回だけ解決した値。`body` の評価ごとに
+        //   コンテナのファイルを読み直さない。
+        let strategy = editor.strategy
+        // ★ lane で分岐する。`SecureField` は keychainReference の腕だけに置く
+        //   （rootFile lane では打った秘密を置く場所が無い）。
+        switch strategy {
+        case .keychainReference:
+            keychainReferenceFields(profile)
+        case .rootFile, .systemKeychain, .appSupplied:
+            terminalInstructions(username: username.trimmingCharacters(in: .whitespacesAndNewlines))
+                .padding(.leading, 82)
+        }
+        // ★ Markdown 記法（**強調** / `コード`）を書いてはならない。
+        //   SwiftUI の `Text` が Markdown を解釈するのは**コンパイル時の文字列
+        //   リテラル**のときだけで、`+` で連結した実行時の String では
+        //   記号がそのまま描かれる（実測: 画面に `**System キーチェーン**` と出た）。
+        Text(CredentialSetupInstructions.explanation(for: strategy))
+            .font(.footnote).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 82)
     }
 
     /// keychainReference lane: この画面でパスワードを保存・更新・削除する。
@@ -297,16 +286,10 @@ struct ProfileEditorSheet: View {
         //   （真理値表は `PresentationKeychainFieldTests`）。ここは 1 対 1 で描くだけ。
         let field = KeychainFieldPresentation(availability: editor.availability, profile: profile)
         VStack(alignment: .leading, spacing: 10) {
-            // 1 ページ目で入れた値をそのまま見せる（打ち間違いをここで気づける）。
-            // 入力欄にはしない — ユーザーID の編集は 1 ページ目が唯一の入口。
-            labelled("ユーザーID") {
-                Text(profile?.username ?? "")
-                    .font(.callout)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            // ユーザーの入力欄はすぐ上にある（同じ値を読み取り専用で重ねて出さない）。
             labelled("パスワード") {
                 SecureField(field.placeholder, text: $password)
+                    .focused($passwordFocused)
             }
 
             // ★ 削除ボタンの呼び出しを 2 腕に分けて残す（確認不能／保存済み）。
@@ -321,6 +304,7 @@ struct ProfileEditorSheet: View {
                             .disabled(profile == nil || editor.mustReopen)
                     }
                 }
+                .padding(.leading, 82)
             } else if hasStoredPassword {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     statusLabel(field.status)
@@ -330,11 +314,13 @@ struct ProfileEditorSheet: View {
                             .disabled(profile == nil || editor.mustReopen)
                     }
                 }
+                .padding(.leading, 82)
             }
             if let hint = field.hint {
                 Text(hint)
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 82)
             }
         }
         .textFieldStyle(.roundedBorder)
@@ -351,13 +337,14 @@ struct ProfileEditorSheet: View {
 
     /// rootFile lane（および無効な legacy lane）: 現行の sudo コマンド案内をそのまま。
     @ViewBuilder
-    private func terminalInstructions(_ profile: ConnectionProfile?) -> some View {
-        // ★ WP18: 表示とコピーは同じ文字列（組み立ては 1 回）。
+    private func terminalInstructions(username: String) -> some View {
+        // ★ WP18: 表示とコピーは同じ文字列（組み立ては 1 回）。ユーザー名は入力中の値
+        //   （同じ画面で直せるので、検査に通る前から案内を追従させる）。
         let command = CredentialSetupInstructions.command(
-            for: editor.strategy, profile: profile,
+            for: editor.strategy, username: username,
             toolPath: CredentialToolLocation.displayPath)
-        VStack(alignment: .leading, spacing: 14) {
-            Text("ターミナルで次を実行してください。パスワードは対話で聞かれるので、"
+        VStack(alignment: .leading, spacing: 8) {
+            Text("パスワードはこの画面では入力しません。ターミナルで次を実行してください。パスワードは対話で聞かれるので、"
                  + "コマンド履歴にもプロセス一覧にも残りません。")
                 .font(.footnote).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -375,8 +362,10 @@ struct ProfileEditorSheet: View {
                     NSPasteboard.general.setString(command, forType: .string)
                     copied = true
                 }
-                .disabled(profile == nil)
+                .disabled(username.isEmpty)
             }
+            // コピーの後にユーザー名を直したら「コピーしました」を取り消す（クリップボードは古い）。
+            .onChange(of: command) { _, _ in copied = false }
 
             if !CredentialToolLocation.isBesideTheApp {
                 // ★ 嘘をつかない: このパスは**この App の隣には無い**。
@@ -391,7 +380,7 @@ struct ProfileEditorSheet: View {
 
     // MARK: - 保存・削除（キーチェーンに触る 2 箇所）
 
-    /// 2 ページ目の保存ボタン。lane ごとに**やることが全く違う**ので、ここで分ける。
+    /// 保存ボタンの本体。lane ごとに**やることが全く違う**ので、ここで分ける。
     ///
     /// ★ V3 WP-D 決定 2: rootFile lane（と無効な legacy lane）はキーチェーンに
     ///   一切触れない。この lane の資格情報の唯一の入口は root 専用ファイルで、
@@ -458,7 +447,7 @@ struct ProfileEditorSheet: View {
     }
 }
 
-/// 資格情報の登録案内を、確認ページと接続ログで同じ選択から組み立てる。
+/// 資格情報の登録案内を、編集画面と接続ログで同じ選択から組み立てる。
 ///
 /// パスワードそのものはここへ渡さない。表示するコマンドはどの経路でも秘密を
 /// argv に含めず、ユーザー名は POSIX shell の単一引用符で囲む。
@@ -507,7 +496,13 @@ enum CredentialSetupInstructions {
     static func command(for strategy: CredentialStrategy,
                         profile: ConnectionProfile?,
                         toolPath: String) -> String {
-        let username = shellQuote(profile?.username ?? "")
+        command(for: strategy, username: profile?.username ?? "", toolPath: toolPath)
+    }
+
+    static func command(for strategy: CredentialStrategy,
+                        username rawUsername: String,
+                        toolPath: String) -> String {
+        let username = shellQuote(rawUsername)
         switch strategy {
         case .systemKeychain:
             return "（無効な資格情報経路）"
@@ -556,12 +551,13 @@ enum CredentialToolLocation {
     private static let toolName = "sstpcred"
 
     /// App の隣（`build/SSTP Client.app` の隣 = `build/sstpcred`）に実物があるか。
-    static var besideTheApp: URL? {
+    /// 起動中に変わらないので 1 回だけ調べる（画面の評価のたびにファイルを見ない）。
+    static let besideTheApp: URL? = {
         let sibling = Bundle.main.bundleURL
             .deletingLastPathComponent()
             .appendingPathComponent(toolName)
         return FileManager.default.isExecutableFile(atPath: sibling.path) ? sibling : nil
-    }
+    }()
 
     static var isBesideTheApp: Bool { besideTheApp != nil }
 

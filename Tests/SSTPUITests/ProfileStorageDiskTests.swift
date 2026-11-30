@@ -7,7 +7,8 @@ import XCTest
 final class ProfileStorageDiskTests: XCTestCase {
     func testCredentialPageDoesNotClaimEverySavedCredentialNeedsRegistration() throws {
         let source = try ContractSource.text(of: "Sources/SSTPApp/ProfileEditorSheet.swift")
-        XCTAssertTrue(source.contains("Label(\"資格情報の確認・登録\""))
+        // 観測床: 資格情報の入力面（1 ページ構成ではユーザーの欄の下）を読めていること。
+        XCTAssertTrue(source.contains("private func credentialSection("))
         XCTAssertFalse(source.contains("資格情報の登録が必要です"))
     }
 

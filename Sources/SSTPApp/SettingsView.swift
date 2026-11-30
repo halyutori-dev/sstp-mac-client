@@ -25,7 +25,7 @@ struct SettingsView: View {
     @ObservedObject var installer: SystemExtensionInstaller
     /// 資格情報の整合性（V3 WP-A）。
     @ObservedObject var integrity: CredentialIntegrityModel
-    /// 「再入力」の導線（編集シートの 2 ページ目を開く）。
+    /// 「再入力」の導線（編集シートをパスワード欄に焦点を置いて開く）。
     @ObservedObject var coordinator: SessionCoordinator
 
     /// 削除の確認待ちのエントリ。**確認を挟まずに不可逆な削除をしない。**

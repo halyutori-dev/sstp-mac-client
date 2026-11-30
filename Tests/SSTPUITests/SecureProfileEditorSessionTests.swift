@@ -327,7 +327,7 @@ final class SecureProfileEditorSessionTests: XCTestCase {
         XCTAssertFalse(shown.contains("閉じて接続先を開き直してください"),
                        "ロック文が出ている: \(shown)")
 
-        // 「戻る」でユーザーID を入れ直せば、同じ画面のまま保存できる。
+        // ユーザーの欄に入れ直せば、同じ画面のまま保存できる。
         draft?.username = "restored-user"
         password = "synthetic-new-password"
         XCTAssertTrue(try h.save(editor, XCTUnwrap(draft), &password))
@@ -686,7 +686,7 @@ final class SecureProfileEditorSessionTests: XCTestCase {
 
         // 画面に出る文言（抽出前と同一）。
         XCTAssertEqual(SecureProfileEditorSession.Rejection.emptyUsername.message,
-                       "ユーザーIDが空です。「戻る」で 1 ページ目にユーザーIDを入力してください。")
+                       "ユーザーIDが空です。ユーザーの欄にユーザーIDを入力してください。")
         XCTAssertEqual(SecureProfileEditorSession.Rejection.originalUsernameUnknown.message,
                        "保存したユーザーIDを確認できません。パスワードを入力するか、編集を開き直してください。")
         XCTAssertEqual(SecureProfileEditorSession.Rejection.enteredPasswordUnsaved.message,

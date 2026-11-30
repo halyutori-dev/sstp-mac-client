@@ -36,7 +36,7 @@ final class ProviderFailureWiringPinTests: XCTestCase {
     ///   いること。`SessionCoordinator.syncFromTunnel` は別の 1 秒ループで
     ///   `tunnel.status` のエッジを一度きり消費するので、status を先に公開すると
     ///   await 中の MainActor 再入で理由 nil のままエッジが消費され、691 の専用文言と
-    ///   2 ページ目の自動オープンが間欠的に不発になる。
+    ///   資格情報から開く自動オープンが間欠的に不発になる。
     func testTunnelControllerResolvesTheFailureReasonBeforePublishingDisconnected() throws {
         let src = try String(contentsOf: Self.repositoryRoot
             .appendingPathComponent("Sources/SSTPApp/TunnelController.swift"), encoding: .utf8)

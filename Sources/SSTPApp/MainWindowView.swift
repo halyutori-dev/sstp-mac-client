@@ -13,7 +13,7 @@
 //     画面を読む時間だけ増やす。認証名はプロファイルの行と編集シートに出る。
 //  4. 「資格情報は System キーチェーンに置きます（一度だけ）」の常設ブロックも**削除**。
 //     一度きりの導入作業なので、**プロファイル登録時のダイアログ**で確認する
-//     （`ProfileEditorSheet` の 2 ページ目）。
+//     （`ProfileEditorSheet` のユーザーの欄の下）。
 //  5. システム拡張の**設定は設定画面へ移した**（⌘,）。ここには状態の 1 行だけ残す —
 //     有効かどうかは接続の前提条件なので、無効なまま接続を押させないために見える必要がある。
 
@@ -342,7 +342,7 @@ struct MainWindowView: View {
 
 /// `Identifiable` な `Binding<T?>` からシートを出す。SwiftUI の
 /// `sheet(item:content:)` は `Binding<Item?>` を要求するが、こちらは
-/// **内容側にも同じ binding を渡したい**（2 ページ目から 1 ページ目へ戻れるように）。
+/// **内容側にも同じ binding を渡したい**（シートの内容が下書きを書き換えられるように）。
 private extension View {
     func sheet<Item: Identifiable, Content: View>(
         item: Binding<Item?>,

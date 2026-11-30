@@ -181,7 +181,7 @@ final class TunnelController: ObservableObject {
             //   は別の 1 秒ループで `tunnel.status` のエッジを一度きり消費するので、
             //   status を先に公開すると `fetchLastDisconnectError` の await 中に
             //   MainActor が再入し、理由 nil のままエッジが消費されて 691 の専用文言と
-            //   2 ページ目の自動オープンが間欠的に不発になる。
+            //   資格情報から開く自動オープンが間欠的に不発になる。
             //   毎秒呼ぶのではなく遷移エッジで 1 回だけ（下のコメントも参照）。
             if previousStatus != .disconnected, newStatus == .disconnected {
                 await observeProviderFailure(connection: m.connection)

@@ -40,7 +40,7 @@ final class CredentialLaneUIPinTests: XCTestCase {
                        "SecureField が 0 個か 2 個以上ある（lane 分岐の外に漏れている疑い）")
 
         let laneArm = try XCTUnwrap(code.range(of: "case .keychainReference:"),
-                                    "2 ページ目に keychainReference の分岐が無い")
+                                    "資格情報の入力面に keychainReference の分岐が無い")
         let field = try XCTUnwrap(code.range(of: "SecureField("))
         XCTAssertLessThan(laneArm.lowerBound, field.lowerBound,
                           "SecureField が keychainReference の分岐より前にある")
@@ -102,10 +102,11 @@ final class CredentialLaneUIPinTests: XCTestCase {
         XCTAssertFalse(code.contains("savesPassword"),
                        "保存トグルの状態がまだ残っている")
 
-        // 残る事実だけを pin する（2 ページ目の 4 要素）。
+        // 残る事実だけを pin する。
         XCTAssertTrue(body.contains("SecureField("), "パスワードの入力欄が無い")
-        XCTAssertTrue(body.contains("ユーザーID"),
-                      "1 ページ目で入れたユーザーID を 2 ページ目で見せていない")
+        // 1 ページ構成では、ユーザーの入力欄がパスワード欄のすぐ上にある。読み取り専用の
+        // ユーザーID の行を重ねて出さない（同じ値が 2 回並ぶ）。
+        XCTAssertFalse(body.contains("ユーザーID"), "パスワード欄の上にユーザーID の行が重複している")
         // ★ WP19: 「保存済み」の文言は `KeychainFieldPresentation` へ移った。画面がその
         //   状態行を描くことをここで、文言そのものを `PresentationKeychainFieldTests`
         //   （`testEveryAvailabilityAndCredentialIDCombinationMatchesTheFormerView`）で固定する。
@@ -114,10 +115,10 @@ final class CredentialLaneUIPinTests: XCTestCase {
                         .status?.text, "保存済み（更新するには入力）", "保存済みの表示が無い")
         XCTAssertTrue(body.contains("保存したパスワードを削除"), "削除ボタンが無い")
 
-        // ★ 検出力の自己確認: 1 ページ目の `Toggle(`（自動再接続）は存在する
+        // ★ 検出力の自己確認: 編集画面の `Toggle(`（自動再接続）は存在する
         //   ので、上の XCTAssertFalse は「窓が効いている」ことに依存している。
         XCTAssertTrue(code.contains("Toggle(\"切れたら自動で張り直す\""),
-                      "走査対象（1 ページ目のトグル）が消えている = 窓の検査が空振り")
+                      "走査対象（自動再接続のトグル）が消えている = 窓の検査が空振り")
     }
 
     // MARK: - 2. 秘密の扱い（inout バッファ・ゼロ消去・String を残さない）
@@ -443,7 +444,7 @@ final class CredentialLaneUIPinTests: XCTestCase {
         }
     }
 
-    // MARK: - 5. 「保存されていません」で編集シートを 2 ページ目から開く
+    // MARK: - 5. 「保存されていません」で編集シートを資格情報から開く
 
     func testAMissingStoredPasswordReopensTheCredentialPage() throws {
         let coordinator = try Self.code(of: "Sources/SSTPApp/SessionCoordinator.swift")
@@ -452,11 +453,65 @@ final class CredentialLaneUIPinTests: XCTestCase {
         XCTAssertFalse(coordinator.contains("CredentialLaneMessages.notStored"),
                        "接続失敗の判別が文言の部分一致に戻っている")
         XCTAssertTrue(coordinator.contains("beginEditingSelectedProfile(startingAt: .credential)"),
-                      "2 ページ目（資格情報）から開き直していない")
+                      "資格情報から開き直していない")
         let sheet = try Self.code(of: Self.sheetPath)
         XCTAssertTrue(sheet.contains("beginEditor(at: initialPage)"),
                       "シートが initialPage を見ていない")
-        XCTAssertTrue(sheet.contains("pending = initial == .credential ? try? draft?.validated() : nil"))
+        // 1 ページ構成では「資格情報から開く」= パスワード欄に入力の焦点を置いて開く。
+        XCTAssertTrue(sheet.contains("passwordFocused = initial == .credential"),
+                      "資格情報から開く指定でパスワード欄に焦点を置いていない")
+        let keychainBody = try XCTUnwrap(Self.functionBody(of: "private func keychainReferenceFields(", in: sheet))
+        XCTAssertTrue(keychainBody.contains(".focused($passwordFocused)"), "焦点の印がパスワード欄に付いていない")
+        // 保存状態（保存済み・未保存）は開いたときに読み直す（旧形式の項目は begin が見ない）。
+        let begin = try XCTUnwrap(Self.functionBody(of: "private func beginEditor(", in: sheet))
+        let guardLine = try XCTUnwrap(begin.range(of: "guard editor.begin("))
+        let refresh = try XCTUnwrap(begin.range(of: "refreshStoredPasswordFlag("), "開いたときに保存状態を読み直していない")
+        XCTAssertLessThan(guardLine.lowerBound, refresh.lowerBound)
+    }
+
+    /// 入力途中（どこかの欄が空・不正）でも、資格情報の表示は**保存されている接続先**から作る。
+    /// 入力中の値（検査に通らないと nil）から作ると、旧形式の案内が出たり削除が押せなくなったりする。
+    func testTheCredentialSectionUsesTheSavedIdentityNotTheLiveDraft() throws {
+        let sheet = try Self.code(of: Self.sheetPath)
+        let begin = try XCTUnwrap(Self.functionBody(of: "private func beginEditor(", in: sheet))
+        XCTAssertTrue(begin.contains("identity = try? draft?.validated()"), "開いた時点の接続先を控えていない")
+        let form = try XCTUnwrap(Self.functionBody(of: "private func form(", in: sheet))
+        XCTAssertTrue(form.contains("credentialSection(identity, username: current.username)"),
+                      "資格情報の入力面に入力中の値を渡している")
+        // rootFile lane の案内は入力中のユーザー名（前後の空白を除く）に追従し、コピー済みの印は変わったら消す。
+        let section = try XCTUnwrap(Self.functionBody(of: "private func credentialSection(", in: sheet))
+        XCTAssertTrue(section.contains("terminalInstructions(username: username.trimmingCharacters(in: .whitespacesAndNewlines))"),
+                      "案内のコマンドが入力中のユーザー名から作られていない")
+        let terminal = try XCTUnwrap(Self.functionBody(of: "private func terminalInstructions(", in: sheet))
+        XCTAssertTrue(terminal.contains(".disabled(username.isEmpty)"), "ユーザー名が空でもコピーできる")
+        XCTAssertTrue(terminal.contains(".onChange(of: command) { _, _ in copied = false }"),
+                      "ユーザー名を直した後も「コピーしました」が残る")
+        // 保存ボタンは押せる（押すと何が悪いかを名指しする）。入力不正で黙って灰色にしない。
+        XCTAssertTrue(sheet.contains(".disabled(editor.mustReopen)"), "保存ボタンが失敗ロック以外でも無効になる")
+        let save = try XCTUnwrap(Self.functionBody(of: "private func save(", in: sheet))
+        XCTAssertTrue(save.contains("credentialError = nil"), "入力の誤りの横に前回の保存失敗が残る")
+    }
+
+    /// 編集シートは 1 ページ（2026-11-30、利用者: ページを分ける利点が無い）。
+    /// 資格情報の入力面（keychainReference ならパスワード欄、rootFile なら sstpcred の案内）は
+    /// **ユーザーの欄のすぐ下**にあり、「次へ」を押さずに保存できる。
+    func testTheEditorIsASinglePageWithTheCredentialUnderTheUserField() throws {
+        let code = try Self.code(of: Self.sheetPath)
+        XCTAssertFalse(code.contains("Button(\"次へ\")"), "2 ページ目へ進むボタンが残っている")
+        XCTAssertFalse(code.contains("credentialConfirmation("), "2 ページ目の画面が残っている")
+        let form = try XCTUnwrap(Self.functionBody(of: "private func form(", in: code), "編集画面の関数が無い")
+        let user = try XCTUnwrap(form.range(of: "labelled(\"ユーザー\")"), "ユーザーの欄が無い")
+        let credential = try XCTUnwrap(form.range(of: "credentialSection("), "資格情報の入力面が編集画面に無い")
+        let auth = try XCTUnwrap(form.range(of: "labelled(\"認証\")"), "認証の行が無い")
+        XCTAssertLessThan(user.lowerBound, credential.lowerBound, "資格情報の入力面がユーザーの欄より上にある")
+        XCTAssertLessThan(credential.lowerBound, auth.lowerBound, "資格情報の入力面がユーザーの欄の直後にない")
+        XCTAssertTrue(form.contains("save(binding.wrappedValue)"), "編集画面から保存できない")
+        let save = try XCTUnwrap(Self.functionBody(of: "private func save(", in: code))
+        XCTAssertTrue(save.contains("try current.validated()") && save.contains("commit(profile, strategy: editor.strategy)"),
+                      "保存が検査を通した値を lane ごとの保存へ渡していない")
+        let section = try XCTUnwrap(Self.functionBody(of: "private func credentialSection(", in: code))
+        XCTAssertTrue(section.contains("case .keychainReference:") && section.contains("keychainReferenceFields(")
+                      && section.contains("terminalInstructions("), "資格情報の入力面が lane で分岐していない")
     }
 
     /// WP18: `CredentialStrategyStore.current` はファイルを読む（C16 以降は読むだけ。legacy 値の書き戻しは起動時の移行が 1 回行う）。
@@ -482,14 +537,16 @@ final class CredentialLaneUIPinTests: XCTestCase {
         XCTAssertTrue(sheet.contains(".onChange(of: draft?.id) { _, _ in beginEditor(at: initialPage) }"),
                       "差し替え時に要求ページを捨てている")
         XCTAssertFalse(sheet.contains("beginEditor(at: .form)"),
-                       "要求ページを無視して 1 ページ目へ固定する呼び出しが残っている")
+                       "要求された開き方を無視して通常の開き方へ固定する呼び出しが残っている")
         XCTAssertTrue(sheet.contains("guard editor.begin(draft: &draft, packaging: AppPackaging.current)"))
         XCTAssertTrue(sheet.contains("editor.commit(profile: profile"))
         XCTAssertTrue(sheet.contains("password: &password, journal: journal, publish: onCommit"))
         XCTAssertTrue(sheet.contains("editor.delete(profile)"))
-        XCTAssertTrue(sheet.contains("editor.mustReopen ? \"閉じる\" : \"戻る\""))
-        XCTAssertEqual(sheet.components(separatedBy: ".disabled(profile == nil || editor.mustReopen)").count - 1, 3,
-                       "保存ボタンと削除ボタン2面が失敗ロックを尊重する")
+        XCTAssertTrue(sheet.contains("editor.mustReopen ? \"閉じる\" : \"キャンセル\""))
+        XCTAssertEqual(sheet.components(separatedBy: ".disabled(profile == nil || editor.mustReopen)").count - 1, 2,
+                       "削除ボタン2面が失敗ロックを尊重する")
+        XCTAssertEqual(sheet.components(separatedBy: ".disabled(editor.mustReopen)").count - 1, 1,
+                       "保存ボタンが失敗ロックを尊重する")
     }
 
     func testEditorAndKeychainSourcesDoNotInterpolateSecretValuesIntoDiagnostics() throws {

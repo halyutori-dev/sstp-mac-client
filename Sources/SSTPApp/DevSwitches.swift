@@ -35,7 +35,7 @@ enum DevSwitches {
     /// 検証用: 設定画面を開いた状態で起動する。
     @MainActor static var opensSettings: Bool { has("--ui-settings") }
 
-    /// 検証用: 資格情報の確認ページを初期表示にする。
+    /// 検証用: 編集シートを資格情報から（パスワード欄に焦点を置いて）開く。
     @MainActor static var opensCredentialSheet: Bool { has("--ui-sheet-credential") }
 
     /// 検証用: 接続先シートを開いた状態で起動する。

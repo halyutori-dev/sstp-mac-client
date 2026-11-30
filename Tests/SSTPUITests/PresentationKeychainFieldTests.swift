@@ -1,6 +1,6 @@
 // PresentationKeychainFieldTests.swift — 計画 B WP19 段 1。
 //
-// 編集シート 2 ページ目（keychainReference lane）のパスワード欄まわりの表示を
+// 編集シート（keychainReference lane）のパスワード欄まわりの表示を
 // 真理値表で固定する。**特性化テスト**: 期待値は WP19 前の
 // `ProfileEditorSheet.keychainReferenceFields` のリテラルと分岐をそのまま写したもの
 // （入れ子三項の placeholder、確認不能／保存済み／未保存の 3 腕、旧形式と新形式のヒント）。

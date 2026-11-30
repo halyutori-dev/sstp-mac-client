@@ -25,6 +25,19 @@ final class CredentialSetupInstructionsTests: XCTestCase {
             "（v22では無効な資格情報経路）")
     }
 
+    /// 編集画面は入力中のユーザー名から案内を作る（保存前の下書きにはプロファイルが無い）。
+    /// プロファイルから作る形と同じ結果で、ユーザー名は 1 個の引数に閉じる。
+    func testTheUsernameFormMatchesTheProfileFormAndQuotes() throws {
+        let profile = try ConnectionProfile.make(
+            name: "test", host: "vpn.example", port: 443, sni: "", username: "alice")
+        XCTAssertEqual(
+            CredentialSetupInstructions.command(for: .rootFile, username: "alice", toolPath: "./build/sstpcred"),
+            CredentialSetupInstructions.command(for: .rootFile, profile: profile, toolPath: "./build/sstpcred"))
+        XCTAssertEqual(
+            CredentialSetupInstructions.command(for: .rootFile, username: "o'neil; rm -rf ~", toolPath: "./build/sstpcred"),
+            "sudo ./build/sstpcred --install-file --user 'o'\\''neil; rm -rf ~'")
+    }
+
     /// keychainReference lane は**この画面で保存する**ので、ターミナルの案内を出さない。
     /// 文言は計画 A §2.6 で固定されている（画面とログで同じ選択から組み立てる）。
     func testTheKeychainReferenceLaneTellsTheUserThatNoTerminalIsNeeded() throws {

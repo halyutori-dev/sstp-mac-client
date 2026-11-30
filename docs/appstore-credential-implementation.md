@@ -27,7 +27,7 @@
 - **振る舞いのオラクル**: (1) 画面・ラダー・拡張ログの文字列リテラルを多重集合として WP ごとに抽出して diff する（差分は各 WP の「許す差分」だけ）。(2) 文字列 pin の意味を引き受ける挙動テスト 19 本（偽の NE 状態を与えて `store.state` とラダーを assert）。字面のオラクルは順序を見ないので、両方で「変えていない」と言う。
 - **SessionCoordinator に足した継ぎ目（4 つ）**: `tunnel`（`TunnelDriving`）、`network`（`NetworkReachability`）、`now`（時計）、`credentialStrategy`（lane の読み口）。既定引数で本番の型が入るのでアプリの配線は同じ。
 - **やっていないこと**: 計画の §5（S1〜S24）は利用者の承認待ちで、1 件も実装していない。最優先は **S1（P1）**: 旧形式の接続先（`credentialID == nil`）で、削除に失敗した後の整合性チェックが生きている資格情報を「孤児」と読み、設定画面の削除ボタンで消しうる。承認結果は `docs/known-issues.md` に 1 行ずつ残す。
-- **実機ゲートは未実施（利用者の操作）**: 計画の §2.4（build37 と同じ 5 場面）に加え、WP19 で約 10 個のリテラルが `Text(LocalizedStringKey)` から `Text(String)` に変わったため、編集 2 ページ目の 3 状態・設定の lane 節・整合性の行・拡張チップ・経路説明 3 種の目視確認が要る。出荷用の版（3 つの Info.plist の `CFBundleVersion` を同時に上げる）も未作成。
+- **実機ゲートは未実施（利用者の操作）**: 計画の §2.4（build37 と同じ 5 場面）に加え、WP19 で約 10 個のリテラルが `Text(LocalizedStringKey)` から `Text(String)` に変わったため、編集シートのパスワード欄の 3 状態（2026-11-30 から 1 ページ構成）・設定の lane 節・整合性の行・拡張チップ・経路説明 3 種の目視確認が要る。出荷用の版（3 つの Info.plist の `CFBundleVersion` を同時に上げる）も未作成。
 - **工程上の発見（1 件）**: テストは利用者の App Group コンテナに触れてはならない。`startSession` は `CredentialStrategyStore.current` 経由で実コンテナのファイルを開き、TCC の許可ダイアログで `xctest` が止まる（しかも本番のファイルに触れる）。そのため `credentialStrategy` を 4 つ目の継ぎ目にして、テストは必ず差し替える。
 - **コミットは未実施**: 作業ツリーのままで、WP ごとの zip スナップショットを `build/backups/` に置いた。コミットは利用者が行う。
 

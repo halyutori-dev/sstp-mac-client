@@ -124,13 +124,12 @@ final class SessionCoordinator: ObservableObject {
 
     /// 編集中の下書き（nil ならシートは閉じている）。
     @Published var editingProfile: ProfileDraft?
-    /// 次に開くシートを 2 ページ目から出す指定。**出荷経路でも使う**:
+    /// 次に開くシートを資格情報から（パスワード欄に焦点を置いて）出す指定。**出荷経路でも使う**:
     /// 「パスワードが保存されていません」で接続が止まったとき、直せる画面を
     /// 開いた状態で見せる（`beginEditingSelectedProfile(startingAt:)`）。
     @Published var sheetPageOverride: ProfileEditorSheet.Page?
-    /// シートを開いたときに最初に出すページ。指定が無ければ 1 ページ目
-    /// （検証用の CLI フラグは 2 ページ目を目で見るための穴。実装者は
-    /// UI をクリックできないので、それが無いと 2 ページ目は一度も見られない）。
+    /// シートの開き方。指定が無ければ通常の編集（`.form`）。
+    /// （検証用の CLI フラグ `--ui-sheet-credential` は資格情報から開いた状態を目で見るための穴）
     var sheetInitialPage: ProfileEditorSheet.Page {
         if let sheetPageOverride { return sheetPageOverride }
         return DevSwitches.opensCredentialSheet ? .credential : .form
@@ -300,7 +299,7 @@ final class SessionCoordinator: ObservableObject {
         editingProfile = .new()
     }
 
-    /// - Parameter page: 開くページ。`nil` は「指定しない」（1 ページ目 = 通常の編集）。
+    /// - Parameter page: 開くページ。`nil` は「指定しない」（通常の編集）。
     ///   資格情報の不足で接続が止まったときだけ `.credential` を渡す。
     func beginEditingSelectedProfile(startingAt page: ProfileEditorSheet.Page? = nil) {
         guard !profiles.hasUnverifiedWrite else {
@@ -833,7 +832,7 @@ final class SessionCoordinator: ObservableObject {
         // ★ 秘密そのものはここを通らない。`CredentialStrategyStore.current` が選ぶ
         //   lane が「拡張がどこから読むか」を決める: rootFile なら root 専用ファイル、
         //   keychainReference なら Data Protection キーチェーンの**永続参照だけ**を構成に載せる
-        //   （保存は編集シートの 2 ページ目。この関数はパスワードを見ない）。
+        //   （保存は編集シートのユーザーの欄の下。この関数はパスワードを見ない）。
         // ★ 自動再接続の試行ではログを消さない。
         //   消すと「切れました → 2 秒待って再接続します（1/5）」という**経緯が消え**、
         //   利用者から見ると勝手に繋ぎ直されただけになる。理由を渡す経路が無い以上、
@@ -918,7 +917,7 @@ final class SessionCoordinator: ObservableObject {
                 }
                 // ★ 「パスワードが保存されていません」だけは**直せる画面へ案内する**。
                 //   理由だけ出して終わると、利用者はどこで直すのか分からない
-                //   （keychainReference lane の入力欄はシートの 2 ページ目にしか無い）。
+                //   （keychainReference lane の入力欄は編集シートにしか無い）。
                 //   ただし自動再接続（isRetry）では開かない。手動編集中
                 //   （editingProfile != nil）なら draft を作り直して編集中の値を
                 //   黙って巻き戻さない（round-2 self-audit 指摘 1）。
@@ -1067,7 +1066,7 @@ final class SessionCoordinator: ObservableObject {
                     // ★ 691（認証拒否）だけは**直せる画面へ案内する**
                     //   （V3 WP-C 決定 3）。理由だけ出して終わると、利用者は
                     //   どこで直すのか分からない（keychainReference lane の
-                    //   入力欄はシートの 2 ページ目にしか無い）。この分岐に
+                    //   入力欄は編集シートにしか無い）。この分岐に
                     //   到達するのは自動再接続の試行中ではない（`reconnectingProfileID`
                     //   が nil のときだけこの else-if へ来る）ので `retryAttempt` は常に nil、
                     //   つまり `shouldOpenCredentialSheet` へ渡す isRetry は false。
