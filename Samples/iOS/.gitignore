@@ -1,4 +1,0 @@
-Config/Local.xcconfig
-*.xcodeproj/
-build/
-*.log

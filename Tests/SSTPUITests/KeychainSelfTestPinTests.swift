@@ -15,6 +15,7 @@
 import Foundation
 import Security
 import XCTest
+import MacTestSupport
 @testable import SSTPApp
 import SSTPKeychain
 
@@ -317,7 +318,7 @@ final class KeychainSelfTestPinTests: XCTestCase {
     }
 
     private static func strippedKeychainStoreSource() throws -> String {
-        let url = Self.repositoryRoot.appendingPathComponent("Sources/SSTPKeychain/KeychainCredentialStore.swift")
+        let url = try SDKLocation.url("Sources/SSTPKeychain/KeychainCredentialStore.swift")
         let text = try String(contentsOf: url, encoding: .utf8)
         return text.split(separator: "\n", omittingEmptySubsequences: false)
             .map { line -> String in

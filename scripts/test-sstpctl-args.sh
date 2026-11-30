@@ -15,9 +15,9 @@ fail=0
 check() { # $1=説明 $2=出力に含まれてはならない文字列 $3...=引数
     local name="$1" forbidden="$2"; shift 2
     local out; out=$("$BIN" "$@" 2>&1)
-    if [ -z "$out" ]; then echo "FAIL: $name（出力が空 — 空振り）"; fail=1; return; fi
+    if [ -z "$out" ]; then echo "FAIL: ${name}（出力が空 — 空振り）"; fail=1; return; fi
     if printf '%s' "$out" | grep -qF -- "$forbidden"; then
-        echo "FAIL: $name — 出力に「$forbidden」"; printf '%s\n' "$out" | head -3 | sed 's/^/  | /'; fail=1
+        echo "FAIL: ${name} — 出力に「${forbidden}」"; printf '%s\n' "$out" | head -3 | sed 's/^/  | /'; fail=1
     else
         echo "PASS: $name"
     fi

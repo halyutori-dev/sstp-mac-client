@@ -7,18 +7,6 @@ cd "$(dirname "$0")/.."
 bash scripts/test-release-security-gate.sh
 RC=$?
 [ $RC -eq 0 ] || { echo "FAIL: R4-1 release security gate test が非 0 終了 (rc=$RC)"; exit 1; }
-# SDK のライブラリが iOS 向けにビルドできること（SSTP_SKIP_IOS_BUILD=1 で省略）。
-if [ "${SSTP_SKIP_IOS_BUILD:-0}" != "1" ]; then
-  bash scripts/test-ios-build.sh
-  RC=$?
-  [ $RC -eq 0 ] || { echo "FAIL: iOS build gate が非 0 終了 (rc=$RC)"; exit 1; }
-fi
-# SDK の単体テストを iOS Simulator でも走らせる（SSTP_SKIP_IOS_SIM_TESTS=1 で省略）。
-if [ "${SSTP_SKIP_IOS_SIM_TESTS:-0}" != "1" ]; then
-  bash scripts/test-ios-sim.sh
-  RC=$?
-  [ $RC -eq 0 ] || { echo "FAIL: iOS Simulator tests が非 0 終了 (rc=$RC)"; exit 1; }
-fi
 # sstpctl の引数解析（PAP 削除時の取り残しの回帰）。
 bash scripts/test-sstpctl-args.sh
 RC=$?
@@ -76,8 +64,9 @@ OUT="$(swift test ${SWIFT_TEST_ARGS[@]+"${SWIFT_TEST_ARGS[@]}"} 2>&1)"; RC=$?
 echo "$OUT"
 # 'All tests' スイートの行に固定する（サブスイートの行を tail -1 で拾うと
 # 失敗しているのに TESTS_FAILED=0 と報告されうる。実測で確認済み）
-LINE=$(echo "$OUT" | grep -A2 "Test Suite 'All tests'" | grep -E "Executed [0-9]+ tests, with (([0-9]+) tests? skipped and )?[0-9]+ failures?" | tail -1)
-[ -z "$LINE" ] && LINE=$(echo "$OUT" | grep -E "^\s*Executed [0-9]+ tests, with (([0-9]+) tests? skipped and )?[0-9]+ failures?" | tail -1)
+# ★ テストバンドルごとに 'All tests' の行が出る。全バンドルを合計する（最後の 1 行だけ読まない）。
+ALL_LINES=$(echo "$OUT" | grep -A2 "Test Suite 'All tests'" | grep -E "Executed [0-9]+ tests, with (([0-9]+) tests? skipped and )?[0-9]+ failures?")
+LINE=$(echo "$ALL_LINES" | tail -1)
 # ★ stale scratch を名指しする。語は build-app.sh と同じ 1 種類
 #   （リポジトリを移動すると module cache に旧絶対パスが残り、ソースが正しくても
 #   `missing required module 'SwiftShims'` で死ぬ。実測で 2 回踏んだ）。
@@ -88,8 +77,8 @@ if [ $RC -ne 0 ] && echo "$OUT" | grep -qE "$STALE_SCRATCH_PATTERN"; then
   exit 1
 fi
 if [ -z "$LINE" ]; then echo "FAIL: XCTest の実行件数行が見つからない（0 件実行の緑を禁止）"; exit 1; fi
-N=$(echo "$LINE" | sed -E 's/.*Executed ([0-9]+) tests.*/\1/')
-F=$(echo "$LINE" | sed -E 's/.*[^0-9]([0-9]+) failures?.*/\1/')
+N=$(echo "$ALL_LINES" | sed -E 's/.*Executed ([0-9]+) tests.*/\1/' | awk '{s+=$1} END{print s+0}')
+F=$(echo "$ALL_LINES" | sed -E 's/.*[^0-9]([0-9]+) failures?.*/\1/' | awk '{s+=$1} END{print s+0}')
 echo "TESTS_EXECUTED=$N TESTS_FAILED=$F FLOOR=$FLOOR"
 # クラッシュ検出: ランナーが落ちると失敗数に計上されないまま緑に見える。
 #

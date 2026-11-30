@@ -23,6 +23,7 @@ import Foundation
 @preconcurrency import NetworkExtension
 import SSTPCore
 import SSTPKeychain
+import SSTPKit
 import SSTPUI
 
 /// 資格情報 lane の停止理由のうち、**別のレイヤが文字列で照合するもの**。
@@ -128,6 +129,19 @@ final class TunnelController: ObservableObject {
     /// 自分（`mine`）がまだ最新の `pollOnce` か。古ければ何も公開せずに戻る。
     nonisolated static func isLatestPoll(mine: Int, current: Int) -> Bool { mine == current }
 
+    /// NE に保存する providerConfiguration（純粋関数。golden は TunnelControllerProviderConfigurationTests）。
+    /// ★ ただの plist。資格情報や旧キーチェーンの service/reference を入れてはならない。
+    ///   キーは SDK（SSTPProviderConfiguration）が唯一の正。
+    /// ★ autoReconnect は書かない: macOS アプリはアプリ側（SessionCoordinator）で再接続する。
+    nonisolated static func providerConfiguration(for endpoint: Endpoint,
+                                                  lane: CredentialStrategy) -> [String: Any] {
+        SSTPProviderConfiguration.dictionary(
+            host: endpoint.host, port: endpoint.port, serverName: endpoint.sni,
+            routing: [SSTPProviderConfiguration.routesKey: endpoint.routes],
+            credentialLane: lane, profileID: endpoint.profileID,
+            autoReconnect: nil)
+    }
+
     static var tunnelBundleIdentifier: String {
         Bundle.main.object(forInfoDictionaryKey: "SSTPTunnelBundleIdentifier") as? String
             ?? TunnelBundle.identifier
@@ -175,11 +189,11 @@ final class TunnelController: ObservableObject {
             status = newStatus
             if let proto = m.protocolConfiguration as? NETunnelProviderProtocol,
                let conf = proto.providerConfiguration {
-                if let r = conf["routes"] as? String { configuredRoutes = r }
+                if let r = SSTPProviderConfiguration.routes(in: conf) { configuredRoutes = r }
                 // ★ アプリを再起動してもここから読める（起動時の polling が拾う）。
                 //   ただし自動再接続の判断が走るのは `startSession` 後の同期だけなので、
                 //   再起動後は「接続」を押すまでこの値が使われることはない。
-                configuredProfileID = (conf["profileID"] as? String).flatMap(UUID.init(uuidString:))
+                configuredProfileID = SSTPProviderConfiguration.profileID(in: conf)
             }
             // ★ 接続済みの間だけ、拡張に「いま何が適用されているか」を問い合わせる。
             //   接続していない間は答えが無いので、前回の値を消す
@@ -322,21 +336,10 @@ final class TunnelController: ObservableObject {
             proto.passwordReference = nil
         }
         // ★ providerConfiguration は ただの plist。資格情報や旧キーチェーンの
-        //   service/reference を入れてはならない。
-        proto.providerConfiguration = [
-            "host": endpoint.host,
-            "port": NSNumber(value: endpoint.port),
-            "sni": endpoint.sni.isEmpty ? endpoint.host : endpoint.sni,
-            "auth": "mschapv2",
-            "routes": endpoint.routes,
-            // ★ 資格情報の経路。v22 production は root-file 固定。
-            CredentialStrategy.configurationKey: selectedStrategy.rawValue,
-        ]
-        if let id = endpoint.profileID {
-            var conf = proto.providerConfiguration ?? [:]
-            conf["profileID"] = id.uuidString
-            proto.providerConfiguration = conf
-        }
+        //   service/reference を入れてはならない。キーは SDK（SSTPProviderConfiguration）が唯一の正。
+        // ★ 資格情報の経路は capture 済みの値（接続中に再読しない）。
+        // ★ autoReconnect は書かない: macOS アプリはアプリ側（SessionCoordinator）で再接続する。
+        proto.providerConfiguration = Self.providerConfiguration(for: endpoint, lane: selectedStrategy)
 
         manager.protocolConfiguration = proto
         manager.localizedDescription = "SSTP Client"

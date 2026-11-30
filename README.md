@@ -1,49 +1,24 @@
-# sstp-sdk
+# SSTP Client for macOS（SSTP SDK 版）
 
-macOS と iOS で使える SSTP（MS-SSTP）VPN クライアントの SDK です。SSTP、PPP（LCP/IPCP）、MS-CHAPv2、Crypto Binding を純 Swift で実装しています。TLS は Network.framework を使い、トンネルは `NEPacketTunnelProvider` で張ります。外部の Swift パッケージには依存しません。
+macOS 用の SSTP VPN クライアントです。SSTP・PPP・認証・Packet Tunnel Provider・接続構成は、SSTP SDK（`sstp-sdk`）のものを使います。このリポジトリにあるのは macOS 固有の部分だけです。
 
-> このリポジトリは、macOS 版クライアント（`sstp-mac-client`）の App Store 系統から分岐したものです。macOS アプリとその配布用スクリプトもまだ同居しており、SDK 本体との分離は今後の作業です。
+| 部分 | 場所 |
+|---|---|
+| 画面（SwiftUI / AppKit）と UI 状態モデル | `Sources/SSTPApp`、`Sources/SSTPUI` |
+| Provider の入口（Developer ID 配布のシステム拡張 / App Store 配布のアプリ拡張） | `Sources/SSTPTunnelSysex`、`Sources/SSTPTunnelAppex` |
+| 開発用 CLI と root 専用の資格情報ツール | `Sources/sstpctl`、`Sources/sstpcred` |
+| 配布用の Info.plist と entitlements、署名とバンドルの組み立て | `Resources/`、`scripts/build-app.sh` |
 
-## SDK のライブラリ
+> これは `sstp-mac-client` を SDK 利用の形に作り直したものです。テストが終わったら `sstp-mac-client` をこれで置き換えます。
 
-| product | 役割 | 主な型 |
-|---|---|---|
-| `SSTPCore` | SSTP・PPP・認証・暗号。経路と DNS の導出、再接続の判断 | `SSTPSessionDriver`、`NWTLSTransport`、`CustomRoutePlan`、`TunnelNetworkPlan`、`TunnelReconnectPlanner` |
-| `SSTPKeychain` | パスワードを Data Protection Keychain に保存し、`passwordReference` で解決する | `KeychainCredentialStore`、`KeychainScope` |
-| `SSTPTunnelKit` | Packet Tunnel Provider 本体（ObjC 名 `SSTPPacketTunnelProvider`）。継承しない | `PacketTunnelProvider` |
-| `SSTPKit` | アプリ向けの接続管理 API | `SSTPEnvironment`、`SSTPConfiguration`、`SSTPVPNManager`、`SSTPCredentialStore`、`SSTPConnectionWatcher` |
+## SDK との関係
 
-## できること
-
-- 宛先 CIDR を指定する Split Tunnel と、ドメインを指定する Split DNS。構成は fail-closed で検証し、0.0.0.0/0 相当の範囲や、トンネル外の DNS サーバは拒否する。
-- 確立後に切れたセッションを Provider 内で自動的に張り直す（最大 5 回）。認証拒否（691）、資格情報の読み出し失敗、構成の誤りでは張り直さない。
-- 識別子（Extension の bundle ID、keychain の access group と service）はホストアプリが渡す。SDK には埋め込まない。
-- VPN の構成（providerConfiguration）には秘密もユーザー名も入れない。
-
-制限は次のとおり。
-
-- IPv4 のみ。
-- 認証は MS-CHAPv2 のみ。
-- iOS Simulator では VPN が動かない（`NETunnelProviderManager` が `IPC failed` を返す）。
-
-## iOS アプリへの組み込み
-
-手順の詳細は [`Samples/iOS/README.md`](Samples/iOS/README.md) にあります。
-
-1. アプリのターゲットに `SSTPKit` を、Packet Tunnel Extension のターゲットに `SSTPTunnelKit` をリンクする。
-2. Extension の Info.plist で `NSExtensionPrincipalClass = SSTPPacketTunnelProvider` を指定する。リンクの錨として `_ = PacketTunnelProvider.self` を参照するファイルを 1 つ置く。
-3. アプリと Extension の両方の Info.plist に `SSTPKeychainAccessGroup` と `SSTPKeychainService` を書く。アプリには `SSTPTunnelBundleIdentifier` も書く。
-4. アプリと Extension の両方に、entitlement の `packet-tunnel-provider` と `keychain-access-groups` を付ける。
-
-```swift
-let manager = SSTPVPNManager(environment: try SSTPEnvironment(infoDictionary: Bundle.main.infoDictionary))
-let config = SSTPConfiguration(displayName: "OVC", host: "vpn.example.net", username: user,
-                               routing: .custom(included: ["10.255.0.0/16"], excluded: []))
-var secret = Array(password.utf8)
-try manager.credentials.setPassword(&secret, for: config)   // バッファは戻る前にゼロ消去される
-try await manager.save(config)
-try await manager.connect(config.id)
-```
+- SDK は隣のディレクトリ（`../sstp-sdk`）を path で参照します（`Package.swift`）。リポジトリを置き換えた後は、GitLab の URL（タグ）に切り替える予定です。
+- Provider 本体は SDK の `SSTPTunnelKit` です（ObjC 名 `SSTPPacketTunnelProvider`）。
+  - 入口の 2 ターゲットは、どちらもこれを principal class にします。
+  - システム拡張版は root 専用ファイルの lane を、アプリ拡張版は Data Protection Keychain の lane を使います。
+- VPN 構成（providerConfiguration）のキーは、SDK の `SSTPProviderConfiguration` で組み立てて読みます（`TunnelController.providerConfiguration(for:lane:)`。分離前の辞書との一致は golden テストで固定）。例外は開発用の診断 probe（`VPNTunnelProbe`）で、構成が無いときだけ診断用の固定構成を手書きします。
+- 自動再接続はアプリ側（`SessionCoordinator`）が行います。Provider 側の自動再接続は有効にしません（`AppSDKContractPinTests` が固定）。
 
 ## テスト
 
@@ -51,19 +26,24 @@ try await manager.connect(config.id)
 scripts/test.sh
 ```
 
-上のコマンドで次がまとめて走ります。
+`swift test` とシェルスクリプトのテストが走ります。
 
-- `swift test`（macOS）
-- SDK の iOS 向けビルド
-- iOS Simulator での単体テスト
-- シェルスクリプトのテスト
+- アプリ側と、アプリと SDK の契約を固定する pin（`Tests/SSTPMacPinTests`）が含まれます。分離前に SDK の whole-tree pin がアプリも見ていた検査（本番 keychain scope を使わない、注入不能な RNG が無い、など）は、アプリの木に対して `AppWholeTreePinTests` で同じことを確かめます。
+- pin は SDK のソースを次の順で探します。見つからなければ失敗します。
+  1. 環境変数 `SSTP_SDK_ROOT`（指定したのに SDK でなければ失敗し、ほかの候補へは落ちない）
+  2. 隣の `../sstp-sdk`
+  3. SwiftPM の checkout
 
-個別に走らせるには次のスクリプトを使います。
+ローカルの SoftEther（Docker）に対して、TLS から IPCP までの全段を通すテストもあります。`scripts/local-server/` で SoftEther を起動してから実行します。
 
-| スクリプト | 内容 |
-|---|---|
-| `scripts/test-ios-build.sh` | SDK の 4 ライブラリを iOS 向けにビルドする |
-| `scripts/test-ios-sim.sh` | 単体テストを iOS Simulator で実行する（XcodeGen が必要） |
-| `scripts/local-e2e.sh` | Docker の SoftEther に対して、TLS から IPCP までの全段を通す |
+```bash
+scripts/local-e2e.sh
+```
 
-実機テストの手順と結果は [`docs/sdk-ios-device-test.md`](docs/sdk-ios-device-test.md) にあります。設計の背景は `docs/` 以下を参照してください。
+## ビルド
+
+```bash
+scripts/build-app.sh
+```
+
+既定は Developer ID のシステム拡張版です。アプリ拡張版は `SSTP_PACKAGING=appex SSTP_ENTITLEMENTS=appstore SSTP_SIGN=dev` を付けてビルドします。各モードの詳細はスクリプトの冒頭にあります。

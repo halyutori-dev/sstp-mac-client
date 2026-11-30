@@ -349,7 +349,7 @@ enum KeychainSelfTest {
         // 5. bogus-reference: SecItemAdd/SecItemCopyMatching が一度も発行していない
         //    永続参照（128 バイト、SecItemAdd が発行する形とは無関係な内容）は
         //    `.notFound` か `.status` で失敗し、秘密を一切返さないこと。
-        //    ★ `MSCHAPv2AuthTests.testNoRNGOrChallengeLiteralsOutsideTests` が
+        //    ★ `AppWholeTreePinTests.testAppHasNoRNGOrChallengeLiterals`（SDK 側は `MSCHAPv2AuthTests.testNoRNGOrChallengeLiteralsOutsideTests`）が
         //      Sources/ 中の注入不能な RNG（`.random(in:` 等）を禁止しているため、
         //      `UUID()`（この pin の明示的な除外対象）を 8 個連結してバイト列を作る。
         let bogusBytes = (0..<8).flatMap { _ in withUnsafeBytes(of: UUID().uuid) { Array($0) } }

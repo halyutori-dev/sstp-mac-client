@@ -1,3 +1,0 @@
-// Local.xcconfig の雛形。コピーして値を入れる（Local.xcconfig はコミットしない）。
-DEVELOPMENT_TEAM = ABCDE12345
-SSTP_BUNDLE_PREFIX = com.example

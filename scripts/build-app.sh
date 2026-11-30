@@ -930,7 +930,7 @@ done
 #   散文中の 1 語の文字列リテラルが 1 つ入るだけで偽の probe 名が混じる形だった。
 #   Swift テスト側も同じファイルを読むので、二重管理は生まれない。
 step "probe symbol gate（nm + probe-type-names.txt）"
-PROBE_NAME_LIST="$REPO/Tests/SSTPCoreTests/Diagnostics/probe-type-names.txt"
+PROBE_NAME_LIST="$REPO/Tests/SSTPMacPinTests/probe-type-names.txt"
 [ -s "$PROBE_NAME_LIST" ] || die "probe 型名の一覧が無い/空: $PROBE_NAME_LIST"
 PROBE_NAMES_FILE="$OUT_DIR/.probe-type-names"
 grep -vE '^[[:space:]]*(#|$)' "$PROBE_NAME_LIST" \

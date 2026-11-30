@@ -13,6 +13,7 @@
 // 名前の集合をソースと突き合わせれば、その抜け道は塞がる。
 
 import XCTest
+import MacTestSupport
 import SSTPCore
 @testable import SSTPUI
 
@@ -180,7 +181,8 @@ enum ContractSource {
     }
 
     static func text(of relativePath: String) throws -> String {
-        let url = repositoryRoot.appendingPathComponent(relativePath)
+        // SDK のソース（Sources/SSTPCore など）は SDK のリポジトリから読む。
+        let url = try SDKLocation.url(relativePath)
         guard let s = try? String(contentsOf: url, encoding: .utf8), !s.isEmpty else {
             throw NSError(domain: "ContractSource", code: 1, userInfo: [
                 NSLocalizedDescriptionKey:
@@ -198,7 +200,7 @@ enum ContractSource {
     }
 
     static func swiftFiles(under relativeDirectory: String) throws -> [SwiftFile] {
-        let root = repositoryRoot.appendingPathComponent(relativeDirectory)
+        let root = try SDKLocation.url(relativeDirectory)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {

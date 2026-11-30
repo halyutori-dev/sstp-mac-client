@@ -1,3 +1,0 @@
-// Signing.xcconfig — 共有設定。チーム ID と bundle 接頭辞は Local.xcconfig（.gitignore）に置く。
-SSTP_BUNDLE_PREFIX = com.example
-#include? "Local.xcconfig"
