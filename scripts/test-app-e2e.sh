@@ -21,6 +21,8 @@ pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAILED=$((FAILED + 1)); }
 
 [ -f "$RUNNER" ] || { echo "FAIL scripts/app-e2e.sh が無い"; exit 1; }
+# README の手順どおり `scripts/app-e2e.sh` で直接起動できること（実行権限）。
+[ -x "$RUNNER" ] && pass "scripts/app-e2e.sh に実行権限がある" || fail "scripts/app-e2e.sh に実行権限が無い（chmod +x）"
 
 STUB_PASSWORD="synthetic-pw-not-real-$$"
 
