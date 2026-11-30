@@ -76,3 +76,21 @@ extension ProviderStartError {
         }
     }
 }
+
+extension ProviderStartError {
+    /// 自動再接続の判断に使う失敗の種類（`TunnelReconnectPlanner`）。
+    /// CHAP の Failure（番号付き）と認証の段の失敗は認証拒否として扱い、同じ資格情報で繰り返さない
+    /// （アカウントのロックを避ける）。他のセッション失敗・TLS・相手の切断は待てば直りうるものとする。
+    var reconnectKind: TunnelReconnectPlanner.FailureKind {
+        switch self {
+        case .session(_, let msChapError, let stage):
+            return (msChapError != nil || stage == .auth) ? .authenticationRejected : .transient
+        case .tls, .sessionEnded:
+            return .transient
+        case .credentialUnavailable:
+            return .credentialUnavailable
+        case .badConfiguration, .diagnosticOnly:
+            return .configuration
+        }
+    }
+}

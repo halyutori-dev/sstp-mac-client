@@ -13,6 +13,16 @@ if [ "${SSTP_SKIP_IOS_BUILD:-0}" != "1" ]; then
   RC=$?
   [ $RC -eq 0 ] || { echo "FAIL: iOS build gate が非 0 終了 (rc=$RC)"; exit 1; }
 fi
+# SDK の単体テストを iOS Simulator でも走らせる（SSTP_SKIP_IOS_SIM_TESTS=1 で省略）。
+if [ "${SSTP_SKIP_IOS_SIM_TESTS:-0}" != "1" ]; then
+  bash scripts/test-ios-sim.sh
+  RC=$?
+  [ $RC -eq 0 ] || { echo "FAIL: iOS Simulator tests が非 0 終了 (rc=$RC)"; exit 1; }
+fi
+# sstpctl の引数解析（PAP 削除時の取り残しの回帰）。
+bash scripts/test-sstpctl-args.sh
+RC=$?
+[ $RC -eq 0 ] || { echo "FAIL: sstpctl args test が非 0 終了 (rc=$RC)"; exit 1; }
 # build-app.sh のシェル方言（bash 3.2 × set -u × 空配列）。ソース grep では
 # 捕まらない形なので、実フラグメントを実行して見張る。
 bash scripts/test-build-app-shell.sh

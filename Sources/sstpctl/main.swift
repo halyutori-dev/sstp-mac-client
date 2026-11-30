@@ -119,11 +119,6 @@ func parseArguments(_ argv: [String]) -> Arguments {
         case "--synthetic-user": args.syntheticUser = value(flag)
         case "--synthetic-password": args.syntheticPassword = value(flag)
         case "--insecure-local-anchor": args.insecureLocalAnchor = value(flag)
-            let raw = value(flag)
-            guard let seconds = Double(raw), seconds > 0 else {
-                usageFailure("bad --timeout \(raw)")
-            }
-            args.timeout = .milliseconds(Int(seconds * 1000))
         case "--timeout":
             let raw = value(flag)
             guard let v = Double(raw), v > 0 else { usageFailure("bad --timeout \(raw)") }

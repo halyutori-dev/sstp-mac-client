@@ -18,6 +18,7 @@
 //   暗号化 lane も runtime から到達不能で、経路間の接続中フォールバックはしない。
 
 import Foundation
+import Network
 @preconcurrency import NetworkExtension
 import os
 import SSTPCore
@@ -34,6 +35,11 @@ final class ProviderLifecycleContext: @unchecked Sendable {
     /// 経路と DNS の出所。startTunnel の冒頭で構成から決め、IPCP 後に `TunnelNetworkPlan.make` へ渡す。
     var networkSource: TunnelNetworkPlan.Source = .mode(.vpnSubnet)
     var readBatches = 0
+    /// utun の設定を適用できた回数（初回の確立と、自動再接続での確立）。0 なら一度も確立していない。
+    /// 読み書きはライフサイクルの lock の下で行う（設定適用の完了と再接続ループが別スレッド）。
+    var connectedCount = 0
+    /// いま走っている試行の番号。遅れて届いた古い試行の設定完了を数えないための印。
+    var attempt: UInt64 = 0
     var sessionTask: Task<Void, Never>?
     var transport: NWTLSTransport?
 
@@ -312,6 +318,22 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - セッション
 
+    /// 1 回のセッション試行の結果。settle / cancel / 張り直しは呼び出し側（`runSession`）が決める。
+    private enum SessionOutcome {
+        /// 呼び出し側に残る仕事は無い（診断モードの完了、利用者の停止、世代の差し替え）。
+        case finished
+        /// セッションより前（endpoint・TLS・資格情報）の失敗。
+        case failedBeforeSession(ProviderStartError)
+        /// セッション中の失敗（相手の切断を含む）。`underlying` は cancelTunnelWithError に渡す元の error。
+        case failedInSession(ProviderStartError, underlying: Error?)
+    }
+
+    /// セッションを張り、確立後に切れたら構成に従って張り直す（SDK 計画 §9.5）。
+    ///
+    /// ★ 一度も確立していない（初回の）失敗は従来どおり失敗として返す（張り直さない。初回の失敗は
+    ///   資格情報や宛先の誤りが多く、繰り返すとアカウントがロックされうる）。
+    /// ★ 確立後の切断だけを `TunnelReconnectPlanner` に渡す。張り直しの間は `reasserting = true`
+    ///   （OS は VPN を接続中のまま見せる）。諦めたら従来どおりトンネルを畳む。
     private func runSession(host: String, sni: String, port: Int,
                             username: String, auth: RequestedAuthMethod,
                             conf: [String: Any],
@@ -322,22 +344,128 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                             generation: UInt64,
                             context: ProviderLifecycleContext,
                             completionHandler: @escaping (Error?) -> Void) async {
-        guard lifecycle.isCurrent(generation) else { return }
+        var planner = TunnelReconnectPlanner(enabled: TunnelReconnectPlanner.isEnabled(in: conf))
+        var attemptMark = mark
+        while true {
+            guard let (connectedBefore, attempt) = lifecycle.withCurrent(generation, { () -> (Int, UInt64) in
+                context.attempt &+= 1
+                return (context.connectedCount, context.attempt)
+            }) else { return }
+            let outcome = await runOneSession(host: host, sni: sni, port: port, username: username,
+                                              auth: auth, strategy: strategy,
+                                              passwordReference: passwordReference, ackOnly: ackOnly,
+                                              mark: attemptMark, attempt: attempt,
+                                              generation: generation, context: context,
+                                              completionHandler: completionHandler)
+            // 試行が終わったら番号を進める（判断の後・待ちの間に遅れて届いた設定完了を数えない）。
+            guard let connectedAfter = lifecycle.withCurrent(generation, { () -> Int in
+                context.attempt &+= 1
+                return context.connectedCount
+            }) else { return }
+            let error: ProviderStartError
+            let underlying: Error?
+            let beforeSession: Bool
+            switch outcome {
+            case .finished:
+                return
+            case .failedBeforeSession(let e):
+                error = e; underlying = nil; beforeSession = true
+            case .failedInSession(let e, let u):
+                error = e; underlying = u; beforeSession = false
+            }
+            let step = planner.nextStep(failedBeforeSession: beforeSession, connectedBefore: connectedBefore,
+                                        connectedAfter: connectedAfter, kind: error.reconnectKind,
+                                        now: ContinuousClock.now)
+            switch step {
+            case .settle:
+                settle(completionHandler, generation: generation, error)
+                return
+            case .settleAndCancel:
+                if connectedAfter > 0 {
+                    Self.log.notice("""
+                        reconnect stop enabled=\(planner.enabled, privacy: .public) \
+                        kind=\(String(describing: error.reconnectKind), privacy: .public)
+                        """)
+                }
+                lifecycle.withCurrent(generation) { if self.reasserting { self.reasserting = false } }
+                settleAndCancel(completionHandler, generation: generation, context: context,
+                                error: error, cancellationError: underlying)
+                return
+            case .reconnect(let delay, let attemptNumber, let of):
+                Self.log.notice("""
+                    reconnect attempt=\(attemptNumber, privacy: .public)/\(of, privacy: .public) \
+                    after=\(String(describing: delay), privacy: .public) \
+                    kind=\(String(describing: error.reconnectKind), privacy: .public)
+                    """)
+                lifecycle.withCurrent(generation) { self.reasserting = true }
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return  // 利用者の停止（Task の取り消し）
+                }
+                await self.waitForUsableNetwork(timeout: .seconds(60))
+                guard lifecycle.withCurrent(generation, {
+                    // 回線断の間に溜まった古いパケット（古い送信元を含みうる）を、次の試行の直前に捨てる。
+                    context.outboundIPv4.removeAll()
+                }) != nil, !Task.isCancelled else { return }
+                attemptMark = .now
+            }
+        }
+    }
+
+    /// 物理回線（utun 以外）が使えるまで待つ。`timeout` を過ぎたら待たずに試す（試行が失敗として数えられる）。
+    /// ★ utun は `.other` なので除外する（自分のトンネルを「回線あり」と読まない）。
+    private func waitForUsableNetwork(timeout: Duration) async {
+        let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
+        let queue = DispatchQueue(label: "SSTPTunnel.path")
+        let gate = OnceGate()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                monitor.pathUpdateHandler = { path in
+                    if path.status == .satisfied, gate.claim() { continuation.resume() }
+                }
+                monitor.start(queue: queue)
+                let seconds = Double(timeout.components.seconds)
+                queue.asyncAfter(deadline: .now() + seconds) {
+                    if gate.claim() { continuation.resume() }
+                }
+                gate.onCancel = { if gate.claim() { continuation.resume() } }
+            }
+        } onCancel: {
+            gate.cancel()
+        }
+        monitor.cancel()
+    }
+
+    private func runOneSession(host: String, sni: String, port: Int,
+                               username: String, auth: RequestedAuthMethod,
+                               strategy: CredentialStrategy,
+                               passwordReference: Data?,
+                               ackOnly: Bool,
+                               mark: ContinuousClock.Instant,
+                               attempt: UInt64,
+                               generation: UInt64,
+                               context: ProviderLifecycleContext,
+                               completionHandler: @escaping (Error?) -> Void) async -> SessionOutcome {
+        guard lifecycle.isCurrent(generation) else { return .finished }
         let endpoint: TLSEndpoint
         do {
             endpoint = try TLSEndpoint(host: host, port: port, sniOverride: sni)
         } catch {
-            return settle(completionHandler, generation: generation,
-                          ProviderStartError.badConfiguration("endpoint: \(error)"))
+            return .failedBeforeSession(.badConfiguration("endpoint: \(error)"))
         }
 
         let tls = NWTLSTransport(endpoint: endpoint,
                                  handshakeTimeout: SSTPTiming.connectAttemptDeadline)
+        // ★ この試行が終わったら、どの経路で終わっても transport を畳む（cancel は冪等）。
+        //   自動再接続で試行を繰り返すとき、失敗した試行の NWConnection とサーバ側の半開きの
+        //   セッションを残さない。
+        defer { tls.cancel() }
         guard lifecycle.withCurrent(generation, {
             context.transport = tls
         }) != nil else {
             tls.cancel()
-            return
+            return .finished
         }
 
         let handshake: NWTLSTransport.Handshake
@@ -346,10 +474,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         } catch {
             // ★ ここでは log しない。`settle` が `startTunnel 失敗` と失敗理由を
             //   1 回だけ出す（計画 C C14）。
-            return settle(completionHandler, generation: generation,
-                          ProviderStartError.tls("\(error)"))
+            return .failedBeforeSession(.tls("\(error)"))
         }
-        guard lifecycle.isCurrent(generation) else { tls.cancel(); return }
+        guard lifecycle.isCurrent(generation) else { tls.cancel(); return .finished }
         Self.log.notice("""
             TLS up sni=\(handshake.serverName, privacy: .public) \
             leaf.der.len=\(handshake.leafCertificateDER.count, privacy: .public)
@@ -380,12 +507,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         case .appSupplied:
             // Defensive case; the guard above makes this unreachable.
-            return settle(completionHandler, generation: generation,
-                          ProviderStartError.badConfiguration("appSupplied は v22 で無効です"))
+            return .failedBeforeSession(.badConfiguration("appSupplied は v22 で無効です"))
         case .systemKeychain:
             // Defensive case; the guard above makes this unreachable.
-            return settle(completionHandler, generation: generation,
-                          ProviderStartError.badConfiguration("System キーチェーン経路は無効です"))
+            return .failedBeforeSession(.badConfiguration("System キーチェーン経路は無効です"))
         case .keychainReference:
             // 案 A（計画 §2.7）: appex（利用者権限）がアプリの Data Protection キーチェーン
             // 保存項目を `passwordReference`（永続参照）経由で解決する。
@@ -428,12 +553,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         //
         if credentials == nil, !ackOnly {
             Self.log.error("資格情報を取得できなかった lane=\(strategy.rawValue, privacy: .public)")
-            return settle(completionHandler, generation: generation,
-                          ProviderStartError.credentialUnavailable(lane: strategy.rawValue,
-                                                                    detail: credentialFailureDetail))
+            return .failedBeforeSession(.credentialUnavailable(lane: strategy.rawValue,
+                                                               detail: credentialFailureDetail))
         }
 
-        guard lifecycle.isCurrent(generation) else { tls.cancel(); return }
+        guard lifecycle.isCurrent(generation) else { tls.cancel(); return .finished }
         let driver = SSTPSessionDriver(
             transport: tls,
             certificateSource: CapturedLeafCertificateSource(der: handshake.leafCertificateDER),
@@ -448,7 +572,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             outboundIPv4: context.outboundIPv4,
             onEvent: { [weak self] event in
                 self?.handle(event, completionHandler: completionHandler,
-                             mark: mark, generation: generation, context: context)
+                             mark: mark, attempt: attempt, generation: generation, context: context)
             },
             onIPv4: { [weak self] packet in
                 guard let self else { return }
@@ -469,7 +593,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         do {
             let summary = try await driver.run()
-            guard lifecycle.isCurrent(generation) else { return }
+            guard lifecycle.isCurrent(generation) else { return .finished }
             Self.log.notice("""
                 session ended ipv4In=\(summary.ipv4In, privacy: .public) \
                 ipv4Out=\(summary.ipv4Out, privacy: .public) \
@@ -483,11 +607,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 settle(completionHandler, generation: generation,
                        ProviderStartError.diagnosticOnly(
                         "ACK まで到達した。資格情報を設定すれば認証と IPCP へ進める"))
-            } else {
-                // 無期限保持のはずが戻ってきた = 相手が切った。
-                settleAndCancel(completionHandler, generation: generation, context: context,
-                                error: ProviderStartError.sessionEnded)
+                return .finished
             }
+            // 無期限保持のはずが戻ってきた = 相手が切った。
+            return .failedInSession(.sessionEnded, underlying: nil)
         } catch {
             let text = (error as? SSTPSessionFailure).map { SSTPLadder.failureLine($0) }
                 ?? String(describing: error)
@@ -518,11 +641,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             //     が作る安定 NSError（domain/code）で、アプリは `fetchLastDisconnectError`
             //     経由でそれを読む（`ProviderFailureNSError.swift`）。診断文字列 `text` は log にだけ残る。
             //   失敗理由の行は `settleAndCancel` が 1 回だけ出す（計画 C C14）。
-            settleAndCancel(completionHandler, generation: generation, context: context,
-                            error: ProviderStartError.session(
-                                text, msChapError: (error as? SSTPSessionFailure)?.msChapError,
-                                stage: (error as? SSTPSessionFailure)?.stage),
-                            cancellationError: error)
+            return .failedInSession(.session(text, msChapError: (error as? SSTPSessionFailure)?.msChapError,
+                                             stage: (error as? SSTPSessionFailure)?.stage),
+                                    underlying: error)
         }
     }
 
@@ -530,6 +651,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func handle(_ event: SSTPSessionEvent,
                         completionHandler: @escaping (Error?) -> Void,
                         mark: ContinuousClock.Instant,
+                        attempt: UInt64,
                         generation: UInt64,
                         context: ProviderLifecycleContext) {
         guard lifecycle.isCurrent(generation) else { return }
@@ -595,6 +717,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                         routes=\(routeText, privacy: .public) mode=\(plan.label, privacy: .public) \
                         dns=\(plan.dns.map { $0.matchDomains == [""] ? "applied-all-domains" : "applied-split(\($0.matchDomains.count))" } ?? "not-applied", privacy: .public)
                         """)
+                    // 遅れて届いた古い試行の完了は数えない（その試行のセッションはもう無い）。
+                    if context.attempt == attempt {
+                        context.connectedCount += 1
+                        // 自動再接続で張り直せたら、OS の「再接続中」表示を戻す。
+                        if self.reasserting { self.reasserting = false }
+                    }
                     // ★ 経路が入ってから読み取りを始める。先に始めても届く先が無い。
                     self.startPacketFlowReadLoop(generation: generation, context: context)
                     self.startHeartbeat(from: mark, generation: generation, context: context)
@@ -783,6 +911,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         // Invalidate before cancelling so an old async callback cannot settle
         // or mutate the lifecycle that is being stopped (or a subsequent one).
         let context = lifecycle.invalidate()
+        // 張り直しの途中で止められても「再接続中」を残さない（provider は再利用されうる）。
+        if reasserting { reasserting = false }
         let lived = context?.startedAt.duration(to: .now).components.seconds ?? -1
         Self.log.notice("stopTunnel reason=\(reason.rawValue, privacy: .public) lived=\(lived, privacy: .public)s")
         completionHandler()
@@ -835,5 +965,41 @@ enum ProviderStartError: Error, CustomStringConvertible {
         case .credentialUnavailable(let lane, let detail):
             return "資格情報を取得できなかった lane=\(lane) detail=\(detail)"
         }
+    }
+}
+
+/// 継続を 1 度だけ resume するための印（複数のキューから呼ばれる）。
+final class OnceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var cancelled = false
+    private var cancelHandler: (() -> Void)?
+
+    var onCancel: (() -> Void)? {
+        get { lock.withLock { cancelHandler } }
+        set {
+            let runNow = lock.withLock { () -> Bool in
+                if !done { cancelHandler = newValue }
+                return cancelled
+            }
+            if runNow { newValue?() }
+        }
+    }
+
+    func claim() -> Bool {
+        lock.withLock {
+            if done { return false }
+            done = true
+            cancelHandler = nil   // gate ⇄ handler の循環参照を切る
+            return true
+        }
+    }
+
+    func cancel() {
+        let handler = lock.withLock { () -> (() -> Void)? in
+            cancelled = true
+            return cancelHandler
+        }
+        handler?()
     }
 }

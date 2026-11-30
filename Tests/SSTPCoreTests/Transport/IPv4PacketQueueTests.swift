@@ -127,4 +127,14 @@ final class IPv4PacketQueueTests: XCTestCase {
         XCTAssertEqual(back.proto, .ipv4)
         XCTAssertEqual(back.payload, payload)
     }
+
+    func testRemoveAllDiscardsQueuedPacketsAndKeepsCounting() {
+        let q = IPv4PacketQueue(capacity: 4)
+        XCTAssertTrue(q.enqueue([0x45, 0, 0, 20]))
+        XCTAssertTrue(q.enqueue([0x45, 0, 0, 20]))
+        q.removeAll()
+        XCTAssertEqual(q.drain(max: 10).count, 0)
+        XCTAssertTrue(q.enqueue([0x45, 0, 0, 20]), "捨てた後に積めない")
+        XCTAssertEqual(q.drain(max: 10).count, 1)
+    }
 }

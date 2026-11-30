@@ -109,10 +109,13 @@ public struct SSTPConfiguration: Codable, Sendable, Equatable, Identifiable {
     public var username: String
     public var routing: Routing
     public var dns: SplitDNS?
+    /// 確立後に切れたセッションを provider が張り直す（iOS ではアプリが止まるため provider で行う）。
+    public var autoReconnect: Bool
 
     public init(id: UUID = UUID(), displayName: String, host: String, port: Int = 443,
                 serverName: String? = nil, username: String,
-                routing: Routing = .assignedSubnet, dns: SplitDNS? = nil) {
+                routing: Routing = .assignedSubnet, dns: SplitDNS? = nil,
+                autoReconnect: Bool = true) {
         self.id = id
         self.displayName = displayName
         self.host = host
@@ -121,6 +124,25 @@ public struct SSTPConfiguration: Codable, Sendable, Equatable, Identifiable {
         self.username = username
         self.routing = routing
         self.dns = dns
+        self.autoReconnect = autoReconnect
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, displayName, host, port, serverName, username, routing, dns, autoReconnect
+    }
+
+    /// 後から足した項目（autoReconnect）が無い JSON も読む（既定値で補う）。
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decode(Int.self, forKey: .port)
+        serverName = try c.decodeIfPresent(String.self, forKey: .serverName)
+        username = try c.decode(String.self, forKey: .username)
+        routing = try c.decode(Routing.self, forKey: .routing)
+        dns = try c.decodeIfPresent(SplitDNS.self, forKey: .dns)
+        autoReconnect = try c.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? true
     }
 
     var trimmedHost: String { host.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -171,6 +193,7 @@ public struct SSTPConfiguration: Codable, Sendable, Equatable, Identifiable {
         conf["auth"] = RequestedAuthMethod.msChapV2.rawValue
         conf[CredentialStrategy.configurationKey] = CredentialStrategy.keychainReference.rawValue
         conf["profileID"] = id.uuidString
+        conf[TunnelReconnectPlanner.configurationKey] = autoReconnect
         return conf
     }
 }

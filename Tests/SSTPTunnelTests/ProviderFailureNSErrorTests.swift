@@ -155,6 +155,23 @@ final class ProviderFailureNSErrorTests: XCTestCase {
         XCTAssertNil(error.userInfo["msChapError"])
     }
 
+    // MARK: - 再接続の判断に使う失敗の種類
+
+    func testFailureKindsForReconnection() {
+        XCTAssertEqual(ProviderStartError.session("x", msChapError: 691).reconnectKind, .authenticationRejected)
+        XCTAssertEqual(ProviderStartError.session("x", msChapError: 649).reconnectKind, .authenticationRejected,
+                       "CHAP の Failure（691 以外）も同じ資格情報で繰り返さない")
+        XCTAssertEqual(ProviderStartError.session("x", msChapError: nil, stage: .auth).reconnectKind,
+                       .authenticationRejected, "認証の段の失敗（E= が読めない・期限切れ等）を繰り返した")
+        XCTAssertEqual(ProviderStartError.session("x", msChapError: nil, stage: .echo).reconnectKind, .transient)
+        XCTAssertEqual(ProviderStartError.tls("x").reconnectKind, .transient)
+        XCTAssertEqual(ProviderStartError.sessionEnded.reconnectKind, .transient)
+        XCTAssertEqual(ProviderStartError.credentialUnavailable(lane: "l", detail: "d").reconnectKind,
+                       .credentialUnavailable)
+        XCTAssertEqual(ProviderStartError.badConfiguration("x").reconnectKind, .configuration)
+        XCTAssertEqual(ProviderStartError.diagnosticOnly("x").reconnectKind, .configuration)
+    }
+
     // MARK: - 定型文であること（associated value を丸ごと出さない）
 
     func testLocalizedDescriptionsNeverEmbedTheRawAssociatedString() {

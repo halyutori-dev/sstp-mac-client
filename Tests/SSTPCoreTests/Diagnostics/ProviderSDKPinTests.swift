@@ -78,4 +78,43 @@ final class ProviderSDKPinTests: XCTestCase {
             XCTAssertTrue(code.contains(line), "NE への写しが欠けている: \(line)")
         }
     }
+
+    /// 確立後に切れたセッションの張り直し（iOS ではアプリが止まるので provider が行う）。
+    func testTheProviderReconnectsThroughThePlanner() throws {
+        let code = try providerCode()
+        for needle in ["TunnelReconnectPlanner(enabled: TunnelReconnectPlanner.isEnabled(in: conf))",
+                       "planner.nextStep(",
+                       // 試行ごとに transport を必ず畳む（張り直しで NWConnection を溜めない）。
+                       "defer { tls.cancel() }",
+                       // 次の試行の直前に、回線断の間に溜まった古いパケットを捨てる。
+                       "context.outboundIPv4.removeAll()",
+                       "reasserting = true", "reasserting = false",
+                       "await self.waitForUsableNetwork(", ".reconnectKind"] {
+            XCTAssertTrue(code.contains(needle), "再接続の配線が欠けている: \(needle)")
+        }
+        // 一度も確立していない（初回の）失敗は張り直さず、従来どおり失敗として返す。
+        // 物理回線の監視は utun（.other）を除外する（自分のトンネルを「回線あり」と読まない）。
+        XCTAssertTrue(code.contains("NWPathMonitor(prohibitedInterfaceTypes: [.other])"))
+    }
+
+    /// macOS アプリはアプリ側で再接続するので、provider 側の自動再接続のキーを書かない（二重にしない）。
+    func testTheMacOSAppNeverEnablesProviderSideReconnect() throws {
+        for rel in ["Sources/SSTPApp/TunnelController.swift", "Sources/SSTPApp/VPNTunnelProbe.swift"] {
+            let text = try String(contentsOf: Self.repositoryRoot.appendingPathComponent(rel), encoding: .utf8)
+            XCTAssertTrue(text.contains("providerConfiguration"), "\(rel) を読めていない（pin が空振り）")
+            XCTAssertFalse(text.contains("TunnelReconnectPlanner"), "\(rel) が provider 側の再接続を有効にしうる")
+            XCTAssertFalse(text.contains("\"autoReconnect\""), "\(rel) が autoReconnect を providerConfiguration に書いている")
+        }
+    }
+
+    /// 古いパケットを捨てるのは回線の回復を待った**後**（待っている間にも溜まるため）。
+    /// 試行の番号は試行の前と後の両方で進める（待ちの間に届いた古い試行の設定完了を数えない）。
+    func testStalePacketsAreDroppedAfterTheNetworkWaitAndTheAttemptTokenAdvancesTwice() throws {
+        let code = try providerCode()
+        let wait = try XCTUnwrap(code.range(of: "await self.waitForUsableNetwork("))
+        let drop = try XCTUnwrap(code.range(of: "context.outboundIPv4.removeAll()"))
+        XCTAssertLessThan(wait.lowerBound, drop.lowerBound, "回線待ちの前に捨てている（待ちの間に溜まった分が残る）")
+        XCTAssertEqual(code.components(separatedBy: "context.attempt &+= 1").count - 1, 2,
+                       "試行の番号を前後で進めていない")
+    }
 }

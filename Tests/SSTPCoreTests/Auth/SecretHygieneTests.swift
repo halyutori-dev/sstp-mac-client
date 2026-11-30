@@ -263,6 +263,10 @@ final class SecretHygieneTests: XCTestCase {
     /// 実際に flake した。**中身のある失敗メッセージは検査の一部**なので、
     /// ずれを検出したらそう名指しして落ちる（黙ってスキップも自動リトライもしない）。
     static func emitInterface(files: [String]) throws -> [String] {
+        #if !os(macOS)
+        // ホストの swiftc を Process で呼ぶ検査。iOS Simulator には Process が無い（macOS の swift test で走る）。
+        throw XCTSkip("swiftc でのインターフェース生成は macOS 専用")
+        #else
         // 一時ファイルを個別に消すのではなく、専用ディレクトリごと捨てる。
         let workDirectory = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("SSTPCore-api-golden-\(UUID().uuidString)", isDirectory: true)
@@ -320,6 +324,7 @@ final class SecretHygieneTests: XCTestCase {
             .map(Self.normalizingModuleSelectors)
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
             .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        #endif
     }
 
     /// Swift 6.4（Xcode 27）以降の module interface は型名をモジュールセレクタで

@@ -26,7 +26,13 @@ final class SSTPConfigurationTests: XCTestCase {
     func testProviderConfigurationKeysArePinnedExactlyAndCarryNoSecret() throws {
         let conf = try config().providerConfiguration()
         XCTAssertEqual(Set(conf.keys), ["host", "port", "sni", "auth", "routes", "profileID",
-                                        CredentialStrategy.configurationKey])
+                                        CredentialStrategy.configurationKey,
+                                        TunnelReconnectPlanner.configurationKey])
+        XCTAssertEqual(conf[TunnelReconnectPlanner.configurationKey] as? Bool, true,
+                       "SDK の既定は provider 内の自動再接続あり")
+        var off = config()
+        off.autoReconnect = false
+        XCTAssertFalse(TunnelReconnectPlanner.isEnabled(in: try off.providerConfiguration()))
         XCTAssertEqual(conf["host"] as? String, "vpn.example.test")
         XCTAssertEqual((conf["port"] as? NSNumber)?.intValue, 443)
         XCTAssertEqual(conf["sni"] as? String, "vpn.example.test", "SNI の既定は host")
@@ -151,5 +157,16 @@ final class SSTPConfigurationTests: XCTestCase {
             KeychainScope.infoServiceKey: "test.svc",
         ]))
         XCTAssertThrowsError(try SSTPEnvironment(infoDictionary: nil))
+    }
+
+    /// autoReconnect を足す前に書かれた JSON も読める（既定は true）。
+    func testJSONWithoutAutoReconnectStillDecodes() throws {
+        let legacy = Data("""
+        {"id":"00000000-0000-0000-0000-0000000000AA","displayName":"T","host":"vpn.example.test",
+         "port":443,"username":"u","routing":{"assignedSubnet":{}}}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(SSTPConfiguration.self, from: legacy)
+        XCTAssertTrue(decoded.autoReconnect)
+        XCTAssertEqual(decoded.host, "vpn.example.test")
     }
 }

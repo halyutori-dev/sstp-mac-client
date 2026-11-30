@@ -63,6 +63,14 @@ public final class IPv4PacketQueue: @unchecked Sendable {
         return out
     }
 
+    /// 積まれているパケットを全部捨てる（自動再接続: 回線断の間に溜まった古いパケットを
+    /// 新しいセッションへ流さない）。件数の統計は残す。
+    public func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        items.removeAll()
+    }
+
     public struct Stats: Sendable, Equatable {
         public let queued: Int
         public let accepted: Int

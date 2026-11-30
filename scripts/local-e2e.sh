@@ -453,9 +453,6 @@ run_session mschapv2 \
 	--synthetic-user "$SSTP_ORACLE_USER" --synthetic-password "$SSTP_ORACLE_USER_PW" \
 	--insecure-local-anchor "$ANCHOR" --hold "$HOLD"
 
-	--synthetic-user "$SSTP_ORACLE_USER" --synthetic-password "$SSTP_ORACLE_USER_PW" \
-	--insecure-local-anchor "$ANCHOR" --hold "$HOLD"
-
 # ---------------------------------------------------------------------------
 # 4. (e) The Keychain path — SecItemCopyMatching, with a synthetic item
 #
@@ -537,12 +534,14 @@ fi
 echo
 # Observation floor for the script itself: if it somehow ran almost no checks,
 # that is a broken harness, not a pass.
-if [ "$checks" -lt 22 ]; then
-	printf '\033[31mlocal-e2e BROKEN: only %d checks ran (expected >= 22)\033[0m\n' "$checks"
+# 下限: oracle 1 + 信頼の検査 6 + mschapv2 セッション 7 + 非 loopback の拒否 2 = 16。
+# （PAP のセッション 7 件は e794b0b で PAP を型から削除したときに無くなった。以前の 22 は PAP 込みの数）
+if [ "$checks" -lt 16 ]; then
+	printf '\033[31mlocal-e2e BROKEN: only %d checks ran (expected >= 16)\033[0m\n' "$checks"
 	exit 1
 fi
 if [ "$fails" -eq 0 ]; then
-	printf '\033[32mW2-1 done-definition met\033[0m — %d checks, 2 auth methods, ' "$checks"
+	printf '\033[32mW2-1 done-definition met\033[0m — %d checks, MS-CHAPv2, ' "$checks"
 	printf 'client ladder + server-side session for each.\n'
 	exit 0
 fi

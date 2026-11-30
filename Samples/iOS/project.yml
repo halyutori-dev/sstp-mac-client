@@ -19,7 +19,41 @@ configFiles:
 packages:
   SSTPClient:
     path: ../..
+schemes:
+  SSTPSDKTests:
+    build:
+      targets:
+        SSTPSDKTests: [test]
+    test:
+      targets: [SSTPSDKTests]
 targets:
+  # SDK の単体テスト（Tests/ の SSTPCore / SSTPKit / SSTPTunnel 分）を iOS Simulator で走らせる。
+  # パッケージの scheme は macOS アプリ（AppKit）も含むため iOS ではビルドできない。
+  # macOS 専用のテスト（一時キーチェーン・root ファイル等）は各ファイルの #if os(macOS) で外す。
+  SSTPSDKTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ../../Tests/SSTPCoreTests
+        excludes: ["Auth/Golden/*", "Diagnostics/probe-type-names.txt"]
+      - path: ../../Tests/SSTPTunnelTests
+      - path: ../../Tests/SSTPKitTests
+    dependencies:
+      - package: SSTPClient
+        product: SSTPCore
+      - package: SSTPClient
+        product: SSTPKeychain
+      - package: SSTPClient
+        product: SSTPTunnelKit
+      - package: SSTPClient
+        product: SSTPKit
+      - sdk: NetworkExtension.framework
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(SSTP_BUNDLE_PREFIX).sstpsdk.tests
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
   SSTPSample:
     type: application
     platform: iOS

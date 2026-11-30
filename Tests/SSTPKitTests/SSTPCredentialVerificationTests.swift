@@ -4,6 +4,7 @@
 //   provider は keychain の alice で認証し、画面は bob と表示していた。保存時に照合して拒否する。
 // ★ 一時キーチェーン（macOS のテスト専用）だけを使う。
 
+#if os(macOS)  // 一時キーチェーン（SecKeychain）は macOS にしか無い
 import Foundation
 import XCTest
 import SSTPTestSupport
@@ -59,3 +60,4 @@ final class SSTPCredentialVerificationTests: XCTestCase {
         XCTAssertEqual(secret, Array(repeating: 0, count: secret.count))
     }
 }
+#endif

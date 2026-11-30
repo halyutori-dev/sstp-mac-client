@@ -1,5 +1,6 @@
 // SstpcredRootFileWriterTests.swift — runtime tests for root-file publication.
 
+#if os(macOS)  // root 専用ファイルの lane は macOS（sysex）専用。並行 install の検査は LOCK_NB の重なりに依存する
 import Darwin
 import Foundation
 import XCTest
@@ -283,3 +284,4 @@ final class SstpcredRootFileWriterTests: XCTestCase {
         return (dir, RootCredentialFileStore(expectedUID: getuid(), expectedGID: getgid()))
     }
 }
+#endif
